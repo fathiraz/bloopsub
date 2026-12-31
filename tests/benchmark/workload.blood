@@ -87,7 +87,7 @@ priv fn settled(t: Tally) fails { Invalid } {
 }
 
 priv fn send_batch(mut ch: grpc.Channel, addr: std.sys.SocketAddr, topic: str, mut t: Tally, n: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, Invalid } {
     let messages: Vec<google.pubsub.v1.PubsubMessage> = []
     for i in 0..n { messages.push(google.pubsub.v1.PubsubMessage { data: payload(t.base, t.first + t.ids.len() + i) }) }
     let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages }.encode()
@@ -105,7 +105,7 @@ priv fn send_batch(mut ch: grpc.Channel, addr: std.sys.SocketAddr, topic: str, m
 
 /// Pulls and acknowledges everything published so far, noting each arrival.
 priv fn collect(mut ch: grpc.Channel, sub: str, mut t: Tally, max: u64, deadline: u64, mut arrived: Vec<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, Invalid } {
     let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max.to_i32(), return_immediately: true }.encode()
     let opts = proto.Options { max_message_bytes: bloopsub.api.wire.MAX_MESSAGE_BYTES }
     while t.acked < t.ids.len() {
@@ -132,7 +132,7 @@ priv struct Trip {
 
 /// Creates a topic and subscription, runs `body`, and always removes both.
 priv fn with_pair<T>(mut ch: grpc.Channel, project: str, body: (mut grpc.Channel, str, str) -> T fails E) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { E, grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { E, grpc.Status } {
     let topic = "$project/topics/load"
     let sub = "$project/subscriptions/load"
     make_topic(mut ch, topic)?
@@ -143,7 +143,7 @@ priv fn with_pair<T>(mut ch: grpc.Channel, project: str, body: (mut grpc.Channel
 }
 
 priv fn round_trip(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str, l: Load, deadline: u64) -> Trip
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, Invalid } {
     check_load(l)?
     with_pair(mut ch, project, { ch, topic, sub =>
         let t = tally(template(l.bytes), 0, l.messages)
@@ -169,7 +169,7 @@ priv fn round_trip(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str,
 /// Settles one batch at a time. Returns the messages settled wholly inside
 /// the window after `warm` and the time that window lasted.
 priv fn sustain(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str, l: Load, warm: u64, window: u64) -> (u64, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, Invalid } {
     check_load(l)?
     with_pair(mut ch, project, { ch, topic, sub =>
         let base = template(l.bytes)
@@ -195,7 +195,7 @@ priv fn sustain(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str, l:
 
 /// Waits for the first successful ListTopics and returns how long it took.
 priv fn await_ready(addr: std.sys.SocketAddr, limit: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Invalid } {
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < limit {
         // The gRPC client backs off for about a second after a refused connection.
@@ -206,7 +206,7 @@ priv fn await_ready(addr: std.sys.SocketAddr, limit: u64) -> u64
 }
 
 priv fn probe(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
     call(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, google.pubsub.v1.ListTopicsRequest { project: "projects/demo-ready" }.encode())?
@@ -214,7 +214,7 @@ priv fn probe(addr: std.sys.SocketAddr)
 
 /// Gives a cold JVM time to compile before the first measured trial.
 priv fn warm_up(addr: std.sys.SocketAddr, span: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Invalid } {
     let done: Option<(u64, u64)> = try {
         let ch = bloopsub.tests.compat.connect(addr)?
         defer grpc.Channel.close(move ch)

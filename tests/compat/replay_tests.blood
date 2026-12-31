@@ -5,7 +5,7 @@ priv fn rp_snap_req(name: str, sub: str) -> Vec<u8> {
 }
 
 priv fn rp_snap(mut ch: grpc.Channel, name: str, sub: str) -> google.pubsub.v1.Snapshot
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     google.pubsub.v1.Snapshot.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SNAPSHOT, rp_snap_req(name, sub))?, proto.Options {})?
 }
 
@@ -13,7 +13,7 @@ priv fn rp_get(name: str) -> Vec<u8> { google.pubsub.v1.GetSnapshotRequest { sna
 priv fn rp_del(name: str) -> Vec<u8> { google.pubsub.v1.DeleteSnapshotRequest { snapshot: name.clone() }.encode() }
 
 priv fn rp_topic_snaps(mut ch: grpc.Channel, topic: str) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.ListTopicSnapshotsRequest { topic: topic.clone() }
     google.pubsub.v1.ListTopicSnapshotsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SNAPSHOTS, req.encode())?, proto.Options {})?.snapshots.clone()
 }
@@ -26,22 +26,22 @@ priv fn rp_at(sub: str, t: google.protobuf.Timestamp) -> Vec<u8> {
     google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Time(t.clone())) }.encode()
 }
 
-priv fn rp_seek(mut ch: grpc.Channel, body: [u8]) -> grpc.Code needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn rp_seek(mut ch: grpc.Channel, body: [u8]) -> grpc.Code needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     code(mut ch, google.pubsub.v1.SUBSCRIBER_SEEK, body)
 }
 
-priv fn rp_sub(mut ch: grpc.Channel, s: google.pubsub.v1.Subscription) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+priv fn rp_sub(mut ch: grpc.Channel, s: google.pubsub.v1.Subscription) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, s.encode())?
 }
 
 priv fn rp_pub(mut ch: grpc.Channel, topic: str, text: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     del_publish(mut ch, topic, [pol_msg(text, [("k", text.clone())])])?[0].clone()
 }
 
 /// Pulls exactly `want` messages, acknowledges them and returns their payloads in order.
 priv fn rp_drain(mut ch: grpc.Channel, sub: str, want: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let out = ""
     for m in del_immediate(mut ch, sub, 20, want)? {
         out.push(pol_data(m)?)
@@ -57,7 +57,7 @@ priv fn rp_patch(sub: google.pubsub.v1.Subscription, path: str) -> Vec<u8> {
 }
 
 test "compat snapshot lifecycle" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -99,7 +99,7 @@ test "compat snapshot lifecycle" {
 }
 
 test "compat snapshot rest routes" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let p = fresh_project()
             let topic = "$p/topics/events"
@@ -122,7 +122,7 @@ test "compat snapshot rest routes" {
 priv fn rp_time(s: i64) -> google.protobuf.Timestamp { google.protobuf.Timestamp { seconds: s } }
 
 test "compat seek to snapshot replays original messages" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -181,7 +181,7 @@ test "compat seek to snapshot replays original messages" {
 }
 
 test "compat seek with ordering, filters and attempts" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -217,7 +217,7 @@ test "compat seek with ordering, filters and attempts" {
 }
 
 test "compat seek to time" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -255,7 +255,7 @@ test "compat seek to time" {
 }
 
 test "compat retention settings and topic backfill" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)

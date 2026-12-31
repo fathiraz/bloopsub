@@ -8,7 +8,7 @@ priv fn extract_json_field(text: str, key: str) -> str fails { NotFound } {
 }
 
 test "compat rest cross transport lease" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/alpha"

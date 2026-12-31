@@ -8,7 +8,7 @@ priv const TOPIC: str = "projects/demo-srv/topics/events"
 priv const SUB: str = "projects/demo-srv/subscriptions/reader"
 
 test "server slow reader does not block siblings" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bloopsub.server.bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(false)
@@ -45,7 +45,7 @@ test "server slow reader does not block siblings" {
 }
 
 test "server shutdown ends an open stream and a silent connection" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bloopsub.server.bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(false)

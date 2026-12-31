@@ -1,7 +1,7 @@
 namespace bloopsub.tests.benchmark
 
 priv fn retry_obs(mut ch: grpc.Channel, topic: str, sub: str, min_s: i64, max_s: i64, mut out: Map<str, u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error } {
     call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription {
         name: sub.clone(),
@@ -31,7 +31,7 @@ priv fn retry_obs(mut ch: grpc.Channel, topic: str, sub: str, min_s: i64, max_s:
 }
 
 priv fn policies_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -85,7 +85,7 @@ priv fn policies_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench policies" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("POLICIES", "*_rate is messages per second for 1,000 x 1 KiB in batches of 100 through a 50% filter or across 10 ordering keys. retry_* is the wait in ms for attempts 1-3 under 0s/0s and 1s/4s backoff; Java adds a floor of about 1-2 s, so no ratio is given.", { addr => policies_trial(addr)? })?
     }
 }

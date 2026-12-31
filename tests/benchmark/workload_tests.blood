@@ -54,7 +54,7 @@ test "workload deadlines are fixed" {
 }
 
 priv fn exercise(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, Invalid } {
     let _ = await_ready(addr, READY_NS)?
     let ch = bloopsub.tests.compat.connect(addr)?
@@ -75,7 +75,7 @@ priv fn exercise(addr: std.sys.SocketAddr)
 }
 
 test "workload smoke and finite profiles settle every message" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bloopsub.server.bind(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bloopsub.server.LOOPBACK), l.port())
         let stop = std.sync.Atomic.new<bool>(false)
@@ -92,7 +92,7 @@ test "workload smoke and finite profiles settle every message" {
 }
 
 test "workload warm-up succeeds against a live server" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bloopsub.server.bind(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bloopsub.server.LOOPBACK), l.port())
         let stop = std.sync.Atomic.new<bool>(false)

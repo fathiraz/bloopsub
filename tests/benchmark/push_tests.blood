@@ -1,7 +1,7 @@
 namespace bloopsub.tests.benchmark
 
 priv fn push_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, std.sys.IoError, std.Malformed, std.json.Bad } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -81,7 +81,7 @@ priv fn push_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench push" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("PUSH", "One gRPC publish of 1 KiB to four subscribers. One wrapped, one raw with metadata, one OIDC configuration without credentials, five HTTP 500s and one forwarded delivery. Receipt times from publish start. retry_*_ns_raw are the gaps between rejected callbacks.", { addr => push_trial(addr)? })?
     }
 }

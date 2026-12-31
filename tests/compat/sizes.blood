@@ -4,7 +4,7 @@ priv const LIMIT: u64 = 33_554_432
 priv const NINE_MIB: u64 = 9_437_184
 
 pub fn tuned(addr: std.sys.SocketAddr) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status } {
     let cfg = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
         .with_private_ips()

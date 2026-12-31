@@ -1,13 +1,13 @@
 namespace bloopsub.tests.compat
 
 priv fn send(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     ch.unary(method.path, body, grpc.CallOptions.default())?.payload
 }
 
 /// The status code `method` answers with: `.Ok` on success.
 priv fn code(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> grpc.Code
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let r = try ch.unary(method.path, body, grpc.CallOptions.default())
     match move r {
         .Ok(_) => .Ok,
@@ -24,12 +24,12 @@ priv fn label(key: str, value: str) -> google.pubsub.v1.Topic_LabelsEntry {
 }
 
 priv fn create_topic(mut ch: grpc.Channel, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = send(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: name.clone() }.encode())?
 }
 
 priv fn topic_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListTopicsRequest) -> (Vec<str>, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let reply = google.pubsub.v1.ListTopicsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, req.encode())?, proto.Options {})?
     let names: Vec<str> = []
     for t in reply.topics { names.push(t.name.clone()) }
@@ -37,7 +37,7 @@ priv fn topic_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListTopicsReques
 }
 
 priv fn check_topic_duplicate(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let topic = google.pubsub.v1.Topic { name: "${fresh_project()}/topics/topic" }
@@ -46,7 +46,7 @@ priv fn check_topic_duplicate(addr: std.sys.SocketAddr)
 }
 
 priv fn check_topic_malformed(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let topic = google.pubsub.v1.Topic { name: "demo-${std.sys.Clock.now()}-malformed" }
@@ -54,7 +54,7 @@ priv fn check_topic_malformed(addr: std.sys.SocketAddr)
 }
 
 priv fn check_topic_isolation(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let listed = fresh_project()
@@ -68,7 +68,7 @@ priv fn check_topic_isolation(addr: std.sys.SocketAddr)
 }
 
 priv fn check_topic_masks(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let name = "${fresh_project()}/topics/alpha"
@@ -92,7 +92,7 @@ priv fn check_topic_masks(addr: std.sys.SocketAddr)
 }
 
 priv fn check_topic_delete(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let project = fresh_project()
@@ -120,18 +120,18 @@ priv fn sub_label(key: str, value: str) -> google.pubsub.v1.Subscription_LabelsE
 }
 
 priv fn create_sub(mut ch: grpc.Channel, sub: google.pubsub.v1.Subscription) -> google.pubsub.v1.Subscription
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode())?, proto.Options {})?
 }
 
 priv fn get_sub(mut ch: grpc.Channel, name: str) -> google.pubsub.v1.Subscription
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.GetSubscriptionRequest { subscription: name.clone() }
     google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION, req.encode())?, proto.Options {})?
 }
 
 priv fn sub_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListSubscriptionsRequest) -> (Vec<str>, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let reply = google.pubsub.v1.ListSubscriptionsResponse.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS, req.encode())?, proto.Options {})?
     let names: Vec<str> = []
     for s in reply.subscriptions { names.push(s.name.clone()) }
@@ -139,13 +139,13 @@ priv fn sub_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListSubscriptionsR
 }
 
 priv fn attached_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListTopicSubscriptionsRequest) -> (Vec<str>, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let reply = google.pubsub.v1.ListTopicSubscriptionsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SUBSCRIPTIONS, req.encode())?, proto.Options {})?
     (reply.subscriptions.clone(), reply.next_page_token.clone())
 }
 
 priv fn check_list_pages(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let project = fresh_project()
@@ -174,7 +174,7 @@ priv fn check_list_pages(addr: std.sys.SocketAddr)
 }
 
 priv fn check_sub_missing_topic(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let project = fresh_project()
@@ -183,7 +183,7 @@ priv fn check_sub_missing_topic(addr: std.sys.SocketAddr)
 }
 
 priv fn check_sub_defaults(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let project = fresh_project()
@@ -203,7 +203,7 @@ priv fn check_sub_defaults(addr: std.sys.SocketAddr)
 }
 
 priv fn check_sub_lifecycle(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let project = fresh_project()
@@ -254,55 +254,55 @@ priv fn check_sub_lifecycle(addr: std.sys.SocketAddr)
 }
 
 test "compat topic duplicate is already exists" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_topic_duplicate(addr)? }
     }
 }
 
 test "compat topic malformed name is invalid" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_topic_malformed(addr)? }
     }
 }
 
 test "compat topic list isolates projects" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_topic_isolation(addr)? }
     }
 }
 
 test "compat topic update rejects every mask" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_topic_masks(addr)? }
     }
 }
 
 test "compat topic delete keeps subscriptions detached" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_topic_delete(addr)? }
     }
 }
 
 test "compat list pagination walks every list" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_list_pages(addr)? }
     }
 }
 
 test "compat subscription missing topic is not found" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_sub_missing_topic(addr)? }
     }
 }
 
 test "compat subscription defaults and generated name" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_sub_defaults(addr)? }
     }
 }
 
 test "compat subscription lifecycle" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_sub_lifecycle(addr)? }
     }
 }

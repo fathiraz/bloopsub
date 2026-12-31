@@ -23,7 +23,7 @@ test "compat required run fails without an endpoint" {
 }
 
 test "compat live ListTopics accepts a fresh project" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if target(std.sys.Env.var("PUBSUB_TEST_ENDPOINT"), std.sys.Env.var("PUBSUB_TEST_REQUIRED") == .Some("1"))? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)

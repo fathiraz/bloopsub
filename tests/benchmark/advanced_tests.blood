@@ -5,14 +5,14 @@ priv const ADV_JSON: str = r#"{"id":42,"name":"created","ok":true,"score":1.5,"t
 priv const ADV_BIN: str = "540e6372656174656401000000000000f83f0602610262026300020a68656c6c6f"
 
 priv fn adv_rev(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     google.pubsub.v1.Schema.decode(rpc(mut ch, method, body)?, proto.Options {})?.revision_id.clone()
 }
 
 priv fn adv_named(name: str) -> Vec<u8> { google.pubsub.v1.GetSchemaRequest { name: name.clone() }.encode() }
 
 priv fn adv_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound, std.Malformed } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -124,7 +124,7 @@ priv fn adv_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench advanced" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("ADVANCED", "*_ns are medians of 50 calls. *_validate_rate is messages per second publishing 1,000 six-field Avro records in batches of 100; exactly_once_rate is pull plus ACK of those messages.", { addr => adv_trial(addr)? })?
     }
 }

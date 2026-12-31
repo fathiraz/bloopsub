@@ -46,7 +46,7 @@ priv fn h2c_status(port: u16, path: str) -> str
 }
 
 test "server serves h1 and h2c on one port" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(false)
@@ -81,7 +81,7 @@ test "server serves h1 and h2c on one port" {
 }
 
 test "server answers method not allowed with allow header" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(false)
@@ -102,7 +102,7 @@ test "server answers method not allowed with allow header" {
 }
 
 test "server stops on stop handle" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let l = bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(true)

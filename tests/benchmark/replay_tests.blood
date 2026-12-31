@@ -1,7 +1,7 @@
 namespace bloopsub.tests.benchmark
 
 priv fn replay_rate(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8], sub: str, want: std.Set<str>) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let start = std.sys.Clock.now()
     call(mut ch, method, body)?
     drain(mut ch, sub, want)?
@@ -9,7 +9,7 @@ priv fn replay_rate(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8], 
 }
 
 priv fn replay_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -57,7 +57,7 @@ priv fn replay_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench replay" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("REPLAY", "1,000 x 1 KiB messages on a topic with retention. *_ns are medians of 50 calls; *_rate is messages per second for seek or create plus drain and ACK.", { addr => replay_trial(addr)? })?
     }
 }
