@@ -185,6 +185,13 @@ priv fn cancel(mut c: Conn, stream: u32, mut b: bloopsub.broker.Broker) {
     let _ = c.bodies.remove(stream)
 }
 
+/// A send that failed on one stream resets that stream and leaves the connection and its other streams running.
+/// `reset` ignores a stream the connection no longer knows.
+priv fn drop_stream(mut c: Conn, mut h: http.H2Conn, mut b: bloopsub.broker.Broker, err: http.H2Error) {
+    h.reset(err.stream, err.code, mut c.tx)
+    cancel(mut c, err.stream, mut b)
+}
+
 pub fn Conn.disconnect(mut c: Conn, mut b: bloopsub.broker.Broker) {
     for stream in c.calls.keys_view().to_vec() { cancel(mut c, stream, mut b) }
     for stream in c.waiting.keys_view().to_vec() { cancel(mut c, stream, mut b) }
@@ -243,6 +250,49 @@ priv fn process(mut c: Conn, mut h: http.H2Conn, stream: u32, bytes: [u8], end: 
     }
 }
 
+/// Handles one received HTTP/2 event. The caller contains a send that fails on a single stream.
+priv fn dispatch(mut c: Conn, mut h: http.H2Conn, move event: http.H2StreamEvent, mut state: State)
+    needs { std.sys.Clock } fails { http.H2Error } {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let method = field(headers, ":method") ?? ""
+            let path = field(headers, ":path") ?? ""
+            let which = classify(true, false, method, path, field(headers, "content-type"))
+            match which {
+                .Grpc => {
+                    let call = bloopsub.server.rpc.Call.open(headers, std.sys.Clock.now()) catch {
+                        err => {
+                            finish(mut c, mut h, stream, false, err)?
+                            return
+                        },
+                    }
+                    c.calls.insert(stream, move call)
+                },
+                .Rest => c.bodies.insert(stream, Request { method, path }),
+                _ => {
+                    send_http(mut c, mut h, stream, simple(which), method == "HEAD")?
+                    return
+                },
+            }
+            if end_stream { process(mut c, mut h, stream, [], true, mut state)? }
+            else if h.expects_continue(stream) { h.send_continue(stream, mut c.tx)? }
+        },
+        .Data { stream, bytes, end_stream } => {
+            h.release_stream_capacity(stream, bytes.len(), mut c.tx)?
+            process(mut c, mut h, stream, bytes, end_stream, mut state)?
+            // This frame is the only thing that grew the total, so its stream is the one over the limit.
+            if buffered(c) > c.inbound_limit {
+                h.reset(stream, .EnhanceYourCalm, mut c.tx)
+                cancel(mut c, stream, mut state.broker)
+            }
+        },
+        .Trailers { stream, .. } => process(mut c, mut h, stream, [], true, mut state)?,
+        .Reset { stream, .. } => cancel(mut c, stream, mut state.broker),
+        .GoAway { .. } => c.closing = true,
+        _ => (),
+    }
+}
+
 priv fn receive_h2(mut c: Conn, mut h: http.H2Conn, mut state: State) needs { std.sys.Clock } fails { http.H2Error } {
     let at: u64 = 0
     while at < c.rx.len() {
@@ -255,43 +305,11 @@ priv fn receive_h2(mut c: Conn, mut h: http.H2Conn, mut state: State) needs { st
             },
         }
         let .Some(event) = next else { break }
-        match move event {
-            .Headers { stream, headers, end_stream } => {
-                let method = field(headers, ":method") ?? ""
-                let path = field(headers, ":path") ?? ""
-                let which = classify(true, false, method, path, field(headers, "content-type"))
-                match which {
-                    .Grpc => {
-                        let call = bloopsub.server.rpc.Call.open(headers, std.sys.Clock.now()) catch {
-                            err => {
-                                finish(mut c, mut h, stream, false, err)?
-                                continue
-                            },
-                        }
-                        c.calls.insert(stream, move call)
-                    },
-                    .Rest => c.bodies.insert(stream, Request { method, path }),
-                    _ => {
-                        send_http(mut c, mut h, stream, simple(which), method == "HEAD")?
-                        continue
-                    },
-                }
-                if end_stream { process(mut c, mut h, stream, [], true, mut state)? }
-                else if h.expects_continue(stream) { h.send_continue(stream, mut c.tx)? }
+        dispatch(mut c, mut h, move event, mut state) catch {
+            err => {
+                if err.stream == 0 { fail err }
+                drop_stream(mut c, mut h, mut state.broker, err)
             },
-            .Data { stream, bytes, end_stream } => {
-                h.release_stream_capacity(stream, bytes.len(), mut c.tx)?
-                process(mut c, mut h, stream, bytes, end_stream, mut state)?
-                // This frame is the only thing that grew the total, so its stream is the one over the limit.
-                if buffered(c) > c.inbound_limit {
-                    h.reset(stream, .EnhanceYourCalm, mut c.tx)
-                    cancel(mut c, stream, mut state.broker)
-                }
-            },
-            .Trailers { stream, .. } => process(mut c, mut h, stream, [], true, mut state)?,
-            .Reset { stream, .. } => cancel(mut c, stream, mut state.broker),
-            .GoAway { .. } => c.closing = true,
-            _ => (),
         }
     }
     c.rx.consume(at)
@@ -343,44 +361,54 @@ pub fn Conn.stalled(c: Conn, now: u64, stall_ns: u64) -> bool {
 
 pub fn Conn.pending(c: Conn) -> bool { !c.waiting.is_empty() || !c.calls.is_empty() }
 
+priv fn wake_stream(mut c: Conn, mut h: http.H2Conn, mut b: bloopsub.broker.Broker, stream: u32, now: u64, ids: Vec<u64>)
+    needs { std.sys.Clock } fails { http.H2Error } {
+    let .Some(call) = c.calls.remove(stream) else { return }
+    if now >= call.deadline {
+        expire(mut c, mut h, stream, call, mut b)?
+        return
+    }
+    if call.waiter is .Some(id) {
+        if call.method.client_streaming {
+            if h.queued_out(stream) == 0 && c.tx.len() < 65_536 && h.can_respond_body(bloopsub.api.wire.MAX_MESSAGE_BYTES + 5) {
+                let msg = b.next_stream(id) catch {
+                    err => {
+                        b.close_waiter(id)
+                        finish(mut c, mut h, stream, call.started, bloopsub.server.rpc.status(err))?
+                        return
+                    },
+                }
+                if msg is .Some(response) {
+                    errdefer { b.close_waiter(id) }
+                    send_rpc(mut c, mut h, stream, mut call, response.encode())?
+                }
+            }
+        } else if call.wait_until is .Some(limit) && now >= limit {
+            b.close_waiter(id)
+            let empty = google.pubsub.v1.PullResponse {}
+            send_rpc(mut c, mut h, stream, mut call, empty.encode())?
+            finish(mut c, mut h, stream, true, grpc.Status.from_code(.Ok))?
+            return
+        } else if ids.contains(id) {
+            if (b.resume_pull(id) ?? .None) is .Some(response) {
+                send_rpc(mut c, mut h, stream, mut call, response.encode())?
+                finish(mut c, mut h, stream, true, grpc.Status.from_code(.Ok))?
+                return
+            }
+        }
+    }
+    c.calls.insert(stream, move call)
+}
+
 priv fn wake_streams(mut c: Conn, mut h: http.H2Conn, mut b: bloopsub.broker.Broker, now: u64, ids: Vec<u64>)
     needs { std.sys.Clock } fails { http.H2Error } {
     for stream in c.calls.keys_view().to_vec() {
-        let .Some(call) = c.calls.remove(stream) else { continue }
-        if now >= call.deadline {
-            expire(mut c, mut h, stream, call, mut b)?
-            continue
+        wake_stream(mut c, mut h, mut b, stream, now, ids) catch {
+            err => {
+                if err.stream == 0 { fail err }
+                drop_stream(mut c, mut h, mut b, err)
+            },
         }
-        if call.waiter is .Some(id) {
-            if call.method.client_streaming {
-                if h.queued_out(stream) == 0 && c.tx.len() < 65_536 && h.can_respond_body(bloopsub.api.wire.MAX_MESSAGE_BYTES + 5) {
-                    let msg = b.next_stream(id) catch {
-                        err => {
-                            b.close_waiter(id)
-                            finish(mut c, mut h, stream, call.started, bloopsub.server.rpc.status(err))?
-                            continue
-                        },
-                    }
-                    if msg is .Some(response) {
-                        errdefer { b.close_waiter(id) }
-                        send_rpc(mut c, mut h, stream, mut call, response.encode())?
-                    }
-                }
-            } else if call.wait_until is .Some(limit) && now >= limit {
-                b.close_waiter(id)
-                let empty = google.pubsub.v1.PullResponse {}
-                send_rpc(mut c, mut h, stream, mut call, empty.encode())?
-                finish(mut c, mut h, stream, true, grpc.Status.from_code(.Ok))?
-                continue
-            } else if ids.contains(id) {
-                if (b.resume_pull(id) ?? .None) is .Some(response) {
-                    send_rpc(mut c, mut h, stream, mut call, response.encode())?
-                    finish(mut c, mut h, stream, true, grpc.Status.from_code(.Ok))?
-                    continue
-                }
-            }
-        }
-        c.calls.insert(stream, move call)
     }
 }
 
@@ -400,7 +428,12 @@ pub fn Conn.wake(mut c: Conn, mut state: State, ids: Vec<u64>, now: u64)
             reply_h1(mut c, reply, false)
             h1(mut c, mut state)
         } else if std.mem.replace(mut c.h2, .None) is .Some(h) {
-            send_http(mut c, mut h, stream, reply, false)?
+            send_http(mut c, mut h, stream, reply, false) catch {
+                err => {
+                    if err.stream == 0 { fail err }
+                    drop_stream(mut c, mut h, mut state.broker, err)
+                },
+            }
             c.h2 = .Some(move h)
         }
     }
