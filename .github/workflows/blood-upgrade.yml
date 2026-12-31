@@ -5,19 +5,31 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: blood-upgrade
   cancel-in-progress: false
 
 jobs:
-  check-and-pr:
+  # Runs the updated toolchain and packages, so it gets a read-only token and no stored
+  # credentials. It hands the result to `open-pr` as a patch.
+  prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      latest: ${{ steps.check.outputs.latest }}
+      branch: ${{ steps.check.outputs.branch }}
+      failed: ${{ steps.bump.outputs.failed }}
+      changed: ${{ steps.bump.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check latest anomalyco/blood release
         id: check
@@ -171,38 +183,59 @@ jobs:
           }
 
           if run_step "blood pkg update" blood pkg update; then
-            blood rewrite --to "$LATEST" --from "$CURRENT" --apply --allow-dirty >"$RUNNER_TEMP/rewrite.log" 2>&1 || true
+            run_step "blood rewrite" blood rewrite --to "$LATEST" --from "$CURRENT" --apply --allow-dirty || true
             if ! blood --frozen run bloopsub.tools.bindings.main -- check >/dev/null 2>&1; then
               run_step "bindings write" blood --frozen run bloopsub.tools.bindings.main -- write || true
             fi
-            run_step "blood --frozen check" blood --frozen check || true
-            run_step "blood --frozen lint" blood --frozen lint || true
-            run_step "bindings check" blood --frozen run bloopsub.tools.bindings.main -- check || true
-            run_step "site build" blood --frozen run bloopsub.tools.site.main || true
-            run_step "blood --frozen test" blood --frozen test || true
-            mkdir -p target
-            run_step "release build" blood --frozen build bloopsub.app.main --release -o target/bloopsub || true
+            run_step "ci gate" bash .github/scripts/ci.sh || true
           fi
 
+          git add -A
+          changed=false
+          if ! git diff --cached --quiet; then
+            changed=true
+            git diff --cached --binary > "$RUNNER_TEMP/upgrade.patch"
+          fi
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.bump.outputs.changed == 'true'
+        with:
+          name: upgrade
+          path: |
+            ${{ runner.temp }}/upgrade.patch
+            ${{ runner.temp }}/upgrade-report.md
+          if-no-files-found: error
+
+  # Applies the patch and opens the pull request. Runs no Blood code.
+  open-pr:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true' && needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upgrade
+          path: ${{ runner.temp }}/upgrade
       - name: Commit, push, and open PR
-        if: steps.check.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          LATEST: ${{ steps.check.outputs.latest }}
-          BRANCH: ${{ steps.check.outputs.branch }}
-          FAILED: ${{ steps.bump.outputs.failed }}
+          LATEST: ${{ needs.prepare.outputs.latest }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          FAILED: ${{ needs.prepare.outputs.failed }}
+          UPGRADE_DIR: ${{ runner.temp }}/upgrade
         run: |
           set -euo pipefail
-          rm -rf target
-          if [[ -z "$(git status --porcelain)" ]]; then
-            echo "No changes produced."
-            exit 0
-          fi
+          git checkout -b "$BRANCH"
+          git apply --index "$UPGRADE_DIR/upgrade.patch"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
           git commit -m "chore: upgrade Blood toolchain and packages to $LATEST"
           git push -u origin "$BRANCH"
           draft_flag=()
@@ -211,5 +244,5 @@ jobs:
           fi
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore: upgrade Blood toolchain and packages to $LATEST" \
-            --body-file "$RUNNER_TEMP/upgrade-report.md" \
+            --body-file "$UPGRADE_DIR/upgrade-report.md" \
             "${draft_flag[@]}"
