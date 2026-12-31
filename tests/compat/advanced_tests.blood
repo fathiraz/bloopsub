@@ -23,7 +23,7 @@ priv fn ad_back(name: str, rev: str) -> Vec<u8> {
 }
 
 priv fn ad_schema(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> google.pubsub.v1.Schema
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     google.pubsub.v1.Schema.decode(send(mut ch, method, body)?, proto.Options {})?
 }
 
@@ -32,13 +32,13 @@ priv fn ad_check(p: str, spec: google.pubsub.v1.ValidateMessageRequest_SchemaSpe
 }
 
 priv fn ad_revs(mut ch: grpc.Channel, name: str, size: i32, token: str) -> google.pubsub.v1.ListSchemaRevisionsResponse
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.ListSchemaRevisionsRequest { name: name.clone(), page_size: size, page_token: token.clone() }
     google.pubsub.v1.ListSchemaRevisionsResponse.decode(send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMA_REVISIONS, req.encode())?, proto.Options {})?
 }
 
 test "compat schema lifecycle and revisions" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -89,7 +89,7 @@ test "compat schema lifecycle and revisions" {
 }
 
 test "compat schema validation" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -123,7 +123,7 @@ test "compat schema validation" {
 }
 
 test "compat schema rest routes" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let p = fresh_project()
             let name = "$p/schemas/events"
@@ -173,13 +173,13 @@ priv fn ad_attr(m: google.pubsub.v1.ReceivedMessage, key: str) -> str {
 }
 
 priv fn ad_settings(mut ch: grpc.Channel, topic: str) -> google.pubsub.v1.SchemaSettings
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let req = google.pubsub.v1.GetTopicRequest { topic: topic.clone() }
     google.pubsub.v1.Topic.decode(send(mut ch, google.pubsub.v1.PUBLISHER_GET_TOPIC, req.encode())?, proto.Options {})?.schema_settings ?? fail NotFound {}
 }
 
 test "compat schema topic attachment and publish validation" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -238,7 +238,7 @@ test "compat schema topic attachment and publish validation" {
 priv fn ad_has(hay: [u8], needle: str) -> bool { std.bytes.rfind(hay, std.bytes.of_str(needle)).is_some() }
 
 /// "ok", or which failure kinds the exactly-once details name, followed by the indexes of `ids` they list.
-priv fn ad_once(mut ch: grpc.Channel, sub: str, ids: Vec<str>, secs: i32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ad_once(mut ch: grpc.Channel, sub: str, ids: Vec<str>, secs: i32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let r = if secs < 0 {
         try send(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids.clone() }.encode())
     } else {
@@ -264,12 +264,12 @@ priv fn ad_ids(msgs: Vec<google.pubsub.v1.ReceivedMessage>) -> Vec<str> {
 }
 
 priv fn ad_frame(mut ch: grpc.Channel, rx: grpc.CallReceiver) -> google.pubsub.v1.StreamingPullResponse
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     google.pubsub.v1.StreamingPullResponse.decode(ch.recv(rx)? ?? fail NotFound {}, proto.Options {})?
 }
 
 test "compat exactly once acks and deadline changes" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -297,7 +297,7 @@ test "compat exactly once acks and deadline changes" {
 }
 
 test "compat exactly once ordered acks" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -327,7 +327,7 @@ test "compat exactly once ordered acks" {
 }
 
 test "compat exactly once stream confirmations" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -359,7 +359,7 @@ test "compat exactly once stream confirmations" {
     }
 }
 
-priv fn ad_error(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ad_error(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if (try send(mut ch, method, body)) is .Err(e) { e.message.clone() } else { "ok" }
 }
 
@@ -368,7 +368,7 @@ priv fn ad_udf(n: u64) -> Vec<google.pubsub.v1.MessageTransform> {
 }
 
 test "compat config ingestion and transforms" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -421,7 +421,7 @@ test "compat config ingestion and transforms" {
 }
 
 test "compat config echo-only fields leave delivery alone" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -454,7 +454,7 @@ test "compat config echo-only fields leave delivery alone" {
 }
 
 test "compat config detach and IAM are unsupported" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -512,7 +512,7 @@ test "compat transport chunked request body" {
 }
 
 test "compat transport stream ping" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)

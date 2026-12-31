@@ -5,17 +5,17 @@ priv fn del_project() -> str needs { std.sys.Clock } {
 }
 
 priv fn del_create_topic(mut ch: grpc.Channel, topic: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = ch.unary(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, google.pubsub.v1.Topic { name: topic.clone() }.encode(), grpc.CallOptions.default())?
 }
 
 priv fn del_create_sub(mut ch: grpc.Channel, sub: str, topic: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone() }.encode(), grpc.CallOptions.default())?
 }
 
 priv fn del_publish(mut ch: grpc.Channel, topic: str, messages: Vec<google.pubsub.v1.PubsubMessage>) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: messages.clone() }
     let reply = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, req.encode(), grpc.CallOptions.default())?
     let ids = google.pubsub.v1.PublishResponse.decode(reply.payload, proto.Options {})?.message_ids
@@ -28,7 +28,7 @@ priv fn del_publish(mut ch: grpc.Channel, topic: str, messages: Vec<google.pubsu
 }
 
 priv fn del_immediate(mut ch: grpc.Channel, sub: str, max: i32, want: u64) -> Vec<google.pubsub.v1.ReceivedMessage>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max, return_immediately: true }
     let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_PULL.path, req.encode(), grpc.CallOptions.default())?
     let msgs = google.pubsub.v1.PullResponse.decode(reply.payload, proto.Options {})?.received_messages
@@ -37,21 +37,21 @@ priv fn del_immediate(mut ch: grpc.Channel, sub: str, max: i32, want: u64) -> Ve
 }
 
 priv fn del_ack(mut ch: grpc.Channel, sub: str, ids: Vec<str>) -> Option<grpc.Code>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let req = google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids.clone() }
     let r = try ch.unary(google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE.path, req.encode(), grpc.CallOptions.default())
     if r is .Err(e) { .Some(e.code) } else { .None }
 }
 
 priv fn del_modack(mut ch: grpc.Channel, sub: str, ids: Vec<str>, seconds: i32) -> Option<grpc.Code>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let req = google.pubsub.v1.ModifyAckDeadlineRequest { subscription: sub.clone(), ack_ids: ids.clone(), ack_deadline_seconds: seconds }
     let r = try ch.unary(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, req.encode(), grpc.CallOptions.default())
     if r is .Err(e) { .Some(e.code) } else { .None }
 }
 
 test "compat delivery publish batch round trips fields" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -99,7 +99,7 @@ test "compat delivery publish batch round trips fields" {
 }
 
 priv fn check_pull_cancel(addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound } {
     let project = del_project()
     let topic = "$project/topics/delivery"
@@ -132,13 +132,13 @@ priv fn check_pull_cancel(addr: std.sys.SocketAddr)
 }
 
 test "compat delivery empty pull cancel releases waiter" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) { check_pull_cancel(addr)? }
     }
 }
 
 test "compat delivery deletion lifecycle" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -172,7 +172,7 @@ test "compat delivery deletion lifecycle" {
 }
 
 test "compat delivery ack redelivery" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -200,7 +200,7 @@ test "compat delivery ack redelivery" {
 }
 
 test "compat delivery ack isolation" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -235,7 +235,7 @@ test "compat delivery ack isolation" {
 }
 
 test "compat delivery large message ack flow" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"

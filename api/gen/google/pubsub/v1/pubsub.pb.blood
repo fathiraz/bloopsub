@@ -2354,29 +2354,66 @@ pub fn AIInference.decode(data: [u8], opts: proto.Options) -> AIInference fails 
 }
 
 pub fn AIInference.merge_reader(move msg: AIInference, mut r: proto.Reader, data: [u8]) -> AIInference fails { proto.Error } {
-    let out: AIInference = msg
+    let _m = AIInference.Merger.new(move msg)
+    _m = AIInference.Merger.merge_reader(move _m, mut r, data)?
+    AIInference.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct AIInference.Merger {
+    priv value: AIInference,
+    priv s_2: buf<AIInference_UnstructuredInference.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn AIInference.Merger.new(move msg: AIInference) -> AIInference.Merger {
+    AIInference.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn AIInference.Merger.finish(move merger: AIInference.Merger) -> AIInference {
+    if merger.s_2.len() != 0 {
+        let _c = merger.s_2.pop()
+        let _v = AIInference_UnstructuredInference.Merger.finish(move _c)
+        merger.value.inference_mode = .Some(.UnstructuredInference(move _v))
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn AIInference.Merger.merge_reader(
+    move merger: AIInference.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> AIInference.Merger fails { proto.Error } {
+    let out: AIInference = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.endpoint = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => {
                 let sub = r.child(data, f)?
-                match out.inference_mode {
-                    .Some(.UnstructuredInference(base)) => {
-                        let merged = AIInference_UnstructuredInference.merge_reader(move base, mut sub, data)?
-                        out.inference_mode = .Some(.UnstructuredInference(merged))
-                    },
-                    _ => {
-                        let fresh = AIInference_UnstructuredInference {}
-                        let merged = AIInference_UnstructuredInference.merge_reader(move fresh, mut sub, data)?
-                        out.inference_mode = .Some(.UnstructuredInference(merged))
-                    },
+                let _c = if merger.s_2.len() != 0 {
+                    merger.s_2.pop()
+                } else {
+                    let _m = if out.inference_mode.take() is .Some(.UnstructuredInference(_p)) {
+                        _p
+                    } else { AIInference_UnstructuredInference {} }
+                    AIInference_UnstructuredInference.Merger.new(move _m)
                 }
+                let _m = AIInference_UnstructuredInference.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_2.reserve(1)
+                merger.s_2.push(move _m)
             },
             3 if f.wire() is .LengthDelimited => out.service_account_email = r.string(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -2409,28 +2446,64 @@ pub fn AIInference_UnstructuredInference.decode(data: [u8], opts: proto.Options)
 }
 
 pub fn AIInference_UnstructuredInference.merge_reader(move msg: AIInference_UnstructuredInference, mut r: proto.Reader, data: [u8]) -> AIInference_UnstructuredInference fails { proto.Error } {
-    let out: AIInference_UnstructuredInference = msg
+    let _m = AIInference_UnstructuredInference.Merger.new(move msg)
+    _m = AIInference_UnstructuredInference.Merger.merge_reader(move _m, mut r, data)?
+    AIInference_UnstructuredInference.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct AIInference_UnstructuredInference.Merger {
+    priv value: AIInference_UnstructuredInference,
+    priv s_1: buf<google.protobuf.Struct.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn AIInference_UnstructuredInference.Merger.new(move msg: AIInference_UnstructuredInference) -> AIInference_UnstructuredInference.Merger {
+    AIInference_UnstructuredInference.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn AIInference_UnstructuredInference.Merger.finish(move merger: AIInference_UnstructuredInference.Merger) -> AIInference_UnstructuredInference {
+    if merger.s_1.len() != 0 {
+        let _c = merger.s_1.pop()
+        let _v = google.protobuf.Struct.Merger.finish(move _c)
+        merger.value.parameters = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn AIInference_UnstructuredInference.Merger.merge_reader(
+    move merger: AIInference_UnstructuredInference.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> AIInference_UnstructuredInference.Merger fails { proto.Error } {
+    let out: AIInference_UnstructuredInference = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.parameters {
-                        .Some(base) => {
-                            let merged = google.protobuf.Struct.merge_reader(move base, mut sub, data)?
-                            out.parameters = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Struct {}
-                            let merged = google.protobuf.Struct.merge_reader(move fresh, mut sub, data)?
-                            out.parameters = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_1.len() != 0 {
+                    merger.s_1.pop()
+                } else {
+                    let _m = if out.parameters.take() is .Some(_p) {
+                        _p
+                    } else { google.protobuf.Struct {} }
+                    google.protobuf.Struct.Merger.new(move _m)
+                }
+                let _m = google.protobuf.Struct.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_1.reserve(1)
+                merger.s_1.push(move _m)
+            },
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show)
@@ -2494,7 +2567,41 @@ pub fn MessageTransform.decode(data: [u8], opts: proto.Options) -> MessageTransf
 }
 
 pub fn MessageTransform.merge_reader(move msg: MessageTransform, mut r: proto.Reader, data: [u8]) -> MessageTransform fails { proto.Error } {
-    let out: MessageTransform = msg
+    let _m = MessageTransform.Merger.new(move msg)
+    _m = MessageTransform.Merger.merge_reader(move _m, mut r, data)?
+    MessageTransform.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct MessageTransform.Merger {
+    priv value: MessageTransform,
+    priv s_6: buf<AIInference.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn MessageTransform.Merger.new(move msg: MessageTransform) -> MessageTransform.Merger {
+    MessageTransform.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn MessageTransform.Merger.finish(move merger: MessageTransform.Merger) -> MessageTransform {
+    if merger.s_6.len() != 0 {
+        let _c = merger.s_6.pop()
+        let _v = AIInference.Merger.finish(move _c)
+        merger.value.transform = .Some(.AiInference(move _v))
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn MessageTransform.Merger.merge_reader(
+    move merger: MessageTransform.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> MessageTransform.Merger fails { proto.Error } {
+    let out: MessageTransform = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             2 if f.wire() is .LengthDelimited => {
@@ -2510,6 +2617,7 @@ pub fn MessageTransform.merge_reader(move msg: MessageTransform, mut r: proto.Re
                         out.transform = .Some(.JavascriptUdf(merged))
                     },
                 }
+                merger.s_6 = std.buf.new()
             },
             7 if f.wire() is .LengthDelimited => {
                 let sub = r.child(data, f)?
@@ -2524,27 +2632,31 @@ pub fn MessageTransform.merge_reader(move msg: MessageTransform, mut r: proto.Re
                         out.transform = .Some(.Compression(merged))
                     },
                 }
+                merger.s_6 = std.buf.new()
             },
             6 if f.wire() is .LengthDelimited => {
                 let sub = r.child(data, f)?
-                match out.transform {
-                    .Some(.AiInference(base)) => {
-                        let merged = AIInference.merge_reader(move base, mut sub, data)?
-                        out.transform = .Some(.AiInference(merged))
-                    },
-                    _ => {
-                        let fresh = AIInference {}
-                        let merged = AIInference.merge_reader(move fresh, mut sub, data)?
-                        out.transform = .Some(.AiInference(merged))
-                    },
+                let _c = if merger.s_6.len() != 0 {
+                    merger.s_6.pop()
+                } else {
+                    let _m = if out.transform.take() is .Some(.AiInference(_p)) {
+                        _p
+                    } else { AIInference {} }
+                    AIInference.Merger.new(move _m)
                 }
+                let _m = AIInference.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_6.reserve(1)
+                merger.s_6.push(move _m)
             },
             3 if f.wire() is .Varint => out.enabled = r.bool(data, f)?,
             4 if f.wire() is .Varint => out.disabled = r.bool(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -2721,7 +2833,35 @@ pub fn Topic.decode(data: [u8], opts: proto.Options) -> Topic fails { proto.Erro
 }
 
 pub fn Topic.merge_reader(move msg: Topic, mut r: proto.Reader, data: [u8]) -> Topic fails { proto.Error } {
-    let out: Topic = msg
+    let _m = Topic.Merger.new(move msg)
+    _m = Topic.Merger.merge_reader(move _m, mut r, data)?
+    Topic.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct Topic.Merger {
+    priv value: Topic,
+    priv m_2: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+    priv m_14: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn Topic.Merger.new(move msg: Topic) -> Topic.Merger {
+    Topic.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+pub fn Topic.Merger.finish(move merger: Topic.Merger) -> Topic {
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+pub fn Topic.Merger.merge_reader(
+    move merger: Topic.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> Topic.Merger fails { proto.Error } {
+    let out: Topic = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
@@ -2729,7 +2869,9 @@ pub fn Topic.merge_reader(move msg: Topic, mut r: proto.Reader, data: [u8]) -> T
                 let sub = r.child(data, f)?
                 let entry = Topic_LabelsEntry {}
                 let incoming = Topic_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Topic_LabelsEntry(out.labels, incoming.key)
+                let idx: std.Option<u64> = find_index_Topic_LabelsEntry(
+                    out.labels, mut merger.m_2, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let Topic_LabelsEntry { key: _, value, unknown } = move incoming
@@ -2820,7 +2962,9 @@ pub fn Topic.merge_reader(move msg: Topic, mut r: proto.Reader, data: [u8]) -> T
                 let sub = r.child(data, f)?
                 let entry = Topic_TagsEntry {}
                 let incoming = Topic_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Topic_TagsEntry(out.tags, incoming.key)
+                let idx: std.Option<u64> = find_index_Topic_TagsEntry(
+                    out.tags, mut merger.m_14, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let Topic_TagsEntry { key: _, value, unknown } = move incoming
@@ -2841,21 +2985,74 @@ pub fn Topic.merge_reader(move msg: Topic, mut r: proto.Reader, data: [u8]) -> T
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_Topic_LabelsEntry(items: std.Vec<Topic_LabelsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_Topic_LabelsEntry(
+    items: std.Vec<Topic_LabelsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
-priv fn find_index_Topic_TagsEntry(items: std.Vec<Topic_TagsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_Topic_TagsEntry(
+    items: std.Vec<Topic_TagsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -2957,7 +3154,34 @@ pub fn PubsubMessage.decode(data: [u8], opts: proto.Options) -> PubsubMessage fa
 }
 
 pub fn PubsubMessage.merge_reader(move msg: PubsubMessage, mut r: proto.Reader, data: [u8]) -> PubsubMessage fails { proto.Error } {
-    let out: PubsubMessage = msg
+    let _m = PubsubMessage.Merger.new(move msg)
+    _m = PubsubMessage.Merger.merge_reader(move _m, mut r, data)?
+    PubsubMessage.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct PubsubMessage.Merger {
+    priv value: PubsubMessage,
+    priv m_2: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn PubsubMessage.Merger.new(move msg: PubsubMessage) -> PubsubMessage.Merger {
+    PubsubMessage.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+pub fn PubsubMessage.Merger.finish(move merger: PubsubMessage.Merger) -> PubsubMessage {
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+pub fn PubsubMessage.Merger.merge_reader(
+    move merger: PubsubMessage.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> PubsubMessage.Merger fails { proto.Error } {
+    let out: PubsubMessage = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.data = r.bytes(data, f)?,
@@ -2965,7 +3189,9 @@ pub fn PubsubMessage.merge_reader(move msg: PubsubMessage, mut r: proto.Reader, 
                 let sub = r.child(data, f)?
                 let entry = PubsubMessage_AttributesEntry {}
                 let incoming = PubsubMessage_AttributesEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_PubsubMessage_AttributesEntry(out.attributes, incoming.key)
+                let idx: std.Option<u64> = find_index_PubsubMessage_AttributesEntry(
+                    out.attributes, mut merger.m_2, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let PubsubMessage_AttributesEntry { key: _, value, unknown } = move incoming
@@ -3003,14 +3229,41 @@ pub fn PubsubMessage.merge_reader(move msg: PubsubMessage, mut r: proto.Reader, 
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_PubsubMessage_AttributesEntry(items: std.Vec<PubsubMessage_AttributesEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_PubsubMessage_AttributesEntry(
+    items: std.Vec<PubsubMessage_AttributesEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -3086,24 +3339,59 @@ pub fn UpdateTopicRequest.decode(data: [u8], opts: proto.Options) -> UpdateTopic
 }
 
 pub fn UpdateTopicRequest.merge_reader(move msg: UpdateTopicRequest, mut r: proto.Reader, data: [u8]) -> UpdateTopicRequest fails { proto.Error } {
-    let out: UpdateTopicRequest = msg
+    let _m = UpdateTopicRequest.Merger.new(move msg)
+    _m = UpdateTopicRequest.Merger.merge_reader(move _m, mut r, data)?
+    UpdateTopicRequest.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct UpdateTopicRequest.Merger {
+    priv value: UpdateTopicRequest,
+    priv s_1: buf<Topic.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn UpdateTopicRequest.Merger.new(move msg: UpdateTopicRequest) -> UpdateTopicRequest.Merger {
+    UpdateTopicRequest.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn UpdateTopicRequest.Merger.finish(move merger: UpdateTopicRequest.Merger) -> UpdateTopicRequest {
+    if merger.s_1.len() != 0 {
+        let _c = merger.s_1.pop()
+        let _v = Topic.Merger.finish(move _c)
+        merger.value.topic = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn UpdateTopicRequest.Merger.merge_reader(
+    move merger: UpdateTopicRequest.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> UpdateTopicRequest.Merger fails { proto.Error } {
+    let out: UpdateTopicRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.topic {
-                        .Some(base) => {
-                            let merged = Topic.merge_reader(move base, mut sub, data)?
-                            out.topic = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = Topic {}
-                            let merged = Topic.merge_reader(move fresh, mut sub, data)?
-                            out.topic = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_1.len() != 0 {
+                    merger.s_1.pop()
+                } else {
+                    let _m = if out.topic.take() is .Some(_p) {
+                        _p
+                    } else { Topic {} }
+                    Topic.Merger.new(move _m)
+                }
+                let _m = Topic.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_1.reserve(1)
+                merger.s_1.push(move _m)
+            },
             2 if f.wire() is .LengthDelimited =>
                 {
                     let sub = r.child(data, f)?
@@ -3122,7 +3410,8 @@ pub fn UpdateTopicRequest.merge_reader(move msg: UpdateTopicRequest, mut r: prot
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -3818,26 +4107,63 @@ pub fn Subscription.decode(data: [u8], opts: proto.Options) -> Subscription fail
 }
 
 pub fn Subscription.merge_reader(move msg: Subscription, mut r: proto.Reader, data: [u8]) -> Subscription fails { proto.Error } {
-    let out: Subscription = msg
+    let _m = Subscription.Merger.new(move msg)
+    _m = Subscription.Merger.merge_reader(move _m, mut r, data)?
+    Subscription.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct Subscription.Merger {
+    priv value: Subscription,
+    priv m_9: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+    priv m_26: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+    priv s_4: buf<PushConfig.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn Subscription.Merger.new(move msg: Subscription) -> Subscription.Merger {
+    Subscription.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn Subscription.Merger.finish(move merger: Subscription.Merger) -> Subscription {
+    if merger.s_4.len() != 0 {
+        let _c = merger.s_4.pop()
+        let _v = PushConfig.Merger.finish(move _c)
+        merger.value.push_config = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn Subscription.Merger.merge_reader(
+    move merger: Subscription.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> Subscription.Merger fails { proto.Error } {
+    let out: Subscription = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.topic = r.string(data, f)?,
-            4 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.push_config {
-                        .Some(base) => {
-                            let merged = PushConfig.merge_reader(move base, mut sub, data)?
-                            out.push_config = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = PushConfig {}
-                            let merged = PushConfig.merge_reader(move fresh, mut sub, data)?
-                            out.push_config = .Some(merged)
-                        },
-                    }
-                },
+            4 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_4.len() != 0 {
+                    merger.s_4.pop()
+                } else {
+                    let _m = if out.push_config.take() is .Some(_p) {
+                        _p
+                    } else { PushConfig {} }
+                    PushConfig.Merger.new(move _m)
+                }
+                let _m = PushConfig.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_4.reserve(1)
+                merger.s_4.push(move _m)
+            },
             18 if f.wire() is .LengthDelimited =>
                 {
                     let sub = r.child(data, f)?
@@ -3904,7 +4230,9 @@ pub fn Subscription.merge_reader(move msg: Subscription, mut r: proto.Reader, da
                 let sub = r.child(data, f)?
                 let entry = Subscription_LabelsEntry {}
                 let incoming = Subscription_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Subscription_LabelsEntry(out.labels, incoming.key)
+                let idx: std.Option<u64> = find_index_Subscription_LabelsEntry(
+                    out.labels, mut merger.m_9, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let Subscription_LabelsEntry { key: _, value, unknown } = move incoming
@@ -4012,7 +4340,9 @@ pub fn Subscription.merge_reader(move msg: Subscription, mut r: proto.Reader, da
                 let sub = r.child(data, f)?
                 let entry = Subscription_TagsEntry {}
                 let incoming = Subscription_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Subscription_TagsEntry(out.tags, incoming.key)
+                let idx: std.Option<u64> = find_index_Subscription_TagsEntry(
+                    out.tags, mut merger.m_26, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let Subscription_TagsEntry { key: _, value, unknown } = move incoming
@@ -4033,21 +4363,74 @@ pub fn Subscription.merge_reader(move msg: Subscription, mut r: proto.Reader, da
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_Subscription_LabelsEntry(items: std.Vec<Subscription_LabelsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_Subscription_LabelsEntry(
+    items: std.Vec<Subscription_LabelsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
-priv fn find_index_Subscription_TagsEntry(items: std.Vec<Subscription_TagsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_Subscription_TagsEntry(
+    items: std.Vec<Subscription_TagsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -4392,7 +4775,34 @@ pub fn PushConfig.decode(data: [u8], opts: proto.Options) -> PushConfig fails { 
 }
 
 pub fn PushConfig.merge_reader(move msg: PushConfig, mut r: proto.Reader, data: [u8]) -> PushConfig fails { proto.Error } {
-    let out: PushConfig = msg
+    let _m = PushConfig.Merger.new(move msg)
+    _m = PushConfig.Merger.merge_reader(move _m, mut r, data)?
+    PushConfig.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct PushConfig.Merger {
+    priv value: PushConfig,
+    priv m_2: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn PushConfig.Merger.new(move msg: PushConfig) -> PushConfig.Merger {
+    PushConfig.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+pub fn PushConfig.Merger.finish(move merger: PushConfig.Merger) -> PushConfig {
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+pub fn PushConfig.Merger.merge_reader(
+    move merger: PushConfig.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> PushConfig.Merger fails { proto.Error } {
+    let out: PushConfig = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.push_endpoint = r.string(data, f)?,
@@ -4400,7 +4810,9 @@ pub fn PushConfig.merge_reader(move msg: PushConfig, mut r: proto.Reader, data: 
                 let sub = r.child(data, f)?
                 let entry = PushConfig_AttributesEntry {}
                 let incoming = PushConfig_AttributesEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_PushConfig_AttributesEntry(out.attributes, incoming.key)
+                let idx: std.Option<u64> = find_index_PushConfig_AttributesEntry(
+                    out.attributes, mut merger.m_2, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let PushConfig_AttributesEntry { key: _, value, unknown } = move incoming
@@ -4463,14 +4875,41 @@ pub fn PushConfig.merge_reader(move msg: PushConfig, mut r: proto.Reader, data: 
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_PushConfig_AttributesEntry(items: std.Vec<PushConfig_AttributesEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_PushConfig_AttributesEntry(
+    items: std.Vec<PushConfig_AttributesEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -5161,30 +5600,66 @@ pub fn ReceivedMessage.decode(data: [u8], opts: proto.Options) -> ReceivedMessag
 }
 
 pub fn ReceivedMessage.merge_reader(move msg: ReceivedMessage, mut r: proto.Reader, data: [u8]) -> ReceivedMessage fails { proto.Error } {
-    let out: ReceivedMessage = msg
+    let _m = ReceivedMessage.Merger.new(move msg)
+    _m = ReceivedMessage.Merger.merge_reader(move _m, mut r, data)?
+    ReceivedMessage.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct ReceivedMessage.Merger {
+    priv value: ReceivedMessage,
+    priv s_2: buf<PubsubMessage.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn ReceivedMessage.Merger.new(move msg: ReceivedMessage) -> ReceivedMessage.Merger {
+    ReceivedMessage.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn ReceivedMessage.Merger.finish(move merger: ReceivedMessage.Merger) -> ReceivedMessage {
+    if merger.s_2.len() != 0 {
+        let _c = merger.s_2.pop()
+        let _v = PubsubMessage.Merger.finish(move _c)
+        merger.value.message = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn ReceivedMessage.Merger.merge_reader(
+    move merger: ReceivedMessage.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> ReceivedMessage.Merger fails { proto.Error } {
+    let out: ReceivedMessage = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.ack_id = r.string(data, f)?,
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.message {
-                        .Some(base) => {
-                            let merged = PubsubMessage.merge_reader(move base, mut sub, data)?
-                            out.message = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = PubsubMessage {}
-                            let merged = PubsubMessage.merge_reader(move fresh, mut sub, data)?
-                            out.message = .Some(merged)
-                        },
-                    }
-                },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_2.len() != 0 {
+                    merger.s_2.pop()
+                } else {
+                    let _m = if out.message.take() is .Some(_p) {
+                        _p
+                    } else { PubsubMessage {} }
+                    PubsubMessage.Merger.new(move _m)
+                }
+                let _m = PubsubMessage.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_2.reserve(1)
+                merger.s_2.push(move _m)
+            },
             3 if f.wire() is .Varint => out.delivery_attempt = r.int32(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -5260,24 +5735,59 @@ pub fn UpdateSubscriptionRequest.decode(data: [u8], opts: proto.Options) -> Upda
 }
 
 pub fn UpdateSubscriptionRequest.merge_reader(move msg: UpdateSubscriptionRequest, mut r: proto.Reader, data: [u8]) -> UpdateSubscriptionRequest fails { proto.Error } {
-    let out: UpdateSubscriptionRequest = msg
+    let _m = UpdateSubscriptionRequest.Merger.new(move msg)
+    _m = UpdateSubscriptionRequest.Merger.merge_reader(move _m, mut r, data)?
+    UpdateSubscriptionRequest.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct UpdateSubscriptionRequest.Merger {
+    priv value: UpdateSubscriptionRequest,
+    priv s_1: buf<Subscription.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn UpdateSubscriptionRequest.Merger.new(move msg: UpdateSubscriptionRequest) -> UpdateSubscriptionRequest.Merger {
+    UpdateSubscriptionRequest.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn UpdateSubscriptionRequest.Merger.finish(move merger: UpdateSubscriptionRequest.Merger) -> UpdateSubscriptionRequest {
+    if merger.s_1.len() != 0 {
+        let _c = merger.s_1.pop()
+        let _v = Subscription.Merger.finish(move _c)
+        merger.value.subscription = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn UpdateSubscriptionRequest.Merger.merge_reader(
+    move merger: UpdateSubscriptionRequest.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> UpdateSubscriptionRequest.Merger fails { proto.Error } {
+    let out: UpdateSubscriptionRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.subscription {
-                        .Some(base) => {
-                            let merged = Subscription.merge_reader(move base, mut sub, data)?
-                            out.subscription = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = Subscription {}
-                            let merged = Subscription.merge_reader(move fresh, mut sub, data)?
-                            out.subscription = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_1.len() != 0 {
+                    merger.s_1.pop()
+                } else {
+                    let _m = if out.subscription.take() is .Some(_p) {
+                        _p
+                    } else { Subscription {} }
+                    Subscription.Merger.new(move _m)
+                }
+                let _m = Subscription.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_1.reserve(1)
+                merger.s_1.push(move _m)
+            },
             2 if f.wire() is .LengthDelimited =>
                 {
                     let sub = r.child(data, f)?
@@ -5296,7 +5806,8 @@ pub fn UpdateSubscriptionRequest.merge_reader(move msg: UpdateSubscriptionReques
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -5469,29 +5980,65 @@ pub fn ModifyPushConfigRequest.decode(data: [u8], opts: proto.Options) -> Modify
 }
 
 pub fn ModifyPushConfigRequest.merge_reader(move msg: ModifyPushConfigRequest, mut r: proto.Reader, data: [u8]) -> ModifyPushConfigRequest fails { proto.Error } {
-    let out: ModifyPushConfigRequest = msg
+    let _m = ModifyPushConfigRequest.Merger.new(move msg)
+    _m = ModifyPushConfigRequest.Merger.merge_reader(move _m, mut r, data)?
+    ModifyPushConfigRequest.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct ModifyPushConfigRequest.Merger {
+    priv value: ModifyPushConfigRequest,
+    priv s_2: buf<PushConfig.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn ModifyPushConfigRequest.Merger.new(move msg: ModifyPushConfigRequest) -> ModifyPushConfigRequest.Merger {
+    ModifyPushConfigRequest.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn ModifyPushConfigRequest.Merger.finish(move merger: ModifyPushConfigRequest.Merger) -> ModifyPushConfigRequest {
+    if merger.s_2.len() != 0 {
+        let _c = merger.s_2.pop()
+        let _v = PushConfig.Merger.finish(move _c)
+        merger.value.push_config = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn ModifyPushConfigRequest.Merger.merge_reader(
+    move merger: ModifyPushConfigRequest.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> ModifyPushConfigRequest.Merger fails { proto.Error } {
+    let out: ModifyPushConfigRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.subscription = r.string(data, f)?,
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.push_config {
-                        .Some(base) => {
-                            let merged = PushConfig.merge_reader(move base, mut sub, data)?
-                            out.push_config = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = PushConfig {}
-                            let merged = PushConfig.merge_reader(move fresh, mut sub, data)?
-                            out.push_config = .Some(merged)
-                        },
-                    }
-                },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_2.len() != 0 {
+                    merger.s_2.pop()
+                } else {
+                    let _m = if out.push_config.take() is .Some(_p) {
+                        _p
+                    } else { PushConfig {} }
+                    PushConfig.Merger.new(move _m)
+                }
+                let _m = PushConfig.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_2.reserve(1)
+                merger.s_2.push(move _m)
+            },
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -6151,7 +6698,35 @@ pub fn CreateSnapshotRequest.decode(data: [u8], opts: proto.Options) -> CreateSn
 }
 
 pub fn CreateSnapshotRequest.merge_reader(move msg: CreateSnapshotRequest, mut r: proto.Reader, data: [u8]) -> CreateSnapshotRequest fails { proto.Error } {
-    let out: CreateSnapshotRequest = msg
+    let _m = CreateSnapshotRequest.Merger.new(move msg)
+    _m = CreateSnapshotRequest.Merger.merge_reader(move _m, mut r, data)?
+    CreateSnapshotRequest.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct CreateSnapshotRequest.Merger {
+    priv value: CreateSnapshotRequest,
+    priv m_3: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+    priv m_4: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn CreateSnapshotRequest.Merger.new(move msg: CreateSnapshotRequest) -> CreateSnapshotRequest.Merger {
+    CreateSnapshotRequest.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+pub fn CreateSnapshotRequest.Merger.finish(move merger: CreateSnapshotRequest.Merger) -> CreateSnapshotRequest {
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+pub fn CreateSnapshotRequest.Merger.merge_reader(
+    move merger: CreateSnapshotRequest.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> CreateSnapshotRequest.Merger fails { proto.Error } {
+    let out: CreateSnapshotRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
@@ -6160,7 +6735,9 @@ pub fn CreateSnapshotRequest.merge_reader(move msg: CreateSnapshotRequest, mut r
                 let sub = r.child(data, f)?
                 let entry = CreateSnapshotRequest_LabelsEntry {}
                 let incoming = CreateSnapshotRequest_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_LabelsEntry(out.labels, incoming.key)
+                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_LabelsEntry(
+                    out.labels, mut merger.m_3, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let CreateSnapshotRequest_LabelsEntry { key: _, value, unknown } = move incoming
@@ -6182,7 +6759,9 @@ pub fn CreateSnapshotRequest.merge_reader(move msg: CreateSnapshotRequest, mut r
                 let sub = r.child(data, f)?
                 let entry = CreateSnapshotRequest_TagsEntry {}
                 let incoming = CreateSnapshotRequest_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_TagsEntry(out.tags, incoming.key)
+                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_TagsEntry(
+                    out.tags, mut merger.m_4, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let CreateSnapshotRequest_TagsEntry { key: _, value, unknown } = move incoming
@@ -6203,21 +6782,74 @@ pub fn CreateSnapshotRequest.merge_reader(move msg: CreateSnapshotRequest, mut r
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_CreateSnapshotRequest_LabelsEntry(items: std.Vec<CreateSnapshotRequest_LabelsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_CreateSnapshotRequest_LabelsEntry(
+    items: std.Vec<CreateSnapshotRequest_LabelsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
-priv fn find_index_CreateSnapshotRequest_TagsEntry(items: std.Vec<CreateSnapshotRequest_TagsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_CreateSnapshotRequest_TagsEntry(
+    items: std.Vec<CreateSnapshotRequest_TagsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -6253,24 +6885,59 @@ pub fn UpdateSnapshotRequest.decode(data: [u8], opts: proto.Options) -> UpdateSn
 }
 
 pub fn UpdateSnapshotRequest.merge_reader(move msg: UpdateSnapshotRequest, mut r: proto.Reader, data: [u8]) -> UpdateSnapshotRequest fails { proto.Error } {
-    let out: UpdateSnapshotRequest = msg
+    let _m = UpdateSnapshotRequest.Merger.new(move msg)
+    _m = UpdateSnapshotRequest.Merger.merge_reader(move _m, mut r, data)?
+    UpdateSnapshotRequest.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct UpdateSnapshotRequest.Merger {
+    priv value: UpdateSnapshotRequest,
+    priv s_1: buf<Snapshot.Merger> = std.buf.new(),
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn UpdateSnapshotRequest.Merger.new(move msg: UpdateSnapshotRequest) -> UpdateSnapshotRequest.Merger {
+    UpdateSnapshotRequest.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+@inline(never)
+pub fn UpdateSnapshotRequest.Merger.finish(move merger: UpdateSnapshotRequest.Merger) -> UpdateSnapshotRequest {
+    if merger.s_1.len() != 0 {
+        let _c = merger.s_1.pop()
+        let _v = Snapshot.Merger.finish(move _c)
+        merger.value.snapshot = .Some(move _v)
+    }
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+@inline(never)
+pub fn UpdateSnapshotRequest.Merger.merge_reader(
+    move merger: UpdateSnapshotRequest.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> UpdateSnapshotRequest.Merger fails { proto.Error } {
+    let out: UpdateSnapshotRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.snapshot {
-                        .Some(base) => {
-                            let merged = Snapshot.merge_reader(move base, mut sub, data)?
-                            out.snapshot = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = Snapshot {}
-                            let merged = Snapshot.merge_reader(move fresh, mut sub, data)?
-                            out.snapshot = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _c = if merger.s_1.len() != 0 {
+                    merger.s_1.pop()
+                } else {
+                    let _m = if out.snapshot.take() is .Some(_p) {
+                        _p
+                    } else { Snapshot {} }
+                    Snapshot.Merger.new(move _m)
+                }
+                let _m = Snapshot.Merger.merge_reader(
+                    move _c, mut sub, data,
+                )?
+                merger.s_1.reserve(1)
+                merger.s_1.push(move _m)
+            },
             2 if f.wire() is .LengthDelimited =>
                 {
                     let sub = r.child(data, f)?
@@ -6289,7 +6956,8 @@ pub fn UpdateSnapshotRequest.merge_reader(move msg: UpdateSnapshotRequest, mut r
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -6388,7 +7056,34 @@ pub fn Snapshot.decode(data: [u8], opts: proto.Options) -> Snapshot fails { prot
 }
 
 pub fn Snapshot.merge_reader(move msg: Snapshot, mut r: proto.Reader, data: [u8]) -> Snapshot fails { proto.Error } {
-    let out: Snapshot = msg
+    let _m = Snapshot.Merger.new(move msg)
+    _m = Snapshot.Merger.merge_reader(move _m, mut r, data)?
+    Snapshot.Merger.finish(move _m)
+}
+
+/// Owning merger that reuses lazy map-key indexes across reads.
+pub struct Snapshot.Merger {
+    priv value: Snapshot,
+    priv m_4: std.Option<std.Box<std.BTreeMap<str, u64>>> = .None,
+}
+
+/// Wraps `msg` for sequential `merge_reader` calls.
+pub fn Snapshot.Merger.new(move msg: Snapshot) -> Snapshot.Merger {
+    Snapshot.Merger { value: msg }
+}
+
+/// Flushes active nested mergers and returns the merged message.
+pub fn Snapshot.Merger.finish(move merger: Snapshot.Merger) -> Snapshot {
+    merger.value
+}
+
+/// Merges `r` into `merger`, returning it or discarding it on `proto.Error`.
+pub fn Snapshot.Merger.merge_reader(
+    move merger: Snapshot.Merger,
+    mut r: proto.Reader,
+    data: [u8],
+) -> Snapshot.Merger fails { proto.Error } {
+    let out: Snapshot = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
@@ -6412,7 +7107,9 @@ pub fn Snapshot.merge_reader(move msg: Snapshot, mut r: proto.Reader, data: [u8]
                 let sub = r.child(data, f)?
                 let entry = Snapshot_LabelsEntry {}
                 let incoming = Snapshot_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Snapshot_LabelsEntry(out.labels, incoming.key)
+                let idx: std.Option<u64> = find_index_Snapshot_LabelsEntry(
+                    out.labels, mut merger.m_4, incoming.key,
+                )
                 match idx {
                     .Some(i) => {
                         let Snapshot_LabelsEntry { key: _, value, unknown } = move incoming
@@ -6433,14 +7130,41 @@ pub fn Snapshot.merge_reader(move msg: Snapshot, mut r: proto.Reader, data: [u8]
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
-    out
+    merger.value = out
+    merger
 }
 
-priv fn find_index_Snapshot_LabelsEntry(items: std.Vec<Snapshot_LabelsEntry>, key: str) -> std.Option<u64> {
-    for i in 0..items.len() {
-        if items[i].key == key { return .Some(i) }
+priv fn find_index_Snapshot_LabelsEntry(
+    items: std.Vec<Snapshot_LabelsEntry>,
+    mut slot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    key: str,
+) -> std.Option<u64> {
+    let n = items.len()
+    if n <= 8 {
+        for i in 0..n {
+            if items[i].key == key { return .Some(i) }
+        }
+        return .None
     }
-    .None
+    let b = match slot.take() {
+        .Some(existing) => existing,
+        .None => {
+            let seeded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..n {
+                let k = items[i].key
+                if !seeded.contains(k) { seeded.insert(k.clone(), i) }
+            }
+            std.Box.new(move seeded)
+        },
+    }
+    let hit = {
+        let s = b.view_of_mut()
+        let found = s[0].get_cloned(key)
+        if found is .None { s[0].insert(key.clone(), n) }
+        found
+    }
+    slot = .Some(move b)
+    hit
 }
 
 @derive(std.Eq, std.Show, std.Default)

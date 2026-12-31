@@ -50,7 +50,7 @@ priv fn address(java: bool) -> std.sys.SocketAddr fails { Invalid } {
 
 priv fn await_http(addr: std.sys.SocketAddr)
     needs { std.sys.Host, http.HostLookup } fails { Invalid } {
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         let url = "http://${addr.text()}/v1/projects/demo/topics"
         let start = std.sys.Clock.now()
         while std.sys.Clock.now() - start < READY_NS {
@@ -67,7 +67,7 @@ priv fn await_http(addr: std.sys.SocketAddr)
 /// Starts one server in its own process group and waits until it serves.
 /// Returns the handle and the nanoseconds from spawn to readiness.
 priv fn serve(java: bool, scratch: str, rest: bool = false) -> (std.sys.IoChild, u64)
-    needs { std.sys.Host, http.HostLookup } fails { Invalid } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid } {
     let addr = address(java)?
     free_port(addr)?
     let data = "$scratch/java-${std.sys.Clock.now()}"
@@ -159,7 +159,7 @@ priv fn cpu_permille(before: Usage, after: Usage, elapsed_ns: u64) -> u64 {
 }
 
 priv fn cold_start(java: bool, scratch: str, mut failures: Vec<str>) -> Map<str, u64>
-    needs { std.sys.Host, http.HostLookup } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } {
     let out: Map<str, u64> = Map.new()
     for rest in [false, true] {
         let (child, ns) = serve(java, scratch, rest) catch {
@@ -175,7 +175,7 @@ priv fn cold_start(java: bool, scratch: str, mut failures: Vec<str>) -> Map<str,
 }
 
 priv fn startup(scratch: str, signals: std.sys.SignalWatcher, move m: Manifest)
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     let info = move m
     info.workload = "One warm-up and 30 cold starts per server per probe. Time from spawn to first successful gRPC ListTopics and, on a separate fresh process, first HTTP 200 for GET /v1/projects/demo/topics. Each probe has 10 s. Java starts through gcloud."
     info.first = []
@@ -197,7 +197,7 @@ priv fn startup(scratch: str, signals: std.sys.SignalWatcher, move m: Manifest)
 priv const BACKLOG: Load = Load { messages: 20_000, bytes: 1024, batch: 100 }
 
 priv fn resources(java: bool, scratch: str, signals: std.sys.SignalWatcher) -> Map<str, u64>
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, grpc.Status, proto.Error, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, grpc.Status, proto.Error, std.sys.IoError } {
     let addr = address(java)?
     let (child, _) = serve(java, scratch)?
     defer stop(move child, java)
@@ -239,7 +239,7 @@ priv fn resources(java: bool, scratch: str, signals: std.sys.SignalWatcher) -> M
 }
 
 priv fn process(scratch: str, signals: std.sys.SignalWatcher, move m: Manifest)
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     let info = move m
     info.workload = "A fresh process per trial, sampled with ps. Idle RSS and CPU over 5 s; peak RSS with a 20,000 x 1 KiB backlog and after 5 s of sustained load; CPU over that load; recovered RSS 5 s later. CPU is thousandths of one core. wrapper_kib_raw is gcloud's RSS, excluded from Java's. artifact_kib is the binary or the emulator jar without a JVM."
     let java: Vec<Map<str, u64>> = []

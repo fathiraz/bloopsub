@@ -1,7 +1,7 @@
 namespace bloopsub.tests.local
 
 test "local callback refuses redirects and times out a slow peer without blocking the listener" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if bloopsub.tests.compat.live_target()? is .Some(addr) {
             let base = bloopsub.tests.compat.callback_url()?
             for route in ["redirect","slow"] {

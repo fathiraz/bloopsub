@@ -18,7 +18,7 @@ pub fn endpoint(value: str) -> std.sys.SocketAddr fails { std.Malformed } {
 }
 
 pub fn connect(addr: std.sys.SocketAddr) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status } {
     let config = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
         .with_private_ips()

@@ -59,7 +59,7 @@ priv fn wrapped(r: bloopsub.tests.callback.Receipt) -> Wrapped needs { std.test.
 }
 
 test "workflow five failures transfer one message" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = fresh_project()
             let path = "/${project.split("/")[1]}"
@@ -144,7 +144,7 @@ test "workflow five failures transfer one message" {
 }
 
 test "workflow wrapped filter" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = fresh_project()
             let path = "/${project.split("/")[1]}"
@@ -184,7 +184,7 @@ test "workflow wrapped filter" {
 }
 
 test "workflow push configuration and options" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = fresh_project()
             let path = "/${project.split("/")[1]}"
@@ -235,7 +235,7 @@ test "workflow push configuration and options" {
 }
 
 test "workflow seven pull attempts transfer once" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = fresh_project()
             let topic = "$project/topics/source"

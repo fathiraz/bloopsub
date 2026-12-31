@@ -1,7 +1,7 @@
 namespace bloopsub.tests.benchmark
 
 priv fn delivery_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -75,7 +75,7 @@ priv fn delivery_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench delivery" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("DELIVERY", "*_rate is messages per second for publishing, draining and acknowledging 1,000 x 1 KiB in batches of 100. *_ns come from 100 single-message publish, pull, nack, redeliver and ack cycles.", { addr => delivery_trial(addr)? })?
     }
 }

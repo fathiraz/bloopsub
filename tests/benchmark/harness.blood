@@ -17,17 +17,17 @@ priv struct Manifest {
 }
 
 priv fn call(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = ch.unary(method.path, body, grpc.CallOptions.default())?
 }
 
 priv fn rpc(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     ch.unary(method.path, body, grpc.CallOptions.default())?.payload
 }
 
 priv fn timed(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let start = std.sys.Clock.now()
     call(mut ch, method, body)?
     std.sys.Clock.now() - start
@@ -44,14 +44,14 @@ priv fn percentiles(mut out: Map<str, u64>, name: str, samples: Vec<u64>) fails 
 }
 
 priv fn median_call(mut ch: grpc.Channel, method: proto.MethodDesc, bodies: Vec<Vec<u8>>) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, NotFound } {
     let samples: Vec<u64> = []
     for body in bodies { samples.push(timed(mut ch, method, body)?) }
     rank(samples, 50)?
 }
 
 priv fn median_refusal(mut ch: grpc.Channel, path: str, body: [u8], want: grpc.Code) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { NotFound } {
     let samples: Vec<u64> = []
     for _ in 0..OPS {
         let start = std.sys.Clock.now()
@@ -73,7 +73,7 @@ priv fn make_batch(n: u64) -> Vec<google.pubsub.v1.PubsubMessage> {
 }
 
 priv fn publish_ids(mut ch: grpc.Channel, topic: str, batch: Vec<google.pubsub.v1.PubsubMessage>, count: u64) -> std.Set<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: batch.clone() }.encode()
     let ids: std.Set<str> = std.Set.new()
     for _ in 0..count {
@@ -85,23 +85,23 @@ priv fn publish_ids(mut ch: grpc.Channel, topic: str, batch: Vec<google.pubsub.v
 }
 
 priv fn publish_thousand(mut ch: grpc.Channel, topic: str) -> std.Set<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     publish_ids(mut ch, topic, make_batch(BATCH), TOTAL / BATCH)?
 }
 
 priv fn pull(mut ch: grpc.Channel, sub: str, max: u64) -> Vec<google.pubsub.v1.ReceivedMessage>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error } {
     let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max.to_i32(), return_immediately: true }
     google.pubsub.v1.PullResponse.decode(rpc(mut ch, google.pubsub.v1.SUBSCRIBER_PULL, req.encode())?, proto.Options {})?.received_messages
 }
 
 priv fn ack(mut ch: grpc.Channel, sub: str, move ids: Vec<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     call(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids }.encode())?
 }
 
 priv fn drain(mut ch: grpc.Channel, sub: str, want: std.Set<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let seen: std.Set<str> = std.Set.new()
     while seen.len() < want.len() {
         let msgs = pull(mut ch, sub, BATCH)?
@@ -117,22 +117,22 @@ priv fn drain(mut ch: grpc.Channel, sub: str, want: std.Set<str>)
 }
 
 priv fn make_topic(mut ch: grpc.Channel, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: name.clone() }.encode())?
 }
 
 priv fn make_sub(mut ch: grpc.Channel, name: str, topic: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone(), ack_deadline_seconds: 60 }.encode())?
 }
 
 priv fn drop_sub(mut ch: grpc.Channel, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: name.clone() }.encode())?
 }
 
 priv fn drop_topic(mut ch: grpc.Channel, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic: name.clone() }.encode())?
 }
 

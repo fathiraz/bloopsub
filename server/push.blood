@@ -43,7 +43,7 @@ priv fn push_config() -> http.ClientReactorConfig {
 }
 
 priv fn submit(mut client: http.ClientReactorCore, p: bloopsub.broker.Push, now: u64) -> Option<http.ReactorTicket>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let (ip, _) = bloopsub.broker.callback_addr(p.config.push_endpoint) ?? return .None
     let req = post(p) ?? return .None
     let prepared = push_config().prepare_request(move req, .None, [ip]) ?? return .None
@@ -63,7 +63,7 @@ priv fn complete(mut active: Map<u64,http.ReactorTicket>, mut b: bloopsub.broker
 }
 
 priv fn pump(mut client: http.ClientReactorCore, mut active: Map<u64,http.ReactorTicket>, mut b: bloopsub.broker.Broker, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if active.len() > 0 {
         for seq in active.keys_view() {
             if !b.push_active(seq) {

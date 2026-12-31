@@ -9,7 +9,7 @@ priv fn inputs(l: Load) -> Map<str, u64> {
 }
 
 priv fn finite_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status, proto.Error, Invalid, NotFound } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -22,7 +22,7 @@ priv fn finite_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 priv fn sustained_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status, proto.Error, Invalid } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -33,7 +33,7 @@ priv fn sustained_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 priv fn size_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status, proto.Error, Invalid } {
     let ch = bloopsub.tests.compat.tuned(addr)?
     defer grpc.Channel.close(move ch)
@@ -60,7 +60,7 @@ priv const EACH: Load = Load { messages: 200, bytes: 1024, batch: 20 }
 
 /// One client. Every client is connected and set up before any starts.
 priv fn client(addr: std.sys.SocketAddr, project: str, gate: std.sync.Latch) -> Option<(u64, u64)>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let counted = false
     let span: Option<(u64, u64)> = try {
         let ch = bloopsub.tests.compat.connect(addr)?
@@ -85,7 +85,7 @@ priv fn client(addr: std.sys.SocketAddr, project: str, gate: std.sync.Latch) -> 
 }
 
 priv fn clients_rate(addr: std.sys.SocketAddr, n: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } fails { Invalid } {
     let project = fresh("conc")
     let gate = std.sync.Latch.new(n)
     // One level of workers runs at most 64 at once.
@@ -106,32 +106,32 @@ priv fn clients_rate(addr: std.sys.SocketAddr, n: u64) -> u64
 }
 
 priv fn concurrency_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Invalid } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } fails { Invalid } {
     let out = inputs(EACH)
     for n in [1u64, 10, 100] { out.insert("clients_${n}_rate", clients_rate(addr, n)?) }
     out
 }
 
 test "bench finite" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("FINITE", "1,000 x 1 KiB in batches of 100. *_rate is messages per second, equal to KiB per second, for publish alone and for the whole publish, pull and ack trip. delivery_* is the time from publish to receipt.", { addr => finite_trial(addr)? })?
     }
 }
 
 test "bench sustained" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("SUSTAINED", "Batches of 100 x 1 KiB, each published, pulled and acknowledged before the next. After 5 s of warm-up, only batches settled wholly inside the following 30 s count.", { addr => sustained_trial(addr)? })?
     }
 }
 
 test "bench size" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("SIZE", "KiB per second for publish, pull and ack: 1,000 x 128 B in batches of 100, then single messages of 1 MiB (20), 9 MiB (3) and the 11,000,000 encoded byte boundary (3). Publishes above 2 MiB open their own connection.", { addr => size_trial(addr)? })?
     }
 }
 
 test "bench concurrency" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         measure("CONCURRENCY", "Aggregate messages per second with 1, 10 and 100 clients. Each has its own connection, topic and subscription, starts together with the others and settles 200 x 1 KiB in batches of 20.", { addr => concurrency_trial(addr)? })?
     }
 }

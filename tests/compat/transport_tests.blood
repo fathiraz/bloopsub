@@ -18,7 +18,7 @@ priv struct PublishReceipt {
 }
 
 priv fn check_wake(addr: std.sys.SocketAddr, stream: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, http.Client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, http.Client, tls.Tls }
     fails { http.ClientError, grpc.Status, proto.Error, NotFound, std.json.Bad } {
     let project = "projects/demo-${std.sys.Clock.now()}"
     let topic = "$project/topics/events"
@@ -60,19 +60,19 @@ priv fn check_wake(addr: std.sys.SocketAddr, stream: bool)
 }
 
 test "transport idle stream wakes on REST publish" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) { check_wake(addr, true)? }
     }
 }
 
 test "transport unary pull waits for publish" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) { check_wake(addr, false)? }
     }
 }
 
 test "transport unknown method is unimplemented" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)

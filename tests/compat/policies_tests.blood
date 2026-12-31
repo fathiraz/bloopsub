@@ -14,7 +14,7 @@ priv fn pol_msg(label: str, pairs: [(str, str)]) -> google.pubsub.v1.PubsubMessa
 
 priv fn pol_drain_stream(mut ch: grpc.Channel, rx: grpc.CallReceiver, want: u64)
     -> Vec<google.pubsub.v1.ReceivedMessage>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let out: Vec<google.pubsub.v1.ReceivedMessage> = []
     while out.len() < want {
         let data = ch.recv(rx)? ?? fail NotFound {}
@@ -30,7 +30,7 @@ priv fn check_filtered_delivery(
     filter: str,
     inputs: Vec<google.pubsub.v1.PubsubMessage>,
     matches: [str],
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let project = del_project()
     let topic = "$project/topics/delivery"
     let control = "$project/subscriptions/control"
@@ -92,7 +92,7 @@ priv fn pol_base_inputs() -> Vec<google.pubsub.v1.PubsubMessage> {
 }
 
 test "compat rest subscription filter" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/alpha"
@@ -127,7 +127,7 @@ test "compat rest subscription filter" {
 }
 
 test "compat filter exists" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -137,7 +137,7 @@ test "compat filter exists" {
 }
 
 test "compat filter negated predicates" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -150,7 +150,7 @@ test "compat filter negated predicates" {
 }
 
 test "compat filter has prefix" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -161,7 +161,7 @@ test "compat filter has prefix" {
 }
 
 test "compat filter compounds" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -199,7 +199,7 @@ test "compat filter compounds" {
 }
 
 test "compat filter quoted literals" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -226,7 +226,7 @@ priv fn pol_data(m: google.pubsub.v1.ReceivedMessage) -> str fails { NotFound } 
 }
 
 priv fn pol_create_ordered_sub(mut ch: grpc.Channel, sub: str, topic: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = ch.unary(
         google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path,
         google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_message_ordering: true }.encode(),
@@ -239,7 +239,7 @@ priv fn pol_ord_msg(label: str, key: str) -> google.pubsub.v1.PubsubMessage {
 }
 
 test "compat ordering pull" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/ordered"
@@ -272,7 +272,7 @@ test "compat ordering pull" {
 }
 
 test "compat ordering stream" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/ordered"
@@ -309,7 +309,7 @@ priv fn pol_check_retry(
     sub: str,
     want_deadline: i32,
     want_bounds: Option<(i64, i32, i64, i32)>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let got = google.pubsub.v1.Subscription.decode(ch.unary(
         google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION.path,
         google.pubsub.v1.GetSubscriptionRequest { subscription: sub.clone() }.encode(),
@@ -328,7 +328,7 @@ priv fn pol_check_retry(
 }
 
 test "compat rest retry policy" {
-    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/alpha"
@@ -377,7 +377,7 @@ test "compat rest retry policy" {
 }
 
 priv fn pol_retry_attempt_ms(mut ch: grpc.Channel, sub: str) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     let start = std.sys.Clock.now()
     loop {
         let msgs = google.pubsub.v1.PullResponse.decode(ch.unary(
@@ -396,7 +396,7 @@ priv fn pol_retry_attempt_ms(mut ch: grpc.Channel, sub: str) -> u64
 }
 
 test "compat retry repeated nack timing" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/retry"

@@ -1,7 +1,7 @@
 namespace bloopsub.tests.benchmark
 
 priv fn meta_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { grpc.Status, NotFound } {
     let ch = bloopsub.tests.compat.connect(addr)?
     defer grpc.Channel.close(move ch)
@@ -47,7 +47,7 @@ priv fn meta_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
 }
 
 test "bench meta" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         measure("META", "*_ns are medians of 50 calls. Lists hold 50 resources. Updates set topic retention and the subscription ack deadline.", { addr => meta_trial(addr)? })?
     }
 }

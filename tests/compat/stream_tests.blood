@@ -1,14 +1,14 @@
 namespace bloopsub.tests.compat
 
 priv fn st_open(mut ch: grpc.Channel, req: Option<google.pubsub.v1.StreamingPullRequest>) -> (grpc.CallSender, grpc.CallReceiver)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(10000), .Open)?
     if req is .Some(r) { ch.send(tx, r.encode())? }
     (tx, rx)
 }
 
 priv fn st_one(mut ch: grpc.Channel, rx: grpc.CallReceiver, msg_id: str) -> google.pubsub.v1.ReceivedMessage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     loop {
         let data = ch.recv(rx)? ?? fail NotFound {}
         let msgs = google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages
@@ -21,7 +21,7 @@ priv fn st_one(mut ch: grpc.Channel, rx: grpc.CallReceiver, msg_id: str) -> goog
 }
 
 priv fn st_half_close(mut ch: grpc.Channel, tx: grpc.CallSender, rx: grpc.CallReceiver)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error } {
     ch.half_close(tx)?
     loop {
         let .Some(data) = ch.recv(rx)? else { return }
@@ -31,7 +31,7 @@ priv fn st_half_close(mut ch: grpc.Channel, tx: grpc.CallSender, rx: grpc.CallRe
 }
 
 priv fn st_require_live(mut ch: grpc.Channel, sub: str, lease: google.pubsub.v1.ReceivedMessage)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
     let _ = del_immediate(mut ch, sub, 1, 0)?
     assert del_modack(mut ch, sub, [lease.ack_id.clone()], 0).is_none()
     let redeliv = del_immediate(mut ch, sub, 1, 1)?[0].clone()
@@ -42,12 +42,12 @@ priv fn st_require_live(mut ch: grpc.Channel, sub: str, lease: google.pubsub.v1.
 }
 
 priv fn st_send_err_ok(mut ch: grpc.Channel, tx: grpc.CallSender, req: google.pubsub.v1.StreamingPullRequest)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _: Option<()> = try ch.send(tx, req.encode())
 }
 
 test "compat stream handshake" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -87,7 +87,7 @@ test "compat stream handshake" {
 }
 
 test "compat stream inline control" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -123,7 +123,7 @@ test "compat stream inline control" {
 }
 
 test "compat stream foreign ack" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -153,7 +153,7 @@ test "compat stream foreign ack" {
 }
 
 test "compat stream ack and nack" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -179,7 +179,7 @@ test "compat stream ack and nack" {
 }
 
 test "compat stream half close before handshake" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -191,7 +191,7 @@ test "compat stream half close before handshake" {
 }
 
 test "compat stream half close with live lease" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -211,7 +211,7 @@ test "compat stream half close with live lease" {
 }
 
 test "compat stream competing consumers" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"
@@ -272,7 +272,7 @@ test "compat stream competing consumers" {
 }
 
 test "compat stream reconnect" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             for same in [true, false] {
                 let project = del_project()
@@ -309,7 +309,7 @@ test "compat stream reconnect" {
 }
 
 test "compat stream large message" {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             let project = del_project()
             let topic = "$project/topics/delivery"

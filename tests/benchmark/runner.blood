@@ -76,7 +76,7 @@ priv fn invalidate(names: [str], info: Manifest) needs { std.sys.Fs } fails { st
 }
 
 priv fn one(name: str, info: Manifest, scratch: str, callback: str, signals: std.sys.SignalWatcher)
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     match name {
         "startup" => startup(scratch, signals, info.clone())?,
         "process" => process(scratch, signals, info.clone())?,
@@ -86,7 +86,7 @@ priv fn one(name: str, info: Manifest, scratch: str, callback: str, signals: std
 
 /// Runs each suite and returns how many failed.
 priv fn each(names: [str], info: Manifest, scratch: str, callback: str, signals: std.sys.SignalWatcher) -> u64
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     let failed: u64 = 0
     for name in names {
         uninterrupted(signals)?
@@ -106,7 +106,7 @@ priv fn each(names: [str], info: Manifest, scratch: str, callback: str, signals:
 }
 
 priv fn served(names: [str], info: Manifest, scratch: str, signals: std.sys.SignalWatcher) -> u64
-    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     if names.is_empty() { return 0 }
     let log = "$scratch/receipts.jsonl"
     std.sys.write_text(log, "")?
@@ -126,7 +126,7 @@ priv fn served(names: [str], info: Manifest, scratch: str, signals: std.sys.Sign
     each(names, info, scratch, callback, signals)?
 }
 
-priv fn run_all(names: [str]) -> u64 needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+priv fn run_all(names: [str]) -> u64 needs { std.sys.Host, http.HostLookup, tls.Tls } fails { Invalid, std.sys.IoError } {
     invalidate(names, Manifest { host: "", versions: "", binary_sha256: "", workload: "" })?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
@@ -144,7 +144,7 @@ priv fn run_all(names: [str]) -> u64 needs { std.sys.Host, http.HostLookup } fai
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         let names = select(std.os.args()) catch {
             Invalid { reason } => {
                 std.sys.Stdio.eprintln("bench: $reason\nusage: bench [suite...]\nsuites: ${std.text.join(SUITES.to_vec(), " ")}")
