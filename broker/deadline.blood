@@ -24,7 +24,8 @@ priv fn deadline_next(dq: DeadlineQueue) -> Option<u64> {
 }
 
 /// Slots cannot run out: one is held per lease or retry, each of those needs 8 bytes of the broker budget, and
-/// `TIMER_SLOTS` is far above budget / 8 (pinned by the test `broker timer slots outnumber what the budget allows`).
+/// `Broker.with_budget` caps the budget so that `TIMER_SLOTS` stays far above budget / 8 (pinned by the test
+/// `broker timer slots outnumber what the budget allows`).
 priv fn deadline_push(mut dq: DeadlineQueue, seq: u64, due_ns: u64) -> u64 {
     let slot = if (try dq.free.pop()) is .Ok(reused) {
         reused
