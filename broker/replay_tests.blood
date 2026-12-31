@@ -368,3 +368,25 @@ test "broker ordering snapshot and seek keep messages waiting behind a leased ke
         assert b.used == base
     }
 }
+
+test "broker snapshot delete keeps what the older snapshots still need" {
+    provide { std.sys.Clock.Test } {
+        let third = "projects/demo-lease/snapshots/third"
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let base = b.used
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        let _ = lease_publish(mut b, "b")?
+        let _ = r_snap(mut b, SNAP2, L_SUB_A)?
+        let _ = lease_publish(mut b, "c")?
+        let _ = r_snap(mut b, third, L_SUB_A)?
+        let _ = lease_publish(mut b, "d")?
+        b.delete_snapshot(third)?
+        assert r_drain(mut b, L_SUB_A)? == "bcd"
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert r_drain(mut b, L_SUB_A)? == "bcd"
+        b.delete_snapshot(SNAP)?
+        b.delete_snapshot(SNAP2)?
+        assert b.messages.len() == 0 && b.used == base && b.logs.len() == 0
+    }
+}
