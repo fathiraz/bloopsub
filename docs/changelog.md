@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/fathiraz/bloopsub/compare/v0.1.0...v0.1.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* drop the launch film noise bed and publish the quieter cut ([fa10ca2](https://github.com/fathiraz/bloopsub/commit/fa10ca23e647535a5b6a6cdb47564dd6d336dcb9))
+
 ## v0.1.0
 
 First public release of bloopsub, an in-memory Google Pub/Sub emulator written in Blood.
