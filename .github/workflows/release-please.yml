@@ -22,7 +22,7 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
       - name: Run CI on the release pull request
-        if: steps.rp.outputs.prs_created == 'true'
+        if: steps.rp.outputs.prs_created == 'true' && steps.rp.outputs.pr != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ fromJSON(steps.rp.outputs.pr).headBranchName }}
