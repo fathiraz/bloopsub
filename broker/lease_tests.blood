@@ -250,30 +250,6 @@ test "broker pull enforces 4 MiB batch and 11 MiB single cap" {
     }
 }
 
-test "broker lease batch rolls back when timer capacity exhausted" {
-    provide { std.sys.Clock.Test } {
-        let b = Broker.new()
-        lease_setup(mut b, [L_SUB_A])?
-        let id1 = lease_publish(mut b, "first")?
-        let id2 = lease_publish(mut b, "second")?
-        let used_before = b.used
-        let seq_before = b.lease_seq
-        b.deadlines.next_slot = std.sys.TIMER_SLOTS
-        let r = try b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: 2, return_immediately: true })
-        if r is .Err(e) { assert e.code == .ResourceExhausted } else { assert false }
-        assert (b.queues.get_view(L_SUB_A) ?? fail NotFound {}).len() == 2
-        assert b.used == used_before
-        assert b.lease_seq == seq_before
-        assert b.next_deadline().is_none()
-        // Restore capacity and verify both messages remain deliverable in order.
-        b.deadlines.next_slot = 0
-        let got = lease_pull(mut b, L_SUB_A, 2)?
-        assert got.len() == 2
-        assert (got[0].message ?? fail NotFound {}).message_id == id1
-        assert (got[1].message ?? fail NotFound {}).message_id == id2
-    }
-}
-
 test "broker pull rejects a negative message count" {
     provide { std.sys.Clock.Test } {
         let b = Broker.new()
@@ -283,4 +259,9 @@ test "broker pull rejects a negative message count" {
         assert ((try b.pull(req)).err() ?? fail NotFound {}).code == .InvalidArgument
         assert lease_pull(mut b, L_SUB_A, 1)?.len() == 1
     }
+}
+
+test "broker timer slots outnumber what the budget allows" {
+    // A slot is held per lease or retry and each needs 8 bytes of budget, so the pool cannot run out.
+    assert std.sys.TIMER_SLOTS > Broker.new().budget / 8
 }

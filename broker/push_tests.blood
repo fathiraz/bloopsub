@@ -103,20 +103,6 @@ test "broker push rejects message exceeding Pull single-message limit" {
     assert (try check_push_size(cfg, PUSH_SUB, big)).is_err()
 }
 
-test "broker push waits for free timer capacity without another publish" {
-    provide { std.sys.Clock.Test } {
-        let b = Broker.new()
-        lease_setup(mut b, [])?
-        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_A, CALLBACK))?
-        let id = lease_publish(mut b, "first")?
-        b.deadlines.next_slot = std.sys.TIMER_SLOTS
-        assert b.next_push(0).is_none()
-        b.deadlines.next_slot = 0
-        let p = b.next_push(0) ?? fail NotFound {}
-        assert p.msg.message_id == id
-    }
-}
-
 test "broker push rejects oversized wrapped bodies before spending IDs or changing pull backlog" {
     provide { std.sys.Clock.Test } {
         let b = Broker.new()

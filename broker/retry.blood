@@ -92,14 +92,12 @@ priv fn retry_requeue_or_delay(mut b: Broker, msg_id: u64, sub: str, generation:
         0
     }
     if pushed { delay = std.num.max(delay, 1_000_000_000) }
-    if delay > 0 && deadline_has_capacity(b.deadlines, 1) {
+    if delay > 0 {
         let seq = RETRY_TAG + b.retry_seq + 1
-        let due_ns = if delay > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + delay }
-        if (try deadline_push(mut b.deadlines, seq, due_ns)) is .Ok(slot) {
-            b.retry_seq += 1
-            b.retries.insert(seq, RetryEntry { msg_id, sub: sub.clone(), slot })
-            return
-        }
+        let slot = deadline_push(mut b.deadlines, seq, std.u64.saturating_add(now_ns, delay))
+        b.retry_seq += 1
+        b.retries.insert(seq, RetryEntry { msg_id, sub: sub.clone(), slot })
+        return
     }
     if b.queues.remove(sub) is .Some(q) {
         q.push_back(msg_id)
@@ -128,10 +126,5 @@ priv fn retry_clear_sub(mut b: Broker, sub: str, generation: u64) {
         deadline_cancel(mut b.deadlines, entry.slot)
         drop_reference(mut b, entry.msg_id)
     }
-    let prefix = "$generation:"
-    let drop_attempts: Vec<str> = []
-    for k in b.attempts.keys_view() {
-        if k.starts_with(prefix) { drop_attempts.push(k.clone()) }
-    }
-    for k in drop_attempts { let _ = b.attempts.remove(k) }
+    drop_prefixed(mut b.attempts, "$generation:")
 }

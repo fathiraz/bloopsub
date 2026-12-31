@@ -79,15 +79,14 @@ priv fn ordering_parked(b: Broker, generation: u64) -> Vec<u64> {
 }
 
 priv fn ordering_clear_sub(mut b: Broker, generation: u64) {
-    let prefix = "$generation:"
+    drop_prefixed(mut b.in_flight_keys, "$generation:")
+    drop_prefixed(mut b.park_rank, "$generation:")
+}
+
+priv fn drop_prefixed<V>(mut m: Map<str, V>, prefix: str) {
     let drop: Vec<str> = []
-    for k in b.in_flight_keys.keys_view() {
+    for k in m.keys_view() {
         if k.starts_with(prefix) { drop.push(k.clone()) }
     }
-    for k in drop { let _ = b.in_flight_keys.remove(k) }
-    let ranks: Vec<str> = []
-    for k in b.park_rank.keys_view() {
-        if k.starts_with(prefix) { ranks.push(k.clone()) }
-    }
-    for k in ranks { let _ = b.park_rank.remove(k) }
+    for k in drop { let _ = m.remove(k) }
 }

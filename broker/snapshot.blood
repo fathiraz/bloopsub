@@ -27,8 +27,11 @@ priv struct History {
 }
 
 priv fn wall_stamp() -> google.protobuf.Timestamp needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall().ns
-    google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }
+    stamp_from_ns(std.sys.Clock.wall().ns)
+}
+
+priv fn stamp_from_ns(ns: i64) -> google.protobuf.Timestamp {
+    google.protobuf.Timestamp { seconds: ns / 1_000_000_000, nanos: (ns % 1_000_000_000).to_i32() }
 }
 
 priv fn stamp_before(a: google.protobuf.Timestamp, b: google.protobuf.Timestamp) -> bool {

@@ -167,9 +167,5 @@ pub fn Broker.delete_subscription(mut b: Broker, name: str) fails { bloopsub.api
     clear_backlog(mut b, name, generation)
     clear_held(mut b, generation)
     if b.history.remove(name) is .Some(h) { drop_shares(mut b, h.retained.items_view()) }
-    for id in b.waiters.keys_view() {
-        if b.waiters.get_view(id) is .Some(w) {
-            if w.request.subscription == name { let _ = b.ready.insert(id) }
-        }
-    }
+    wake_subscription_waiters(mut b, name)
 }

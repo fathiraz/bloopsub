@@ -96,7 +96,6 @@ priv fn reset_push(mut b: Broker, name: str) {
 
 pub fn Broker.next_push(mut b: Broker, now_ns: u64) -> Option<Push> {
     let _ = b.expire(now_ns)
-    if !deadline_has_capacity(b.deadlines, 1) { return .None }
     while b.push_ready.len() > 0 {
         let name = b.push_ready.items_view()[0].clone()
         let _ = b.push_ready.remove(name)
