@@ -30,8 +30,8 @@ priv fn check_filtered_delivery(
     filter: str,
     inputs: Vec<google.pubsub.v1.PubsubMessage>,
     matches: [str],
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
-    let project = del_project()
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts, tls.Tls } fails { grpc.Status, proto.Error, NotFound } {
+    let project = fresh_project()
     let topic = "$project/topics/delivery"
     let control = "$project/subscriptions/control"
     let pull_sub = "$control-filter-pull"
@@ -94,7 +94,7 @@ priv fn pol_base_inputs() -> Vec<google.pubsub.v1.PubsubMessage> {
 test "compat rest subscription filter" {
     provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/alpha"
             let filtered = "$project/subscriptions/filtered"
             let control = "$project/subscriptions/control"
@@ -241,7 +241,7 @@ priv fn pol_ord_msg(label: str, key: str) -> google.pubsub.v1.PubsubMessage {
 test "compat ordering pull" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/ordered"
             let sub = "$project/subscriptions/ordered"
             let ch = connect(addr)?
@@ -274,7 +274,7 @@ test "compat ordering pull" {
 test "compat ordering keeps publish order across keys after acks" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/ordered"
             let sub = "$project/subscriptions/ordered"
             let ch = connect(addr)?
@@ -298,7 +298,7 @@ test "compat ordering keeps publish order across keys after acks" {
 test "compat ordering stream" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/ordered"
             let sub = "$project/subscriptions/ordered"
             let ch = connect(addr)?
@@ -354,7 +354,7 @@ priv fn pol_check_retry(
 test "compat rest retry policy" {
     provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/alpha"
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -422,7 +422,7 @@ priv fn pol_retry_attempt_ms(mut ch: grpc.Channel, sub: str) -> u64
 test "compat retry repeated nack timing" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/retry"
             let nopol = "$project/subscriptions/nopol"
             let backed = "$project/subscriptions/backed"

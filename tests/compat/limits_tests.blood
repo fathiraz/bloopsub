@@ -38,7 +38,7 @@ priv fn check_payload(received: Vec<google.pubsub.v1.ReceivedMessage>, data: [u8
 test "compat limits 9 MiB delivery reaches a tuned client" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let sub = "$project/subscriptions/reader"
             let ch = tuned(addr)?
@@ -64,7 +64,7 @@ test "compat limits 9 MiB delivery reaches a tuned client" {
 test "compat limits default client rejects 9 MiB delivery" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let sub = "$project/subscriptions/reader"
             let ch = connect(addr)?
@@ -86,7 +86,7 @@ test "compat limits default client rejects 9 MiB delivery" {
 test "compat limits publish encoded boundary" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let sub = "$project/subscriptions/reader"
             let ch = tuned(addr)?
@@ -115,7 +115,7 @@ test "compat limits publish encoded boundary" {
 test "compat limits stream half close ends ok" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let sub = "$project/subscriptions/reader"
             let ch = connect(addr)?
@@ -142,7 +142,7 @@ test "compat limits stream timeout before first frame" {
 test "compat limits streams on one connection are independent" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let sub = "$project/subscriptions/reader"
             let ch = connect(addr)?
@@ -184,7 +184,7 @@ priv fn one_byte_messages(n: u64) -> Vec<google.pubsub.v1.PubsubMessage> {
 test "compat limits publish count boundary" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
@@ -202,7 +202,7 @@ test "compat limits publish count boundary" {
 test "compat limits malformed batch delivers nothing" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let topic = "$project/topics/events"
             let subs: Vec<str> = ["$project/subscriptions/first", "$project/subscriptions/second"]
             let ch = connect(addr)?
@@ -223,7 +223,7 @@ test "compat limits malformed batch delivers nothing" {
 test "compat limits publish checks topic before batch" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let ch = connect(addr)?
             defer grpc.Channel.close(move ch)
             let empty = google.pubsub.v1.PublishRequest { topic: "$project/topics/missing" }
@@ -237,7 +237,7 @@ test "compat limits publish checks topic before batch" {
 test "compat limits oversized publish fails before topic checks" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = "projects/demo-${std.sys.Clock.now()}"
+            let project = fresh_project()
             let (missing, _) = wire_call(addr, .Some(publish_of_size("$project/topics/events", 11_000_001)))?
             assert missing == "8"
             let (malformed, _) = wire_call(addr, .Some(publish_of_size("$project/topics/ab", 11_000_001)))?

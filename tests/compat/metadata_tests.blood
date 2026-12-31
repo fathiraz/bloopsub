@@ -15,8 +15,15 @@ priv fn code(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> grpc
     }
 }
 
-priv fn fresh_project() -> str needs { std.sys.Clock } {
-    "projects/demo-${std.sys.Clock.now()}"
+/// The live tests run in parallel against one server and a coarse timer can repeat, so the clock alone is not unique.
+priv fn fresh_project() -> str needs { std.sys.Clock, std.sys.Random } {
+    "projects/demo-${std.sys.Clock.now()}-${std.rand.below(1_000_000) ?? 0}"
+}
+
+test "compat fresh projects differ even when the clock repeats" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        assert fresh_project() != fresh_project()
+    }
 }
 
 priv fn label(key: str, value: str) -> google.pubsub.v1.Topic_LabelsEntry {

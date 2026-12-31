@@ -4,13 +4,10 @@ priv fn text_of(r: http.ClientResponse) -> str {
     std.text.from_utf8(r.body) ?? ""
 }
 
-priv fn rest_project() -> str needs { std.sys.Clock } {
-    "projects/demo-${std.sys.Clock.now()}"
-}
 
 priv fn check_rest_topic_crud(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     let alpha = "$project/topics/alpha"
     let bravo = "$project/topics/bravo"
     let labeled = "$project/topics/labels"
@@ -38,8 +35,8 @@ priv fn check_rest_topic_crud(addr: std.sys.SocketAddr)
 }
 
 priv fn check_rest_topic_pages(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     let alpha = "$project/topics/alpha"
     let bravo = "$project/topics/bravo"
     assert rest(addr, .Put, alpha, "{}")?.status == 200
@@ -54,8 +51,8 @@ priv fn check_rest_topic_pages(addr: std.sys.SocketAddr)
 }
 
 priv fn check_rest_system_parameters(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     assert rest(addr, .Put, "$project/topics/alpha", "{}")?.status == 200
     let sdk = rest(addr, .Get, "$project/topics?$$alt=json;enum-encoding=int", "")?
     assert sdk.status == 200 && text_of(sdk).contains("$project/topics/alpha")
@@ -71,8 +68,8 @@ priv fn rest_sub_ok(text: str, name: str, topic: str, deadline: i32, label: str)
 }
 
 priv fn check_rest_sub_routes(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     let topic = "$project/topics/alpha"
     let alpha = "$project/subscriptions/alpha"
     let bravo = "$project/subscriptions/bravo"
@@ -97,8 +94,8 @@ priv fn check_rest_sub_routes(addr: std.sys.SocketAddr)
 }
 
 priv fn check_rest_sub_pages(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     let topic = "$project/topics/alpha"
     let alpha = "$project/subscriptions/alpha"
     let bravo = "$project/subscriptions/bravo"
@@ -118,8 +115,8 @@ priv fn check_rest_sub_pages(addr: std.sys.SocketAddr)
 
 /// A body in Gson's lenient style, which Java accepts: single quotes, push and dead-letter settings.
 priv fn check_rest_lenient_quotes(addr: std.sys.SocketAddr)
-    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
-    let project = rest_project()
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = fresh_project()
     let dlq = "$project/topics/dlq-topic"
     assert rest(addr, .Put, dlq, "")?.status == 200
     let body = "{'topic':'$dlq','pushConfig':{'pushEndpoint':'http://localhost:8080/push'}, 'ackDeadlineSeconds':60, 'deadLetterPolicy':{'deadLetterTopic':'$dlq','maxDeliveryAttempts':5}, 'labels':{'note':'it\\'s \"quoted\"'}}"
@@ -171,7 +168,7 @@ test "compat rest accepts single-quoted json" {
 test "compat rest field aliases follow protobuf presence" {
     provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = rest_project()
+            let project = fresh_project()
             let topic = "$project/topics/source"
             let sub = "$project/subscriptions/reader"
             assert rest(addr, .Put, topic, "{}")?.status == 200

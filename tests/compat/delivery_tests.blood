@@ -1,8 +1,5 @@
 namespace bloopsub.tests.compat
 
-priv fn del_project() -> str needs { std.sys.Clock } {
-    "projects/demo-del-${std.sys.Clock.now()}"
-}
 
 priv fn del_create_topic(mut ch: grpc.Channel, topic: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
@@ -53,7 +50,7 @@ priv fn del_modack(mut ch: grpc.Channel, sub: str, ids: Vec<str>, seconds: i32) 
 test "compat delivery publish batch round trips fields" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -101,7 +98,7 @@ test "compat delivery publish batch round trips fields" {
 priv fn check_pull_cancel(addr: std.sys.SocketAddr)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, tls.Tls }
     fails { grpc.Status, proto.Error, NotFound } {
-    let project = del_project()
+    let project = fresh_project()
     let topic = "$project/topics/delivery"
     let sub = "$project/subscriptions/sub-0"
     let ch = connect(addr)?
@@ -140,7 +137,7 @@ test "compat delivery empty pull cancel releases waiter" {
 test "compat delivery deletion lifecycle" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let replacement = "$sub-replacement"
@@ -174,7 +171,7 @@ test "compat delivery deletion lifecycle" {
 test "compat delivery ack redelivery" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -202,7 +199,7 @@ test "compat delivery ack redelivery" {
 test "compat delivery ack isolation" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let a = "$project/subscriptions/sub-0"
             let b = "$project/subscriptions/sub-1"
@@ -237,7 +234,7 @@ test "compat delivery ack isolation" {
 test "compat delivery large message ack flow" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let other = "$project/subscriptions/sub-1"
