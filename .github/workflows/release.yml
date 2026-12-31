@@ -2,6 +2,11 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,14 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
       - uses: ./.github/actions/blood
       - name: Check workspace and build
         env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           PLATFORM: ${{ matrix.platform }}
           BLOOD_NO_VERDICT_CACHE: "1"
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           blood --frozen check
           blood --frozen lint
           blood --frozen test
@@ -34,7 +41,7 @@ jobs:
           blood --frozen run bloopsub.tools.site.main
           mkdir -p target/dist
           blood --frozen build bloopsub.app.main --release -o target/bloopsub
-          cp target/bloopsub "target/dist/bloopsub-$GITHUB_REF_NAME-$PLATFORM"
+          cp target/bloopsub "target/dist/bloopsub-$RELEASE_TAG-$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.platform }}
@@ -56,13 +63,19 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          mac="bloopsub-$GITHUB_REF_NAME-macos-arm64"
-          linux="bloopsub-$GITHUB_REF_NAME-linux-x86_64"
+          mac="bloopsub-$RELEASE_TAG-macos-arm64"
+          linux="bloopsub-$RELEASE_TAG-linux-x86_64"
           sha256sum "$mac" "$linux" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$mac" "$linux" SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "bloopsub $GITHUB_REF_NAME" \
-            --notes "Native binaries for macOS arm64 and Linux x86-64. Verify the download with SHA256SUMS before running it. See LICENSE and NOTICE in the tagged source for licenses."
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --title "bloopsub $RELEASE_TAG" \
+              --notes "Native binaries for macOS arm64 and Linux x86-64. Verify the download with SHA256SUMS before running it. See LICENSE and NOTICE in the tagged source for licenses."
+          fi
 
   verify:
     needs: publish
@@ -78,16 +91,18 @@ jobs:
       - name: Download published assets
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --pattern SHA256SUMS --pattern "bloopsub-$GITHUB_REF_NAME-$PLATFORM"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --pattern "bloopsub-$RELEASE_TAG-$PLATFORM"
       - name: Verify checksum and listener
         env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          file="bloopsub-$GITHUB_REF_NAME-$PLATFORM"
+          file="bloopsub-$RELEASE_TAG-$PLATFORM"
           awk -v file="$file" '$2 == file {print; count++} END {exit count != 1}' SHA256SUMS > selected
           shasum -a 256 -c selected
           chmod +x "$file"
