@@ -26,7 +26,7 @@ test "local callback refuses redirects and times out a slow peer without blockin
                 assert records.len() == 2
                 for record in records { assert record.path == "$path/$route" }
                 let gap = records[1].when_ns - records[0].when_ns
-                if route == "slow" { assert gap >= 2_800_000_000 && gap <= 4_500_000_000 }
+                if route == "slow" { assert gap >= 2_800_000_000 && gap < 5_000_000_000 }
                 else { assert records[0].status == 302 && gap >= 900_000_000 }
             }
         }

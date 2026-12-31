@@ -5,7 +5,18 @@
   "include-component-in-tag": false,
   "packages": {
     ".": {
-      "component": "bloopsub"
+      "component": "bloopsub",
+      "draft": true,
+      "force-tag-creation": true,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "app/cli.blood"
+        }
+      ],
+      "exclude-paths": [
+        "assets"
+      ]
     }
   }
 }

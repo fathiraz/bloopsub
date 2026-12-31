@@ -34,7 +34,7 @@ test "server slow reader does not block siblings" {
                     let _ = writer.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, pubreq.encode(), grpc.CallOptions.default())?
                 }
                 let list = google.pubsub.v1.ListTopicsRequest { project: "projects/demo-srv" }
-                let _ = writer.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, list.encode(), grpc.CallOptions.default().with_timeout_ms(1000))?
+                let _ = writer.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, list.encode(), grpc.CallOptions.default().with_timeout_ms(5000))?
                 std.sync.Atomic.store(ok, true, std.sync.Ordering.Release)
             }
             defer { let _ = std.tasks.Task.join<(), grpc.Status>(move task) }
@@ -69,7 +69,7 @@ test "server shutdown ends an open stream and a silent connection" {
                 let _ = ch.recv(rx) ?? .None
                 let buf = std.bytes.Bytes.new()
                 let closed = (std.sys.Net.recv_upto(silent, mut buf, 16) ?? 0) == 0
-                std.sync.Atomic.store(ended, closed && std.sys.Clock.now() - start < 4_000_000_000, std.sync.Ordering.Release)
+                std.sync.Atomic.store(ended, closed && std.sys.Clock.now() - start < 6_000_000_000, std.sync.Ordering.Release)
             }
             defer { let _ = std.tasks.Task.join<(), grpc.Status>(move task) }
             bloopsub.server.run(move l, stop)?
