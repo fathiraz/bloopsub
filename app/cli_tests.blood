@@ -78,7 +78,17 @@ test "cli help and version" {
     assert start.contains("--host-port") && start.contains("--project")
     let env = outcome(["env-init", "--help"])
     assert env.contains("--host-port") && env.contains("--shell") && env.contains("explicit")
-    assert outcome(["--version"]) == "bloopsub (devel)\n"
+}
+
+test "cli version is a release version" {
+    assert outcome(["--version"]) == "bloopsub $VERSION\n"
+    assert !VERSION.contains("devel")
+    let parts = VERSION.split(".")
+    assert parts.len() == 3
+    for part in parts {
+        let number: Option<u64> = try std.num.parse_u64(part)
+        assert number.is_some()
+    }
 }
 
 test "cli start binds loopback by default" {
