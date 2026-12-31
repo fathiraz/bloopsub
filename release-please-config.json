@@ -13,6 +13,9 @@
           "type": "generic",
           "path": "app/cli.blood"
         }
+      ],
+      "exclude-paths": [
+        "assets"
       ]
     }
   }
