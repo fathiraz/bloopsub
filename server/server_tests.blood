@@ -272,7 +272,10 @@ test "server send failure releases streaming waiter" {
         assert state.broker.waiter_count() == 1
         let h = http.H2Conn.open(.Server, h2_config(), mut c.tx)
         let ids = state.broker.take_ready()
-        assert (try wake_streams(mut c, mut h, mut state.broker, std.sys.Clock.now(), ids)).is_err()
+        // The stream is unknown to this connection: that one stream is dropped and the connection carries on.
+        wake_streams(mut c, mut h, mut state.broker, std.sys.Clock.now(), ids)?
+        assert state.broker.waiter_count() == 0
+        assert !c.pending()
         c.disconnect(mut state.broker)
         assert state.broker.waiter_count() == 0
     }
@@ -403,20 +406,30 @@ priv fn partial_frame(declared: u32, sent: u64) -> std.bytes.Bytes {
     frame
 }
 
-/// The streams the server reset. Reading `c.tx` also hands the client the server's window updates.
-priv fn resets(mut client: http.H2Conn, mut c: Conn) -> Vec<u32> fails { http.H2Error } {
-    let ids: Vec<u32> = []
+/// What the server sent back: the streams it reset, and the gRPC streams that ended with status OK.
+/// Reading `c.tx` also hands the client the server's window updates.
+priv fn replies(mut client: http.H2Conn, mut c: Conn) -> (Vec<u32>, Vec<u32>) fails { http.H2Error } {
+    let reset: Vec<u32> = []
+    let ok: Vec<u32> = []
     let at: u64 = 0
     loop {
         let next = client.receive_stream(c.tx, mut at, mut c.rx)?
         let .Some(event) = next else { break }
         match move event {
-            .Reset { stream, .. } => ids.push(stream),
+            .Reset { stream, .. } => reset.push(stream),
+            .Trailers { stream, trailers } => {
+                if field(trailers, "grpc-status") == .Some("0") { ok.push(stream) }
+            },
             _ => (),
         }
     }
     c.tx.consume(at)
-    ids
+    (reset, ok)
+}
+
+priv fn resets(mut client: http.H2Conn, mut c: Conn) -> Vec<u32> fails { http.H2Error } {
+    let (reset, _) = replies(mut client, mut c)?
+    reset
 }
 
 test "server caps buffered request bytes per connection" {
@@ -627,5 +640,36 @@ test "server closes a stalled half-request" {
         }
         assert closed.load(std.sync.Ordering.Acquire) == 1
         assert later.load(std.sync.Ordering.Acquire) == 1
+    }
+}
+
+priv fn unary(mut client: http.H2Conn, mut c: Conn, path: str, request: [u8]) -> u32 fails { http.H2Error, http.BadUrl, grpc.Status } {
+    let id = incoming_at(mut client, mut c, path, grpc.frame_message(request, .Identity, grpc.EnvelopeLimits {})?)?
+    client.send_data(id, [], true, mut c.rx)?
+    id
+}
+
+test "server stream send error keeps the connection" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let msg = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(4096, 0x61) }
+        let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+        let c = Conn.new(-1)
+        // This server queues at most 1 KiB of response body per stream, so the 4 KiB Pull reply cannot be sent.
+        let config = h2_config()
+        config.max_send_body = 1024
+        config.max_send_buffered = 2048
+        let h = http.H2Conn.open(.Server, config, mut c.tx)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let big = unary(mut client, mut c, "/google.pubsub.v1.Subscriber/Pull", google.pubsub.v1.PullRequest { subscription: SUB, max_messages: 1 }.encode())?
+        let small = unary(mut client, mut c, "/google.pubsub.v1.Publisher/GetTopic", google.pubsub.v1.GetTopicRequest { topic: TOPIC }.encode())?
+        receive_h2(mut c, mut h, mut state)?
+        assert !c.closing
+        assert !c.pending()
+        let (reset, ok) = replies(mut client, mut c)?
+        assert reset == [big]
+        assert ok == [small]
     }
 }
