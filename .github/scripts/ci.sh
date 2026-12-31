@@ -47,6 +47,8 @@ serve() {
   local callback_url
   callback_url=$(grep -m1 '^http://127.0.0.1:[0-9]*$' "$LOG_DIR/callback.err")
 
+  # A leftover server would answer /healthz and the tests would run against the wrong binary.
+  if healthy; then die "something already answers on 127.0.0.1:$PORT; stop it first"; fi
   "$BIN_DIR/bloopsub" start --host-port="127.0.0.1:$PORT" > "$LOG_DIR/bloopsub.log" 2>&1 &
   pids="$pids $!"
   wait_for $! "bloopsub" healthy
