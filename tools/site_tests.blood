@@ -47,9 +47,26 @@ test "site offers an opt-in launch film with a poster and text description" {
     let section = launch_film()
     assert section.contains("<video controls playsinline preload=\"none\"")
     assert section.contains("poster=\"assets/launch-poster.webp\"") && section.contains("src=\"assets/launch-film.mp4\"")
-    assert section.contains("three subscriptions") && !section.contains("autoplay")
     assert section.contains("src=\"assets/launch-captions.vtt\"") && section.contains("kind=\"captions\"")
-    assert section.contains("48 seconds")
+    assert !section.contains("autoplay")
+    assert section.contains("width=\"1920\"") && section.contains("height=\"1080\"")
+    assert section.contains("Drop-in replacement")
+    assert section.contains("package size") && section.contains("idle memory")
+    assert !section.contains("100%")
+    assert !section.contains("48 seconds")
+    assert section.contains("56 seconds")
+}
+
+test "launch captions carry the spoken script" {
+    provide { std.sys.Host } {
+        let captions = std.sys.Fs.read_text("assets/launch-captions.vtt")?
+        assert captions.contains("Hi.")
+        assert captions.contains("2.8 megabytes")
+        assert captions.contains("two hundred eleven times faster")
+        assert captions.contains("Idle memory")
+        assert captions.contains("Drop-in replacement")
+        assert !captions.contains("100%")
+    }
 }
 
 test "site leads with the verified HTTP startup comparison" {

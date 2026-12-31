@@ -112,14 +112,14 @@ priv fn launch_film() -> str {
     """
     <section id="film" class="film" aria-labelledby="film-title">
       <figure>
-        <video controls playsinline preload="none" poster="$POSTER" width="1280" height="720" aria-labelledby="film-title" aria-describedby="film-description">
+        <video controls playsinline preload="none" poster="$POSTER" width="1920" height="1080" aria-labelledby="film-title" aria-describedby="film-description">
           <source src="$FILM" type="video/mp4">
           <track src="$CAPTIONS" kind="captions" srclang="en" label="English">
           <a href="$FILM">Download the launch film</a>
         </video>
         <figcaption>
           <div><h2 id="film-title">One publish</h2>
-          <p id="film-description">48 seconds. Compare cold starts, follow a red droplet’s published order as three subscriptions acknowledge delivery, and see how to switch from Java.</p></div>
+          <p id="film-description">56 seconds. Compare package size, cold starts and idle memory, follow a walking droplet’s published order as three subscriptions acknowledge delivery, and see the Drop-in replacement that keeps your SDK.</p></div>
           <a href="$FILM" download>Download MP4</a>
         </figcaption>
       </figure>

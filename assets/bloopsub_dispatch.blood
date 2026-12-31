@@ -1,14 +1,17 @@
-/// Bloopsub launch film. The little publisher sends one order through a local relay.
+/// Bloopsub launch film. The walking droplet names the measured wins, then sends one order.
 namespace bloodshot.bloopsub_dispatch
 
-priv const END_MS: u64 = 48000
-priv const START_MS: u64 = 7000
-priv const PUBLISH_MS: u64 = 14000
-priv const DELIVERY_MS: u64 = 22000
-priv const ACK_MS: u64 = 32000
-priv const CLOSE_MS: u64 = 39000
-priv const WAKE_MS: u64 = 10300
-priv const SEND_MS: u64 = 16300
+priv const END_MS: u64 = 56000
+priv const SIZE_MS: u64 = 5000
+priv const START_MS: u64 = 11000
+priv const MEM_MS: u64 = 16600
+priv const PUBLISH_MS: u64 = 23400
+priv const DELIVERY_MS: u64 = 29000
+priv const ACK_MS: u64 = 35800
+priv const CLOSE_MS: u64 = 42200
+priv const ENDCARD_MS: u64 = 49800
+priv const WAKE_MS: u64 = 24000
+priv const SEND_MS: u64 = 24800
 
 @derive(Copy)
 priv struct Dispatch {
@@ -19,6 +22,7 @@ priv struct Dispatch {
     packet: bloodshot.MeshId
     avatar: bloodshot.MeshId
     eye: bloodshot.MeshId
+    band: bloodshot.MeshId
     light: bloodshot.MeshId
 }
 
@@ -30,6 +34,8 @@ priv fn smooth(t: u64, start: u64, length: u64) -> f32 {
 }
 
 priv fn change(t: u64, start: u64) -> bool { t >= bloodshot.ms(start) }
+
+priv fn cue(t: u64, start: u64, end: u64) -> bool { change(t, start) && !change(t, end) }
 
 priv fn drop() -> bloodshot.Mesh3D {
     bloodshot.Mesh3D.lathe([
@@ -50,25 +56,67 @@ priv fn body(t: u64, start: u64, length: u64) -> f32 {
     4.0 * u * (1.0 - u)
 }
 
+priv fn speaking(t: u64) -> bool {
+    cue(t, 400, 824) || cue(t, 1800, 3572) || cue(t, 5200, 6857) || cue(t, 7600, 8825)
+        || cue(t, 11200, 13756) || cue(t, 16800, 18665) || cue(t, 19200, 21075)
+        || cue(t, 23600, 24552) || cue(t, 29200, 31164) || cue(t, 36000, 37599)
+        || cue(t, 42400, 47582) || cue(t, 50000, 50924)
+}
+
+priv fn spoken(t: u64) -> str {
+    if cue(t, 400, 1174) { "Hi." }
+    else if cue(t, 1800, 3922) { "I rebuilt the Pub/Sub emulator." }
+    else if cue(t, 5200, 7207) { "It's 2.8 megabytes." }
+    else if cue(t, 7600, 9175) { "Java is fifty-four." }
+    else if cue(t, 11200, 14106) { "Startup is two hundred eleven times faster." }
+    else if cue(t, 16800, 19015) { "Idle memory is three megabytes." }
+    else if cue(t, 19200, 21425) { "Java is one hundred twenty-seven." }
+    else if cue(t, 23600, 24902) { "Publish an order." }
+    else if cue(t, 29200, 31514) { "One message. Three copies." }
+    else if cue(t, 36000, 37949) { "Every delivery gets an ACK." }
+    else if cue(t, 42400, 47932) { "Drop-in replacement. Keep your SDK, project ID and PUBSUB_EMULATOR_HOST." }
+    else if cue(t, 50000, 51274) { "Run it locally." }
+    else { "" }
+}
+
 priv fn blink(t: u64) -> f32 {
-    1.0 - 0.94 * (body(t, 3600, 180) + body(t, 11600, 170)
-                 + body(t, 18400, 175) + body(t, 41700, 180) + body(t, 46200, 170))
+    1.0 - 0.94 * (body(t, 900, 180) + body(t, 9800, 170) + body(t, 22800, 175)
+                 + body(t, 41200, 180) + body(t, 53200, 170))
 }
 
 priv fn mascot(r: Dispatch, mut s: bloodshot.Scene3D, t: u64) {
-    let hop = body(t, 1250, 1200) + body(t, 9150, 1150) + body(t, 40400, 890)
-    let squash = body(t, 2450, 270) + body(t, WAKE_MS, 290) + body(t, 41290, 310)
+    let hop = body(t, 1250, 900) + body(t, 24600, 700) + body(t, 50800, 890)
+    let squash = body(t, 2100, 270) + body(t, WAKE_MS, 290) + body(t, 51690, 310)
+    let walk = if change(t, 4200) { 0.0 } else { body(t, 400 + ((t / bloodshot.ms(280)) % 2) * 140, 140) }
     let sy = 1.0 + 0.16 * hop - 0.17 * squash
     let sx = 1.0 - 0.05 * hop + 0.08 * squash
-    let x = -4.3 + 0.47 * smooth(t, 9150, 1150) - 0.23 * smooth(t, CLOSE_MS, 1000)
-    let y = 0.17 + 0.52 * hop
+    let x = if !change(t, PUBLISH_MS) {
+        -3.6 + 1.4 * smooth(t, 400, 3600)
+    } else if !change(t, CLOSE_MS) {
+        -4.3 + 0.47 * smooth(t, PUBLISH_MS, 1150)
+    } else {
+        -3.83 - 0.23 * smooth(t, CLOSE_MS, 1000)
+    }
+    let y = 0.17 + 0.52 * hop + 0.06 * walk
     let z = -0.43
     let shell = bloodshot.Material3D {
         albedo: v(0.72, 0.043, 0.026), roughness: 0.235, clearcoat: 0.7, coat_roughness: 0.18
     }
+    let limb = bloodshot.Material3D { albedo: v(0.62, 0.038, 0.024), roughness: 0.28, clearcoat: 0.45 }
     s.instance(r.avatar, pose(x, y, z, sx, sy, sx), shell)
+    let swing = 0.10 * walk
+    s.instance(r.eye, pose(x - 0.58*sx, y + 0.58*sy, z + 0.10, 0.13*sx, 0.34*sy, 0.13*sx), limb)
+    s.instance(r.eye, pose(x + 0.58*sx, y + 0.58*sy, z + 0.10, 0.13*sx, 0.34*sy, 0.13*sx), limb)
+    s.instance(r.eye, pose(x - 0.20*sx, y - 0.02, z + 0.06 + swing, 0.14*sx, 0.22, 0.14*sx), limb)
+    s.instance(r.eye, pose(x + 0.20*sx, y - 0.02, z + 0.06 - swing, 0.14*sx, 0.22, 0.14*sx), limb)
+    s.instance(r.band, pose(x, y + 1.42*sy, z, 0.78*sx, 0.78*sy, 0.78*sx),
+        bloodshot.Material3D { albedo: v(0.12, 0.11, 0.11), metallic: 0.55, roughness: 0.28 })
+    s.instance(r.eye, pose(x - 0.50*sx, y + 1.05*sy, z + 0.02, 0.16*sx, 0.20*sy, 0.12*sx),
+        bloodshot.Material3D { albedo: v(0.18, 0.16, 0.16), metallic: 0.4, roughness: 0.3 })
+    s.instance(r.eye, pose(x + 0.50*sx, y + 1.05*sy, z + 0.02, 0.16*sx, 0.20*sy, 0.12*sx),
+        bloodshot.Material3D { albedo: v(0.18, 0.16, 0.16), metallic: 0.4, roughness: 0.3 })
     let lid = blink(t)
-    let pupil = 0.038 * smooth(t, 8200, 1000) - 0.038 * smooth(t, CLOSE_MS, 1700)
+    let pupil = 0.038 * smooth(t, 2200, 1000) - 0.038 * smooth(t, CLOSE_MS, 1700)
     for side in [-1.0f32, 1.0] {
         let cx = x + side * 0.214 * sx
         let cy = y + 0.782 * sy
@@ -80,13 +128,19 @@ priv fn mascot(r: Dispatch, mut s: bloodshot.Scene3D, t: u64) {
         s.instance(r.eye, pose(cx + pupil - 0.026*sx, cy + 0.041*lid*sy, front + 0.133*sx, 0.021, 0.023*lid, 0.012),
             bloodshot.Material3D { albedo: v(1.0, 0.95, 0.90), roughness: 0.24 })
     }
-    // A small smile follows the squash and stays on the front of the droplet.
-    for i in 0..7 {
-        let u = (i.to_f32() - 3.0) / 3.0
-        let rise = 0.02 + 0.018 * smooth(t, WAKE_MS, 600)
-        s.instance(r.eye, pose(x + 0.102*u*sx, y + (0.514 + rise*u*u)*sy, z + 0.594*sx,
-            0.026*sx, 0.016*sy, 0.018*sx),
+    let talk = speaking(t)
+    let open = if talk { 0.55 + 0.45 * body(t, (t / bloodshot.ms(90)) * 90, 90) } else { 0.0 }
+    if talk {
+        s.instance(r.eye, pose(x, y + 0.50*sy, z + 0.60*sx, 0.10*sx, 0.04 + 0.07*open, 0.04*sx),
             bloodshot.Material3D { albedo: v(0.082, 0.014, 0.013), roughness: 0.30 })
+    } else {
+        for i in 0..7 {
+            let u = (i.to_f32() - 3.0) / 3.0
+            let rise = 0.02 + 0.018 * smooth(t, WAKE_MS, 600)
+            s.instance(r.eye, pose(x + 0.102*u*sx, y + (0.514 + rise*u*u)*sy, z + 0.594*sx,
+                0.026*sx, 0.016*sy, 0.018*sx),
+                bloodshot.Material3D { albedo: v(0.082, 0.014, 0.013), roughness: 0.30 })
+        }
     }
 }
 
@@ -113,12 +167,13 @@ priv fn parcel(r: Dispatch, mut s: bloodshot.Scene3D, x: f32, y: f32, z: f32, ac
 }
 
 priv fn sent(lane: u64) -> u64 { DELIVERY_MS + 450 + lane * 1340 }
-priv fn received(lane: u64) -> u64 { sent(lane) + 5500 }
-priv fn acked(lane: u64) -> u64 { ACK_MS + 550 + lane * 1270 }
+priv fn received(lane: u64) -> u64 { sent(lane) + 4200 }
+priv fn acked(lane: u64) -> u64 { ACK_MS + 400 + lane * 1100 }
 
 priv fn network(r: Dispatch, mut s: bloodshot.Scene3D, t: u64) {
+    if !change(t, PUBLISH_MS) || change(t, CLOSE_MS) { return }
     let wake = change(t, WAKE_MS)
-    let publish = smooth(t, SEND_MS, 5100)
+    let publish = smooth(t, SEND_MS, 3600)
     rail(r, mut s, -2.15, 0.0, 4.35, 0.15, wake)
     rail(r, mut s, 1.11, 0.0, 2.25, 0.14, change(t, sent(0)))
     rail(r, mut s, 2.24, 0.0, 0.14, 4.20, change(t, sent(0)))
@@ -130,44 +185,41 @@ priv fn network(r: Dispatch, mut s: bloodshot.Scene3D, t: u64) {
     for i in 0..3 {
         let z = 2.06 * (i.to_f32() - 1.0)
         let time = sent(i)
-        let through_center = smooth(t, time, 1800)
-        let into_lane = smooth(t, time + 1800, 1350)
-        let depart = if i == 1 { 1800u64 } else { 3150u64 }
-        let to_socket = smooth(t, time + depart, 5500 - depart)
+        let through_center = smooth(t, time, 1400)
+        let into_lane = smooth(t, time + 1400, 1100)
+        let depart = if i == 1 { 1400u64 } else { 2500u64 }
+        let to_socket = smooth(t, time + depart, 4200 - depart)
         let has_ack = change(t, acked(i))
         rail(r, mut s, 3.35, z, 2.27, 0.13, change(t, time + depart))
         socket(r, mut s, 4.48, z, change(t, received(i)), has_ack)
         if change(t, time) && !has_ack {
             parcel(r, mut s, -0.04 + 2.28*through_center + 2.24*to_socket, 0.36, z*into_lane, false)
         }
-        if has_ack && !change(t, acked(i) + 2450) {
-            let a = smooth(t, acked(i), 1100)
-            let b = smooth(t, acked(i) + 1100, 620)
-            let c = smooth(t, acked(i) + 1720, 730)
+        if has_ack && !change(t, acked(i) + 1800) {
+            let a = smooth(t, acked(i), 800)
+            let b = smooth(t, acked(i) + 800, 500)
+            let c = smooth(t, acked(i) + 1300, 500)
             parcel(r, mut s, 4.48 - 2.24*a - 2.28*c, 0.37, z*(1.0 - b), true)
         }
     }
 }
 
 priv fn camera(t: u64) -> bloodshot.Camera3D {
-    let (eye, aim, focal): (bloodshot.V3, bloodshot.V3, f32) = if !change(t, START_MS) {
-        let m = smooth(t, 0, START_MS)
-        (v(-4.02 + 0.20*m, 1.81 + 0.36*m, 5.4 - 0.73*m), v(-4.20, 0.96, -0.08), 0.395)
-    } else if !change(t, PUBLISH_MS) {
-        let m = smooth(t, START_MS, 6500)
-        (v(-3.1 + 0.75*m, 3.93, 5.6 - 0.5*m), v(-3.28, 0.62, 0.0), 0.363)
+    let (eye, aim, focal): (bloodshot.V3, bloodshot.V3, f32) = if !change(t, PUBLISH_MS) {
+        let m = smooth(t, 0, PUBLISH_MS)
+        (v(-3.4 + 0.35*m, 1.85 + 0.20*m, 5.6 - 0.55*m), v(-2.4, 0.96, -0.08), 0.395)
     } else if !change(t, DELIVERY_MS) {
-        let m = smooth(t, PUBLISH_MS, 7800)
+        let m = smooth(t, PUBLISH_MS, 5400)
         (v(-4.12 + 2.45*m, 4.85 + 0.60*m, 6.0), v(-2.54 + 1.78*m, 0.52, 0.0), 0.356)
     } else if !change(t, ACK_MS) {
-        let m = smooth(t, DELIVERY_MS, 10000)
+        let m = smooth(t, DELIVERY_MS, 6600)
         (v(1.0 - 1.4*m, 8.2 + 1.55*m, 7.5 - 1.0*m), v(0.06, 0.0, 0.12), 0.326)
     } else if !change(t, CLOSE_MS) {
-        let m = smooth(t, ACK_MS, 6900)
+        let m = smooth(t, ACK_MS, 6200)
         (v(2.10 - 1.15*m, 7.4 + 0.64*m, 7.52), v(1.03, 0.0, 0.11), 0.343)
     } else {
-        let m = smooth(t, CLOSE_MS, 9000)
-        (v(-4.24 + 0.20*m, 2.27 + 0.31*m, 5.4 - 0.67*m), v(-4.82, 0.96, -0.08), 0.384)
+        let m = smooth(t, CLOSE_MS, 7600)
+        (v(-4.24 + 0.20*m, 2.27 + 0.31*m, 5.4 - 0.67*m), v(-3.4, 0.96, -0.08), 0.384)
     }
     bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, focal, 8.0)
 }
@@ -188,73 +240,112 @@ priv fn image(r: Dispatch, mut s: bloodshot.Scene3D, t: u64) {
     mascot(r, mut s, t)
 }
 
+priv fn captions(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: u64) {
+    let line = spoken(t)
+    if line.is_empty() { return }
+    let cream = ui.Color.srgb(255u8, 247u8, 237u8, 1.0)
+    bloodshot.draw_text_spec(mut view, mut stage, "caption", line,
+        bloodshot.TextSpec { x: 96.0, y: 990.0, size_pt: 36.0, face: ui.FACE_MEDIUM, ink: cream })
+}
+
 priv fn titles(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: u64) {
     let cream = ui.Color.srgb(255u8, 247u8, 237u8, 1.0)
     let red = ui.Color.srgb(255u8, 173u8, 155u8, 1.0)
-    let label = bloodshot.TextSpec { x: 50.0, y: 46.0, size_pt: 20.0, face: ui.FACE_MEDIUM, ink: red }
-    let headline = bloodshot.TextSpec { x: 48.0, y: 71.0, size_pt: 55.0, face: ui.FACE_MEDIUM, ink: cream }
-    let (lead, detail) = if !change(t, START_MS) {
+    let label = bloodshot.TextSpec { x: 72.0, y: 64.0, size_pt: 28.0, face: ui.FACE_MEDIUM, ink: red }
+    let headline = bloodshot.TextSpec { x: 70.0, y: 108.0, size_pt: 72.0, face: ui.FACE_MEDIUM, ink: cream }
+    let (lead, detail) = if !change(t, PUBLISH_MS) {
         ("Pub/Sub on localhost.", "A Google Pub/Sub emulator written in Blood")
-    } else if !change(t, PUBLISH_MS) {
-        ("Ready on localhost.", "bloopsub start  --host-port=127.0.0.1:8085")
     } else if !change(t, DELIVERY_MS) {
         ("Publish an order.", "projects/demo/topics/orders")
     } else if !change(t, ACK_MS) {
         ("One message. Three copies.", "inventory · billing · shipping")
     } else if !change(t, CLOSE_MS) {
         ("Every delivery gets an ACK.", "ACKS / inventory · billing · shipping")
-    } else if !change(t, 44300) {
-        ("Swap the emulator.", "Keep your SDK, project ID and PUBSUB_EMULATOR_HOST")
+    } else if !change(t, ENDCARD_MS) {
+        ("Drop-in replacement.", "Keep your SDK, project ID and PUBSUB_EMULATOR_HOST")
     } else {
-        ("Run it locally.", "bloopsub start  --host-port=127.0.0.1:8085")
+        ("bloopsub", "github.com/fathiraz/bloopsub")
     }
     bloodshot.draw_text_spec(mut view, mut stage, "brand", "bloopsub", label)
     bloodshot.draw_text_spec(mut view, mut stage, "lead", lead, headline)
-    bloodshot.draw_text_spec(mut view, mut stage, "detail", detail,
-        bloodshot.TextSpec { y: 641.0, size_pt: 22.0, ..label })
+    if spoken(t).is_empty() {
+        bloodshot.draw_text_spec(mut view, mut stage, "detail", detail,
+            bloodshot.TextSpec { y: 990.0, size_pt: 30.0, ..label })
+    }
+    if change(t, ENDCARD_MS) {
+        bloodshot.draw_text_spec(mut view, mut stage, "license", "Written in Blood. Apache 2.0.",
+            bloodshot.TextSpec { y: 860.0, size_pt: 28.0, ..label })
+        bloodshot.draw_text_spec(mut view, mut stage, "start", "bloopsub start --host-port=127.0.0.1:8085",
+            bloodshot.TextSpec { y: 800.0, size_pt: 28.0, ink: cream, ..label })
+    }
+    captions(mut view, mut stage, t)
 }
 
-/// Startup medians from docs/research/benchmarks/STARTUP/comparison.json.
-priv fn bench_card(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: u64) {
+priv fn pair_card(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: u64,
+                  start: u64, title: str, left_name: str, left_value: str, right_name: str, right_value: str,
+                  foot: str, left_bar: f32, right_bar: f32) {
     let bg = ui.Color.srgb(21u8, 15u8, 17u8, 1.0)
     let cream = ui.Color.srgb(255u8, 246u8, 235u8, 1.0)
     let muted = ui.Color.srgb(221u8, 195u8, 190u8, 1.0)
     let hot = ui.Color.srgb(255u8, 140u8, 122u8, 1.0)
     let track = ui.Color.srgb(72u8, 48u8, 51u8, 1.0)
     let rule = ui.Color.srgb(161u8, 113u8, 111u8, 1.0)
-    let label = bloodshot.TextSpec { x: 64.0, y: 49.0, size_pt: 24.0, face: ui.FACE_MEDIUM, ink: muted }
-    let rect = ui.Rect.new(0.0, 0.0, 1280.0, 720.0)
+    let label = bloodshot.TextSpec { x: 96.0, y: 72.0, size_pt: 32.0, face: ui.FACE_MEDIUM, ink: muted }
+    let rect = ui.Rect.new(0.0, 0.0, 1920.0, 1080.0)
     let _ = bloodshot.draw_panel_spec(mut view, "background", rect, bloodshot.PanelSpec { fill: bg })
-    let ramp = smooth(t, START_MS + 190, 900)
-    bloodshot.draw_text_spec(mut view, mut stage, "big", "211× faster startup",
-        bloodshot.TextSpec { y: 118.0, size_pt: 75.0, ink: cream, ..label })
-    bloodshot.draw_text_spec(mut view, mut stage, "label", "Largest measured speedup · Time to first HTTP 200",
-        bloodshot.TextSpec { y: 224.0, size_pt: 31.0, ..label })
+    let ramp = smooth(t, start + 190, 900)
+    bloodshot.draw_text_spec(mut view, mut stage, "big", title,
+        bloodshot.TextSpec { y: 168.0, size_pt: 84.0, ink: cream, ..label })
     for i in 0..2 {
-        let y = 329.0 + i.to_f32()*110.0
+        let y = 420.0 + i.to_f32()*160.0
         let ink = if i == 0 { rule } else { hot }
-        let value = if i == 0 { 915.0 } else { 915.0 * 5.473771 / 1155.5382085 }
-        let name = if i == 0 { "Java emulator" } else { "bloopsub" }
-        let time = if i == 0 { "1,155.54 ms" } else { "5.47 ms" }
-        let field = ui.Rect.new(64.0, y + 42.0, 915.0, 9.0)
-        let bar = ui.Rect.new(64.0, y + 42.0, 1.0 + (value - 1.0)*ramp, 9.0)
+        let value = if i == 0 { left_bar } else { right_bar }
+        let name = if i == 0 { left_name } else { right_name }
+        let shown = if i == 0 { left_value } else { right_value }
+        let field = ui.Rect.new(96.0, y + 58.0, 1280.0, 12.0)
+        let bar = ui.Rect.new(96.0, y + 58.0, 1.0 + (value - 1.0)*ramp, 12.0)
         let _ = bloodshot.draw_panel_spec(mut view, "track$i", field, bloodshot.PanelSpec { radius: 4.0, fill: track })
         let _ = bloodshot.draw_panel_spec(mut view, "bar$i", bar, bloodshot.PanelSpec { radius: 2.0, fill: ink })
-        bloodshot.draw_text_spec(mut view, mut stage, "name$i", name, bloodshot.TextSpec { y, size_pt: 28.0, ink: cream, ..label })
-        bloodshot.draw_text_spec(mut view, mut stage, "time$i", time,
-            bloodshot.TextSpec { x: 1015.0, y: y + 26.0, size_pt: 28.0, ink: if i == 0 { cream } else { hot }, ..label })
+        bloodshot.draw_text_spec(mut view, mut stage, "name$i", name, bloodshot.TextSpec { y, size_pt: 36.0, ink: cream, ..label })
+        bloodshot.draw_text_spec(mut view, mut stage, "time$i", shown,
+            bloodshot.TextSpec { x: 1480.0, y: y + 36.0, size_pt: 36.0, ink: if i == 0 { cream } else { hot }, ..label })
     }
-    bloodshot.draw_text_spec(mut view, mut stage, "method", "Median of 30 paired cold starts · HTTP ListTopics · macOS arm64",
-        bloodshot.TextSpec { y: 610.0, size_pt: 20.0, ..label })
-    bloodshot.draw_text_spec(mut view, mut stage, "java", "Java emulator 0.8.38 includes gcloud startup",
-        bloodshot.TextSpec { y: 642.0, size_pt: 20.0, ..label })
+    if spoken(t).is_empty() {
+        bloodshot.draw_text_spec(mut view, mut stage, "method", foot,
+            bloodshot.TextSpec { y: 990.0, size_pt: 28.0, ..label })
+    } else {
+        bloodshot.draw_text_spec(mut view, mut stage, "method", foot,
+            bloodshot.TextSpec { y: 900.0, size_pt: 28.0, ..label })
+    }
+    captions(mut view, mut stage, t)
+}
+
+/// Startup medians from docs/research/benchmarks/STARTUP/comparison.json.
+priv fn bench_card(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: u64) {
+    pair_card(mut view, mut stage, t, START_MS, "211× faster startup",
+        "Java emulator", "1,155.54 ms", "bloopsub", "5.47 ms",
+        "Median of 30 paired cold starts · HTTP ListTopics · macOS arm64 · Java includes gcloud",
+        1280.0, 1280.0 * 5.473771 / 1155.5382085)
 }
 
 impl bloodshot.Painter for Dispatch {
     fn draw(r: Dispatch, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
         view.stack("stage", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut view =>
-            if change(sample.t_ns, START_MS) && !change(sample.t_ns, PUBLISH_MS) {
+            if change(sample.t_ns, SIZE_MS) && !change(sample.t_ns, START_MS) {
+                pair_card(mut view, mut stage, sample.t_ns, SIZE_MS, "2.77 MiB executable",
+                    "Java jar", "54.46 MiB", "bloopsub", "2.77 MiB",
+                    "Jar size excludes the JVM.", 1280.0, 1280.0 * 2.7685546875 / 54.4580078125)
+                return
+            }
+            if change(sample.t_ns, START_MS) && !change(sample.t_ns, MEM_MS) {
                 bench_card(mut view, mut stage, sample.t_ns)
+                return
+            }
+            if change(sample.t_ns, MEM_MS) && !change(sample.t_ns, PUBLISH_MS) {
+                pair_card(mut view, mut stage, sample.t_ns, MEM_MS, "3.31 MiB idle memory",
+                    "Java emulator", "127.22 MiB", "bloopsub", "3.31 MiB",
+                    "Idle RSS after five seconds · macOS arm64",
+                    1280.0, 1280.0 * 3.3125 / 127.21875)
                 return
             }
             image(r, mut stage.scene3d, sample.t_ns)
@@ -277,11 +368,13 @@ priv fn film() -> bloodshot.Scene<Dispatch> fails { bloodshot.Error } {
         packet: geometry.add(bloodshot.Mesh3D.sphere(0.22, 3)),
         avatar: geometry.add(drop()),
         eye: geometry.add(bloodshot.Mesh3D.sphere(1.0, 2)),
+        band: geometry.add(bloodshot.Mesh3D.ring(0.42, 0.52, 0.08, 0.02, 48)),
         light: geometry.add(bloodshot.Mesh3D.panel()),
     }
     let seq = bloodshot.Seq.new()
-    for (time, label) in [(0u64, "Localhost"), (START_MS, "Start"), (PUBLISH_MS, "Publish"),
-                          (DELIVERY_MS, "Deliver"), (ACK_MS, "Acknowledge"), (CLOSE_MS, "Run locally")] {
+    for (time, label) in [(0u64, "Intro"), (SIZE_MS, "Size"), (START_MS, "Startup"), (MEM_MS, "Memory"),
+                          (PUBLISH_MS, "Publish"), (DELIVERY_MS, "Deliver"), (ACK_MS, "Acknowledge"),
+                          (CLOSE_MS, "Swap"), (ENDCARD_MS, "End")] {
         seq.seek(bloodshot.ms(time))
         let _ = seq.beat(label)
     }
@@ -289,10 +382,17 @@ priv fn film() -> bloodshot.Scene<Dispatch> fails { bloodshot.Error } {
     bloodshot.Scene<Dispatch> {
         title: "One publish", duration_ns: bloodshot.ms(END_MS),
         rig, geometry: move geometry, tl: seq.compile_timeline()?,
-        cuts: [bloodshot.ms(START_MS), bloodshot.ms(PUBLISH_MS), bloodshot.ms(DELIVERY_MS),
-               bloodshot.ms(ACK_MS), bloodshot.ms(CLOSE_MS)],
+        cuts: [bloodshot.ms(400), bloodshot.ms(1174), bloodshot.ms(1800), bloodshot.ms(3922),
+               bloodshot.ms(SIZE_MS), bloodshot.ms(5200), bloodshot.ms(7207), bloodshot.ms(7600), bloodshot.ms(9175),
+               bloodshot.ms(START_MS), bloodshot.ms(11200), bloodshot.ms(14106),
+               bloodshot.ms(MEM_MS), bloodshot.ms(16800), bloodshot.ms(19015), bloodshot.ms(19200), bloodshot.ms(21425),
+               bloodshot.ms(PUBLISH_MS), bloodshot.ms(23600), bloodshot.ms(24902),
+               bloodshot.ms(DELIVERY_MS), bloodshot.ms(29200), bloodshot.ms(31514),
+               bloodshot.ms(ACK_MS), bloodshot.ms(36000), bloodshot.ms(37949),
+               bloodshot.ms(CLOSE_MS), bloodshot.ms(42400), bloodshot.ms(47932),
+               bloodshot.ms(ENDCARD_MS), bloodshot.ms(50000), bloodshot.ms(51274)],
         spec: bloodshot.CanvasSpec {
-            width_px: bloodshot.EvenPx(1280u32), height_px: bloodshot.EvenPx(720u32),
+            width_px: bloodshot.EvenPx(1920u32), height_px: bloodshot.EvenPx(1080u32),
             fps: bloodshot.Fps(24u32), scale: .OneX, ..bloodshot.CanvasSpec.hd1080p60()
         },
         audio: []
@@ -305,15 +405,18 @@ priv fn sec(ms: u64) -> f64 { ms.to_f64() / 1000.0 }
 priv fn foley() needs { std.sys.Fs } fails { bloodshot.Error } {
     let track = audio.sfx.Track.new(bloodshot.ms(END_MS), 48000u32)
     track.add_room_tone(-37.0)
-    track.add_anticipation_riser(2.45, 0.6, -31.0)
-    track.add_cinema_impact(2.45, 99.0, -18.0)
-    track.add_harmonic_tick(3.69, 282.0, -0.17, -26.0)
-    track.add_anticipation_riser(sec(WAKE_MS), 1.05, -28.0)
-    track.add_cinema_impact(sec(WAKE_MS), 120.0, -20.0)
-    track.add_harmonic_tick(sec(WAKE_MS + 105), 421.0, -0.19, -16.0)
+    track.add_anticipation_riser(1.25, 0.6, -31.0)
+    track.add_cinema_impact(1.25, 99.0, -18.0)
+    track.add_harmonic_tick(2.10, 282.0, -0.17, -26.0)
+    track.add_anticipation_riser(sec(SIZE_MS), 0.55, -28.0)
+    track.add_cinema_impact(sec(SIZE_MS), 110.0, -20.0)
+    track.add_anticipation_riser(sec(START_MS), 0.55, -28.0)
+    track.add_harmonic_tick(sec(START_MS + 190), 421.0, -0.19, -16.0)
+    track.add_anticipation_riser(sec(MEM_MS), 0.55, -28.0)
+    track.add_cinema_impact(sec(MEM_MS), 120.0, -20.0)
     track.add_anticipation_riser(sec(SEND_MS), 0.64, -28.0)
     track.add_harmonic_tick(sec(SEND_MS), 352.0, -0.28, -17.0)
-    track.add_harmonic_tick(sec(SEND_MS + 5100), 469.0, -0.06, -20.0)
+    track.add_harmonic_tick(sec(SEND_MS + 3600), 469.0, -0.06, -20.0)
     for lane in 0..3 {
         let pan = (lane.to_f32() - 1.0) * 0.48
         let touch = sec(received(lane))
@@ -321,10 +424,10 @@ priv fn foley() needs { std.sys.Fs } fails { bloodshot.Error } {
         track.add_anticipation_riser(touch, 0.31, -34.0)
         track.add_harmonic_tick(touch, 446.0 + lane.to_f64()*84.0, pan, -19.0)
         track.add_harmonic_tick(reply, 604.0 + lane.to_f64()*90.0, pan, -16.5)
-        track.add_harmonic_tick(reply + 2.45, 496.0, 0.0, -25.0)
+        track.add_harmonic_tick(reply + 1.80, 496.0, 0.0, -25.0)
     }
-    track.add_cinema_impact(41.29, 110.0, -24.0)
-    track.add_harmonic_tick(41.5, 408.0, 0.0, -20.0)
+    track.add_cinema_impact(sec(CLOSE_MS + 400), 110.0, -24.0)
+    track.add_harmonic_tick(sec(ENDCARD_MS), 408.0, 0.0, -20.0)
     bloodshot.write_wav_i16("target/bloopsub-foley.wav", track.master_clean(-21.0, -3.0))?
 }
 
