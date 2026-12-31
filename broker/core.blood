@@ -64,7 +64,11 @@ pub struct Broker {
 
 pub fn Broker.new() -> Broker { Broker.with_budget(67_108_864) }
 
-pub fn Broker.with_budget(bytes: u64) -> Broker { Broker { budget: bytes, deadlines: deadline_new() } }
+/// The budget is capped at `TIMER_SLOTS` bytes (about 4 GiB): each lease or retry holds one timer slot and costs at
+/// least 8 bytes of budget, so with the cap the slots in `deadline_push` cannot run out.
+pub fn Broker.with_budget(bytes: u64) -> Broker {
+    Broker { budget: std.num.min(bytes, std.sys.TIMER_SLOTS), deadlines: deadline_new() }
+}
 
 priv fn validate(name: str, kind: str) fails { bloopsub.api.wire.Status } {
     let parts = name.split("/")

@@ -262,6 +262,9 @@ test "broker pull rejects a negative message count" {
 }
 
 test "broker timer slots outnumber what the budget allows" {
-    // A slot is held per lease or retry and each needs 8 bytes of budget, so the pool cannot run out.
+    // A slot is held per lease or retry and each needs 8 bytes of budget, so the pool cannot run out,
+    // whatever budget a caller asks for.
     assert std.sys.TIMER_SLOTS > Broker.new().budget / 8
+    assert Broker.with_budget(std.u64.MAX).budget <= std.sys.TIMER_SLOTS
+    assert std.sys.TIMER_SLOTS > Broker.with_budget(std.u64.MAX).budget / 8
 }
