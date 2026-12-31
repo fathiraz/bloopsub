@@ -1,0 +1,7 @@
+{
+  "name": "projects/demo-golden/topics/events",
+  "labels": {
+    "env": "test",
+    "team": "core"
+  }
+}

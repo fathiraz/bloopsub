@@ -1,0 +1,286 @@
+namespace bloopsub.broker
+
+priv const L_TOPIC: str = "projects/demo-lease/topics/events"
+priv const L_SUB_A: str = "projects/demo-lease/subscriptions/alpha"
+priv const L_SUB_B: str = "projects/demo-lease/subscriptions/beta"
+
+priv fn lease_setup(mut b: Broker, subs: [str]) fails { bloopsub.api.wire.Status } {
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC })?
+    for sub in subs {
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: sub.clone(), topic: L_TOPIC })?
+    }
+}
+
+priv fn lease_publish(mut b: Broker, text: str) -> str needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(text) }
+    let resp = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [msg] })?
+    resp.message_ids[0].clone()
+}
+
+priv fn lease_pull(mut b: Broker, sub: str, max: i32) -> Vec<google.pubsub.v1.ReceivedMessage>
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let outcome = b.pull(google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max, return_immediately: true })?
+    let .Ready(resp) = outcome else { fail NotFound {} }
+    resp.received_messages.clone()
+}
+
+priv fn lease_ack(mut b: Broker, sub: str, ids: Vec<str>) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids.clone() })?
+}
+
+priv fn lease_modack(mut b: Broker, sub: str, ids: Vec<str>, seconds: i32) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+        subscription: sub.clone(), ack_ids: ids.clone(), ack_deadline_seconds: seconds,
+    })?
+}
+
+test "broker stale ack never settles newer lease" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let id = lease_publish(mut b, "m1")?
+        let first = lease_pull(mut b, L_SUB_A, 1)?
+        assert first.len() == 1
+        let ack1 = first[0].ack_id.clone()
+        lease_modack(mut b, L_SUB_A, [ack1.clone()], 0)?
+        let second = lease_pull(mut b, L_SUB_A, 1)?
+        assert second.len() == 1
+        let ack2 = second[0].ack_id.clone()
+        assert ack2 != ack1
+        assert (second[0].message ?? fail NotFound {}).message_id == id
+        // Stale ACK and nack must be no-ops and leave the newer lease active.
+        lease_ack(mut b, L_SUB_A, [ack1.clone()])?
+        lease_modack(mut b, L_SUB_A, [ack1], 0)?
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        lease_modack(mut b, L_SUB_A, [ack2], 0)?
+        let third = lease_pull(mut b, L_SUB_A, 1)?
+        assert third.len() == 1 && (third[0].message ?? fail NotFound {}).message_id == id
+        lease_ack(mut b, L_SUB_A, [third[0].ack_id.clone()])?
+        lease_ack(mut b, L_SUB_A, [third[0].ack_id.clone()])?
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        assert b.next_deadline().is_none()
+    }
+}
+
+test "broker expired lease ignores late ack before tick" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let id = lease_publish(mut b, "expire")?
+        let first = lease_pull(mut b, L_SUB_A, 1)?
+        let old = first[0].ack_id.clone()
+        assert b.next_deadline().is_some()
+        // Advance past the 10 s deadline without calling expire().
+        std.sys.Clock.Test.advance(std.time.nanos(10_000_000_001))
+        lease_ack(mut b, L_SUB_A, [old.clone()])?
+        let second = lease_pull(mut b, L_SUB_A, 1)?
+        assert second.len() == 1
+        assert second[0].ack_id != old
+        assert (second[0].message ?? fail NotFound {}).message_id == id
+    }
+}
+
+test "broker foreign and malformed acks reject atomically" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A, L_SUB_B])?
+        let _ = lease_publish(mut b, "fanout")?
+        let a = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+        let other = lease_pull(mut b, L_SUB_B, 1)?[0].ack_id.clone()
+        assert a != other
+        let bad_ack_foreign = try lease_ack(mut b, L_SUB_A, [a.clone(), other.clone()])
+        if bad_ack_foreign is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        let bad_ack_empty = try lease_ack(mut b, L_SUB_A, [a.clone(), ""])
+        if bad_ack_empty is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        let bad_mod_foreign = try lease_modack(mut b, L_SUB_A, [a.clone(), other.clone()], 0)
+        if bad_mod_foreign is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        let bad_mod_empty = try lease_modack(mut b, L_SUB_A, [a.clone(), ""], 0)
+        if bad_mod_empty is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        // Neither valid lease may have been settled or requeued.
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        assert lease_pull(mut b, L_SUB_B, 1)?.is_empty()
+        // Same-name delete/recreate treats the old generation ID as a no-op OK.
+        b.delete_subscription(L_SUB_A)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC })?
+        lease_ack(mut b, L_SUB_A, [a])?
+        lease_modack(mut b, L_SUB_B, [other], 0)?
+        assert lease_pull(mut b, L_SUB_B, 1)?.len() == 1
+    }
+}
+
+test "broker modify ack deadline validates bounds" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "bounds")?
+        let ack = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+        let neg = try lease_modack(mut b, L_SUB_A, [ack.clone()], -1)
+        if neg is .Err(e) { assert e.code == .InvalidArgument && e.message == "Ack deadline cannot be negative" } else { assert false }
+        let over = try lease_modack(mut b, L_SUB_A, [ack.clone()], 601)
+        if over is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        let empty = try lease_modack(mut b, L_SUB_A, [], 0)
+        if empty is .Err(e) { assert e.code == .InvalidArgument && e.message == "No ack ids specified" } else { assert false }
+        let ack_empty = try lease_ack(mut b, L_SUB_A, [])
+        if ack_empty is .Err(e) { assert e.code == .InvalidArgument && e.message == "No ack ids specified." } else { assert false }
+        lease_modack(mut b, L_SUB_A, [ack.clone()], 30)?
+        std.sys.Clock.Test.advance(std.time.nanos(15_000_000_000))
+        assert b.expire(std.sys.Clock.now()) == 0
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(16_000_000_000))
+        assert b.expire(std.sys.Clock.now()) == 1
+        assert lease_pull(mut b, L_SUB_A, 1)?.len() == 1
+    }
+}
+
+test "broker deleted topic keeps live leases deliverable" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let baseline = b.used
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "m1")?
+        let _ = lease_publish(mut b, "m2")?
+        let old = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+        b.delete_topic(L_TOPIC)?
+        lease_modack(mut b, L_SUB_A, [old], 0)?
+        let got = lease_pull(mut b, L_SUB_A, 2)?
+        assert got.len() == 2
+        lease_ack(mut b, L_SUB_A, [got[0].ack_id.clone(), got[1].ack_id.clone()])?
+        b.delete_subscription(L_SUB_A)?
+        assert b.used == baseline
+        assert b.next_deadline().is_none()
+    }
+}
+
+test "broker delete subscription releases active leases and budget" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let baseline = b.used
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "held")?
+        let got = lease_pull(mut b, L_SUB_A, 1)?
+        assert got.len() == 1 && b.next_deadline().is_some()
+        b.delete_subscription(L_SUB_A)?
+        b.delete_topic(L_TOPIC)?
+        assert b.used == baseline
+        assert b.next_deadline().is_none()
+    }
+}
+
+test "broker subscription lease limit wakes on release" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let msgs: Vec<google.pubsub.v1.PubsubMessage> = []
+        for _ in 0..1000 { msgs.push(google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("x") }) }
+        for _ in 0..10 {
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: msgs.clone() })?
+        }
+        let _ = lease_publish(mut b, "m10001")?
+        let _ = lease_publish(mut b, "m10002")?
+        let first_ack = ""
+        let count: u64 = 0
+        while count < MAX_SUBSCRIPTION_OUTSTANDING {
+            let got = lease_pull(mut b, L_SUB_A, 1000)?
+            assert !got.is_empty()
+            if first_ack.is_empty() { first_ack = got[0].ack_id.clone() }
+            count += got.len()
+        }
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        let .Parked(w) = b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: 1 })? else { fail NotFound {} }
+        lease_ack(mut b, L_SUB_A, [first_ack])?
+        assert b.take_ready().contains(w)
+        let woken = b.resume_pull(w)? ?? fail NotFound {}
+        assert woken.received_messages.len() == 1
+        assert (woken.received_messages[0].message ?? fail NotFound {}).data == std.bytes.of_str("m10001")
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+    }
+}
+
+test "broker lease budget returns to baseline" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let baseline = b.used
+        for _ in 0..200 {
+            lease_setup(mut b, [L_SUB_A])?
+            let _ = lease_publish(mut b, "payload")?
+            let a1 = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+            lease_modack(mut b, L_SUB_A, [a1], 0)?
+            let _ = lease_pull(mut b, L_SUB_A, 1)?
+            std.sys.Clock.Test.advance(std.time.nanos(11_000_000_000))
+            assert b.expire(std.sys.Clock.now()) == 1
+            let a3 = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+            lease_ack(mut b, L_SUB_A, [a3])?
+            b.delete_subscription(L_SUB_A)?
+            b.delete_topic(L_TOPIC)?
+        }
+        assert b.used == baseline
+        assert b.next_deadline().is_none()
+    }
+}
+
+test "broker pull enforces 4 MiB batch and 11 MiB single cap" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let three_mib = Vec.filled<u8>(3_000_000, 0x61)
+        let req = google.pubsub.v1.PublishRequest {
+            topic: L_TOPIC,
+            messages: [
+                google.pubsub.v1.PubsubMessage { data: three_mib.clone() },
+                google.pubsub.v1.PubsubMessage { data: three_mib },
+            ],
+        }
+        let _ = b.publish(req)?
+        let batch = lease_pull(mut b, L_SUB_A, 2)?
+        assert batch.len() == 1
+        lease_ack(mut b, L_SUB_A, [batch[0].ack_id.clone()])?
+        let rest = lease_pull(mut b, L_SUB_A, 2)?
+        assert rest.len() == 1
+        lease_ack(mut b, L_SUB_A, [rest[0].ack_id.clone()])?
+        // Over PULL_SINGLE_BYTES (11 MiB) fails RESOURCE_EXHAUSTED without leasing.
+        let huge = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(PULL_SINGLE_BYTES + 1, 0x62) }
+        b.messages.insert(999_999, Stored { message: huge, remaining: 1, bytes: 0 })
+        let q = b.queues.remove(L_SUB_A) ?? std.VecDeque.new()
+        q.push_back(999_999)
+        b.queues.insert(L_SUB_A.clone(), move q)
+        let too_big = try b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: 1, return_immediately: true })
+        if too_big is .Err(e) { assert e.code == .ResourceExhausted } else { assert false }
+        assert b.next_deadline().is_none()
+        assert (b.queues.get_view(L_SUB_A) ?? fail NotFound {}).len() == 1
+    }
+}
+
+test "broker lease batch rolls back when timer capacity exhausted" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let id1 = lease_publish(mut b, "first")?
+        let id2 = lease_publish(mut b, "second")?
+        let used_before = b.used
+        let seq_before = b.lease_seq
+        b.deadlines.next_slot = std.sys.TIMER_SLOTS
+        let r = try b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: 2, return_immediately: true })
+        if r is .Err(e) { assert e.code == .ResourceExhausted } else { assert false }
+        assert (b.queues.get_view(L_SUB_A) ?? fail NotFound {}).len() == 2
+        assert b.used == used_before
+        assert b.lease_seq == seq_before
+        assert b.next_deadline().is_none()
+        // Restore capacity and verify both messages remain deliverable in order.
+        b.deadlines.next_slot = 0
+        let got = lease_pull(mut b, L_SUB_A, 2)?
+        assert got.len() == 2
+        assert (got[0].message ?? fail NotFound {}).message_id == id1
+        assert (got[1].message ?? fail NotFound {}).message_id == id2
+    }
+}
+
+test "broker pull rejects a negative message count" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "kept")?
+        let req = google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: -1, return_immediately: true }
+        assert ((try b.pull(req)).err() ?? fail NotFound {}).code == .InvalidArgument
+        assert lease_pull(mut b, L_SUB_A, 1)?.len() == 1
+    }
+}

@@ -1,0 +1,235 @@
+namespace bloopsub.broker
+
+pub const MAX_STREAM_OUTSTANDING: u64 = 1_000
+pub const STREAM_STATE_BYTES: u64 = 256
+
+// At most 106 bytes of canonical ID text plus the string descriptor and padding.
+priv const CONFIRMATION_BYTES: u64 = 144
+
+priv struct StreamState {
+    sub: str
+    generation: u64
+    deadline_seconds: i32
+    max_count: u64
+    count: u64
+    max_bytes: u64
+    bytes: u64
+    acks: Option<google.pubsub.v1.StreamingPullResponse_AcknowledgeConfirmation> = .None
+    mods: Option<google.pubsub.v1.StreamingPullResponse_ModifyAckDeadlineConfirmation> = .None
+    pending: u64 = 0
+    pings: bool = false
+    pong: bool = false
+}
+
+priv fn stream_limit(server: u64, client: i64) -> u64 {
+    if client > 0 { std.num.min(server, client.to_u64()) } else { server }
+}
+
+priv fn sub_stream_count(b: Broker, generation: u64) -> u64 {
+    b.sub_streams.lookup(generation) ?? 0
+}
+
+priv fn add_stream_credit(mut b: Broker, id: u64, count: u64, bytes: u64) {
+    let .Some(s) = b.streams.remove(id) else { return }
+    s.count += count
+    s.bytes += bytes
+    b.streams.insert(id, move s)
+}
+
+priv fn release_stream_credit(mut b: Broker, id: u64, bytes: u64) {
+    let .Some(s) = b.streams.remove(id) else { return }
+    if s.count > 0 { s.count -= 1 }
+    if s.bytes >= bytes { s.bytes -= bytes } else { s.bytes = 0 }
+    b.streams.insert(id, move s)
+}
+
+priv fn validate_stream_controls(req: google.pubsub.v1.StreamingPullRequest, sub: str, max_generation: u64)
+    -> (Vec<u64>, Vec<u64>) fails { bloopsub.api.wire.Status } {
+    if req.modify_deadline_seconds.len() != req.modify_deadline_ack_ids.len() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "deadline arrays must have equal lengths" }
+    }
+    for secs in req.modify_deadline_seconds {
+        if secs < 0 {
+            fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Ack deadline cannot be negative" }
+        }
+        if secs > 600 {
+            fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "modified deadline must be between 0 and 600 seconds" }
+        }
+    }
+    let ack_seqs = validate_ack_ids(req.ack_ids, sub, max_generation)?
+    let mod_seqs = validate_ack_ids(req.modify_deadline_ack_ids, sub, max_generation)?
+    (ack_seqs, mod_seqs)
+}
+
+/// ACK wins over any modification of the same ID in the same control frame.
+priv fn apply_stream_controls(
+    mut b: Broker,
+    id: u64,
+    sub: str,
+    req: google.pubsub.v1.StreamingPullRequest,
+    ack_seqs: [u64],
+    mod_seqs: [u64],
+) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let now_ns = std.sys.Clock.now()
+    let _ = b.expire(now_ns)
+    if ack_seqs.len() == 0 && mod_seqs.len() == 0 {
+        if b.streams.remove(id) is .Some(s) {
+            s.pong = s.pings
+            b.streams.insert(id, move s)
+        }
+        return
+    }
+    if exactly_once(b, sub) {
+        let count = ack_seqs.len() + mod_seqs.len()
+        let pending = if b.streams.get_view(id) is .Some(s) { s.pending } else { 0 }
+        if pending > MAX_STREAM_OUTSTANDING || count > MAX_SUBSCRIPTION_OUTSTANDING {
+            fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Stream confirmation limit exceeded" }
+        }
+        let acks = judge(b, sub, req.ack_ids, ack_seqs, true, [])
+        let mods = judge(b, sub, req.modify_deadline_ack_ids, mod_seqs, false, acks.live)
+        // Reserve before settling any lease. A successful frame queues nothing.
+        let queued = (if failed(acks) { ack_seqs.len() } else { 0 }) + (if failed(mods) { mod_seqs.len() } else { 0 })
+        reserve(mut b, queued * CONFIRMATION_BYTES)?
+        apply_ack(mut b, sub, acks.live)
+        for i in 0..mod_seqs.len() {
+            apply_modack(mut b, sub, [mod_seqs[i]], req.modify_deadline_seconds[i], now_ns)
+        }
+        if !failed(acks) && !failed(mods) { return }
+        let .Some(s) = b.streams.remove(id) else { return }
+        if failed(acks) {
+            let c = s.acks ?? google.pubsub.v1.StreamingPullResponse_AcknowledgeConfirmation {}
+            for x in acks.ok { c.ack_ids.push(x.clone()) }
+            for x in acks.invalid { c.invalid_ack_ids.push(x.clone()) }
+            for x in acks.unordered { c.unordered_ack_ids.push(x.clone()) }
+            s.acks = .Some(c)
+        }
+        if failed(mods) {
+            let c = s.mods ?? google.pubsub.v1.StreamingPullResponse_ModifyAckDeadlineConfirmation {}
+            for x in mods.ok { c.ack_ids.push(x.clone()) }
+            for x in mods.invalid { c.invalid_ack_ids.push(x.clone()) }
+            s.mods = .Some(c)
+        }
+        s.pending += queued
+        if s.pending > MAX_STREAM_OUTSTANDING { let _ = b.ready.insert(id) }
+        b.streams.insert(id, move s)
+        return
+    }
+    apply_ack(mut b, sub, ack_seqs)
+    for i in 0..mod_seqs.len() {
+        apply_modack(mut b, sub, [mod_seqs[i]], req.modify_deadline_seconds[i], now_ns)
+    }
+}
+
+pub fn Broker.open_stream(mut b: Broker, first: google.pubsub.v1.StreamingPullRequest) -> u64
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    require_subscription(b, first.subscription)?
+    attached(b, first.subscription, "Subscription is detached.")?
+    if first.stream_ack_deadline_seconds < 10 || first.stream_ack_deadline_seconds > 600 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "stream deadline must be between 10 and 600 seconds" }
+    }
+    let (ack_seqs, mod_seqs) = validate_stream_controls(first, first.subscription, b.generation)?
+    let generation = b.generations.lookup(first.subscription) ?? 0
+    let existing = sub_stream_count(b, generation)
+    if existing > 0 { reserve(mut b, STREAM_STATE_BYTES)? }
+    let id = park(mut b, google.pubsub.v1.PullRequest {
+        subscription: first.subscription.clone(),
+        max_messages: MAX_STREAM_OUTSTANDING.to_i32(),
+    })
+    b.sub_streams.insert(generation, existing + 1)
+    b.streams.insert(id, StreamState {
+        sub: first.subscription.clone(),
+        generation,
+        deadline_seconds: first.stream_ack_deadline_seconds,
+        max_count: stream_limit(MAX_STREAM_OUTSTANDING, first.max_outstanding_messages),
+        count: 0,
+        max_bytes: stream_limit(b.budget, first.max_outstanding_bytes),
+        bytes: 0,
+        pings: first.protocol_version >= 1,
+    })
+    errdefer { b.close_waiter(id) }
+    apply_stream_controls(mut b, id, first.subscription, first, ack_seqs, mod_seqs)?
+    id
+}
+
+pub fn Broker.stream_control(mut b: Broker, id: u64, req: google.pubsub.v1.StreamingPullRequest)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let .Some(_) = live_waiter(mut b, id)? else {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid stream control" }
+    }
+    let sub = if b.streams.get_view(id) is .Some(s) { s.sub.clone() } else {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid stream control" }
+    }
+    if !req.subscription.is_empty() || req.max_outstanding_messages != 0
+        || req.max_outstanding_bytes != 0 || req.protocol_version != 0 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "stream initialization fields are only valid in the first frame" }
+    }
+    if req.stream_ack_deadline_seconds != 0
+        && (req.stream_ack_deadline_seconds < 10 || req.stream_ack_deadline_seconds > 600) {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "stream deadline must be between 10 and 600 seconds" }
+    }
+    let (ack_seqs, mod_seqs) = validate_stream_controls(req, sub, b.generation)?
+    apply_stream_controls(mut b, id, sub, req, ack_seqs, mod_seqs)?
+    if req.stream_ack_deadline_seconds != 0 {
+        if b.streams.remove(id) is .Some(s) {
+            s.deadline_seconds = req.stream_ack_deadline_seconds
+            b.streams.insert(id, move s)
+        }
+    }
+}
+
+pub fn Broker.next_stream(mut b: Broker, id: u64) -> Option<google.pubsub.v1.StreamingPullResponse>
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let .Some(req) = live_waiter(mut b, id)? else { return .None }
+    if b.streams.remove(id) is .Some(s) {
+        let pong = s.pong
+        s.pong = false
+        b.streams.insert(id, move s)
+        if pong { return .Some(google.pubsub.v1.StreamingPullResponse {}) }
+    }
+    let response = lease_batch(mut b, req, std.sys.Clock.now(), .Some(id))?
+    let pending = if b.streams.get_view(id) is .Some(s) { s.pending } else { 0 }
+    // A backlog of confirmations leaves without a delivery so its memory stays bounded.
+    if response.received_messages.is_empty() && pending <= MAX_STREAM_OUTSTANDING { return .None }
+    let out = google.pubsub.v1.StreamingPullResponse { received_messages: response.received_messages }
+    if b.subs.get_view(req.subscription) is .Some(sub) {
+        if sub.enable_exactly_once_delivery && !out.received_messages.is_empty() {
+            out.subscription_properties = .Some(google.pubsub.v1.StreamingPullResponse_SubscriptionProperties {
+                exactly_once_delivery_enabled: true, message_ordering_enabled: sub.enable_message_ordering })
+        }
+    }
+    if b.streams.remove(id) is .Some(s) {
+        out.acknowledge_confirmation = std.mem.replace(mut s.acks, .None)
+        out.modify_ack_deadline_confirmation = std.mem.replace(mut s.mods, .None)
+        release(mut b, s.pending * CONFIRMATION_BYTES)
+        s.pending = 0
+        b.streams.insert(id, move s)
+    }
+    .Some(out)
+}
+
+/// Releases the waiter and stream slot without acknowledging or requeuing committed leases.
+pub fn Broker.close_waiter(mut b: Broker, id: u64) {
+    let _ = b.waiters.remove(id)
+    let _ = b.ready.remove(id)
+    let .Some(s) = b.streams.remove(id) else { return }
+    release(mut b, s.pending * CONFIRMATION_BYTES)
+    let count = sub_stream_count(b, s.generation)
+    if count > 1 {
+        release(mut b, STREAM_STATE_BYTES)
+        b.sub_streams.insert(s.generation, count - 1)
+    } else {
+        let _ = b.sub_streams.remove(s.generation)
+    }
+    if s.count > 0 {
+        let seqs: Vec<u64> = if b.sub_leases.get_view(s.sub) is .Some(set) { set.items_view().to_vec() } else { [] }
+        for seq in seqs {
+            let owned = if b.leases.get_view(seq) is .Some(l) { l.stream == .Some(id) } else { false }
+            if owned {
+                if b.leases.remove(seq) is .Some(l) {
+                    l.stream = .None
+                    b.leases.insert(seq, move l)
+                }
+            }
+        }
+    }
+}

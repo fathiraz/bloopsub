@@ -1,0 +1,173 @@
+namespace bloopsub.broker
+
+priv fn dlq_sub(mut b: Broker, name: str, topic: str, dest: str) fails { bloopsub.api.wire.Status } {
+    let _ = b.create_subscription(google.pubsub.v1.Subscription {
+        name: name.clone(), topic: topic.clone(),
+        dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: dest.clone(), max_delivery_attempts: 5 }),
+    })?
+}
+
+priv fn exhaust(mut b: Broker, sub: str)
+    needs { std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { bloopsub.api.wire.Status, NotFound } {
+    for n in 1..6 {
+        let batch = lease_pull(mut b, sub, 1)?
+        assert batch.len() == 1 && batch[0].delivery_attempt == n.to_i32()
+        let ack = batch[0].ack_id.clone()
+        if n == 3 {
+            std.sys.Clock.Test.advance(std.time.nanos(11_000_000_000))
+            let _ = b.expire(std.sys.Clock.now())
+        } else {
+            lease_modack(mut b, sub, [ack.clone()], 0)?
+        }
+        lease_ack(mut b, sub, [ack.clone()])?
+        b.forward_dead_letters()
+    }
+    assert lease_pull(mut b, sub, 1)?.is_empty()
+}
+
+test "broker dead letter retains missing target and blocks a second hop" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        let base = b.used
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = lease_publish(mut b, "hi")?
+        b.delete_topic(DEST)?
+        exhaust(mut b, L_SUB_A)?
+        assert b.messages.len() == 1 && b.last_message == 1
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        b.forward_dead_letters()
+        assert b.last_message == 1
+        dlq_sub(mut b, L_SUB_B, DEST, L_TOPIC)?
+        b.forward_dead_letters()
+        assert b.messages.len() == 1 && b.last_message == 2
+        exhaust(mut b, L_SUB_B)?
+        assert b.last_message == 2 && b.messages.len() == 1
+        b.delete_subscription(L_SUB_A)?
+        b.delete_subscription(L_SUB_B)?
+        assert b.used == base && b.attempts.len() == 0 && b.messages.len() == 0
+    }
+}
+
+test "broker dead letter retains full destination until budget released" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: DEST })?
+        let _ = lease_publish(mut b, "hi")?
+        reserve(mut b, 1000)?
+        b.budget = b.used
+        exhaust(mut b, L_SUB_A)?
+        assert b.used == b.budget && b.last_message == 1 && b.messages.len() == 1
+        assert lease_pull(mut b, L_SUB_B, 1)?.is_empty()
+        release(mut b, 1000)
+        b.forward_dead_letters()
+        b.forward_dead_letters()
+        assert b.last_message == 2 && b.messages.len() == 1
+        let out = lease_pull(mut b, L_SUB_B, 2)?
+        assert out.len() == 1
+        lease_ack(mut b, L_SUB_B, [out[0].ack_id.clone()])?
+        assert b.attempts.len() == 0 && b.messages.len() == 0
+    }
+}
+
+test "broker dead letter self target cannot republish indefinitely" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let base = b.used
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, L_TOPIC)?
+        let _ = lease_publish(mut b, "hi")?
+        exhaust(mut b, L_SUB_A)?
+        assert b.last_message == 1
+        b.delete_subscription(L_SUB_A)?
+        assert b.used == base && b.messages.len() == 0
+    }
+}
+
+test "broker dead letter reclaims only the final message share" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_B])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(2048, 97) }] })?
+        b.budget = b.used + 1000
+        let before = b.used
+        exhaust(mut b, L_SUB_A)?
+        assert b.last_message == 1 && b.used == before
+        let sibling = lease_pull(mut b, L_SUB_B, 1)?
+        lease_ack(mut b, L_SUB_B, [sibling[0].ack_id.clone()])?
+        b.forward_dead_letters()
+        assert b.last_message == 2 && b.used <= b.budget && b.messages.len() == 1
+        assert lease_pull(mut b, PUSH_SUB, 1)?.len() == 1
+    }
+}
+
+test "broker dead letter adds source attributes to a near limit publish" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(10_999_900, 97) }] })?
+        exhaust(mut b, L_SUB_A)?
+        assert b.last_message == 2 && b.messages.len() == 1
+        assert lease_pull(mut b, PUSH_SUB, 1)?.len() == 1
+    }
+}
+
+test "broker dead letter timestamp is fresh even within one clock tick" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        let _ = lease_publish(mut b, "one")?
+        let stamp = (b.messages.lookup(1) ?? fail NotFound {}).message.publish_time
+        for _ in 0..5 {
+            let src = lease_pull(mut b, L_SUB_A, 1)?
+            lease_modack(mut b, L_SUB_A, [src[0].ack_id.clone()], 0)?
+        }
+        b.forward_dead_letters()
+        let out = lease_pull(mut b, PUSH_SUB, 1)?
+        assert (out[0].message ?? fail NotFound {}).publish_time != stamp
+    }
+}
+
+test "broker dead letter permanent holds do not stall valid transfers" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let valid_topic = "projects/demo-test/topics/valid"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: valid_topic.clone() })?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, "projects/demo-test/subscriptions/selfloop", L_TOPIC, L_TOPIC)?
+        dlq_sub(mut b, L_SUB_A, valid_topic, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        for _ in 0..20 { let _ = lease_publish(mut b, "loop")? }
+        for _ in 0..20 {
+            for _ in 0..5 {
+                let s = lease_pull(mut b, "projects/demo-test/subscriptions/selfloop", 1)?
+                lease_modack(mut b, "projects/demo-test/subscriptions/selfloop", [s[0].ack_id.clone()], 0)?
+            }
+        }
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: valid_topic, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("ok") }] })?
+        let valid_before = b.last_message
+        for _ in 0..5 {
+            let s = lease_pull(mut b, L_SUB_A, 1)?
+            lease_modack(mut b, L_SUB_A, [s[0].ack_id.clone()], 0)?
+        }
+        // Only the 1 valid message should remain in the active retry queue.
+        assert b.held.len() == 1
+        b.forward_dead_letters()
+        assert b.last_message == valid_before + 1
+        b.delete_subscription("projects/demo-test/subscriptions/selfloop")?
+    }
+}

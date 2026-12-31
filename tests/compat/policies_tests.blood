@@ -1,0 +1,431 @@
+namespace bloopsub.tests.compat
+
+priv fn pol_attrs(pairs: [(str, str)]) -> Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> {
+    let out: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> = []
+    for pair in pairs {
+        out.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: pair.0.clone(), value: pair.1.clone() })
+    }
+    out
+}
+
+priv fn pol_msg(label: str, pairs: [(str, str)]) -> google.pubsub.v1.PubsubMessage {
+    google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(label), attributes: pol_attrs(pairs) }
+}
+
+priv fn pol_drain_stream(mut ch: grpc.Channel, rx: grpc.CallReceiver, want: u64)
+    -> Vec<google.pubsub.v1.ReceivedMessage>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    let out: Vec<google.pubsub.v1.ReceivedMessage> = []
+    while out.len() < want {
+        let data = ch.recv(rx)? ?? fail NotFound {}
+        for m in google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn check_filtered_delivery(
+    mut ch: grpc.Channel,
+    filter: str,
+    inputs: Vec<google.pubsub.v1.PubsubMessage>,
+    matches: [str],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    let project = del_project()
+    let topic = "$project/topics/delivery"
+    let control = "$project/subscriptions/control"
+    let pull_sub = "$control-filter-pull"
+    let stream_sub = "$control-filter-stream"
+    del_create_topic(mut ch, topic)?
+    del_create_sub(mut ch, control, topic)?
+    let fsubs: Vec<str> = [pull_sub.clone(), stream_sub.clone()]
+    for name in fsubs {
+        let created = google.pubsub.v1.Subscription.decode(ch.unary(
+            google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path,
+            google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone(), filter: filter.clone() }.encode(),
+            grpc.CallOptions.default(),
+        )?.payload, proto.Options {})?
+        assert created.filter == filter
+    }
+    let ids = del_publish(mut ch, topic, inputs)?
+    let id_by_label: Map<str, str> = Map.new()
+    for i in 0..ids.len() {
+        let lbl = std.text.from_utf8(inputs[i].data) ?? ""
+        id_by_label.insert(lbl, ids[i].clone())
+    }
+    let _ = del_immediate(mut ch, control, 10, inputs.len())?
+    for name in fsubs {
+        let remaining: std.Set<str> = std.Set.new()
+        for label in matches {
+            let _ = remaining.insert(id_by_label.lookup(label) ?? fail NotFound {})
+        }
+        let got: Vec<google.pubsub.v1.ReceivedMessage> = if name == pull_sub {
+            del_immediate(mut ch, name, 10, matches.len())?
+        } else {
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest {
+                subscription: name.clone(), stream_ack_deadline_seconds: 10,
+            }))?
+            let msgs = pol_drain_stream(mut ch, rx, matches.len())?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+            msgs
+        }
+        for entry in got {
+            let id = (entry.message ?? fail NotFound {}).message_id
+            assert !entry.ack_id.is_empty() && remaining.remove(id)
+            assert del_ack(mut ch, name, [entry.ack_id.clone()]).is_none()
+        }
+        assert remaining.len() == 0
+        let _ = del_immediate(mut ch, name, 10, 0)?
+    }
+}
+
+priv fn pol_base_inputs() -> Vec<google.pubsub.v1.PubsubMessage> {
+    [
+        pol_msg("missing", [("other", "value")]),
+        pol_msg("empty", [("kind", "")]),
+        pol_msg("equal", [("kind", "keep")]),
+        pol_msg("different", [("kind", "dropkeep")]),
+        pol_msg("longer", [("kind", "keeper"), ("event-type", r"\u006beep")]),
+        pol_msg("different-case", [("kind", "Keep"), ("event-type", "keep")]),
+    ]
+}
+
+test "compat rest subscription filter" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/alpha"
+            let filtered = "$project/subscriptions/filtered"
+            let control = "$project/subscriptions/control"
+            let filter = "attributes.kind = \"keep\""
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let created = rest(addr, .Put, filtered, "{\"topic\":\"$topic\",\"filter\":\"attributes.kind = \\\"keep\\\"\"}")?
+            assert created.status == 200
+            assert text_of(created).contains("\"filter\": \"attributes.kind = \\\"keep\\\"\"")
+            let readback = google.pubsub.v1.Subscription.decode(ch.unary(
+                google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION.path,
+                google.pubsub.v1.GetSubscriptionRequest { subscription: filtered.clone() }.encode(),
+                grpc.CallOptions.default(),
+            )?.payload, proto.Options {})?
+            assert readback.filter == filter
+            assert rest(addr, .Put, control, "{\"topic\":\"$topic\"}")?.status == 200
+            assert rest(addr, .Post, "$topic:publish",
+                "{\"messages\":[{\"data\":\"YQ==\",\"attributes\":{\"kind\":\"drop\"}},{\"data\":\"Yg==\",\"attributes\":{\"kind\":\"keep\"}},{\"data\":\"Yw==\"}]}")?.status == 200
+            let pf = rest(addr, .Post, "$filtered:pull", "{\"maxMessages\":10,\"returnImmediately\":true}")?
+            assert pf.status == 200
+            let tf = text_of(pf)
+            assert tf.contains("\"Yg==\"") && !tf.contains("\"YQ==\"") && !tf.contains("\"Yw==\"")
+            let pc = rest(addr, .Post, "$control:pull", "{\"maxMessages\":10,\"returnImmediately\":true}")?
+            assert pc.status == 200
+            let tc = text_of(pc)
+            assert tc.contains("\"YQ==\"") && tc.contains("\"Yg==\"") && tc.contains("\"Yw==\"")
+        }
+    }
+}
+
+test "compat filter exists" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            check_filtered_delivery(mut ch, "attributes:kind", pol_base_inputs(), ["empty", "equal", "different", "longer", "different-case"])?
+        }
+    }
+}
+
+test "compat filter negated predicates" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            check_filtered_delivery(mut ch, "attributes.kind != \"keep\"", pol_base_inputs(), ["missing", "empty", "different", "longer", "different-case"])?
+            check_filtered_delivery(mut ch, "attributes.kind != \"\"", pol_base_inputs(), ["missing", "equal", "different", "longer", "different-case"])?
+            check_filtered_delivery(mut ch, "NOT attributes:kind", pol_base_inputs(), ["missing"])?
+            check_filtered_delivery(mut ch, "-attributes:\"kind\"", pol_base_inputs(), ["missing"])?
+        }
+    }
+}
+
+test "compat filter has prefix" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            check_filtered_delivery(mut ch, "hasPrefix(attributes.kind, \"keep\")", pol_base_inputs(), ["equal", "longer"])?
+            check_filtered_delivery(mut ch, "hasPrefix(attributes.\"event-type\", \"\\u006b\")", pol_base_inputs(), ["longer"])?
+        }
+    }
+}
+
+test "compat filter compounds" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let a = "attributes.a = \"on\""
+            let b = "attributes:b"
+            let c = "hasPrefix(attributes.c, \"pre\")"
+            let bits_list: Vec<str> = ["000", "001", "010", "011", "100", "101", "110", "111"]
+            let inputs: Vec<google.pubsub.v1.PubsubMessage> = []
+            for bits in bits_list {
+                let attrs: Vec<(str, str)> = [
+                    ("a", if bits.byte(0) == '1' { "on" } else { "off" }),
+                    ("c", if bits.byte(2) == '1' { "prelude" } else { "xprelude" }),
+                ]
+                if bits.byte(1) == '1' { attrs.push(("b", "")) }
+                if bits == "100" { attrs.push(("note", "AND OR (NOT)")) }
+                inputs.push(pol_msg(bits, attrs))
+            }
+            let cases: Vec<(str, str)> = [
+                ("$a AND $b AND $c", "111"),
+                ("$a OR $b OR $c", "001 010 011 100 101 110 111"),
+                ("($a OR $b) AND $c", "011 101 111"),
+                ("$a OR ($b AND $c)", "011 100 101 110 111"),
+                ("NOT $b AND $a", "100 101"),
+                ("NOT ($b AND $a)", "000 001 010 011 100 101"),
+                ("-($b OR $c)", "000 100"),
+                ("($a OR (NOT $b AND $c)) AND $c", "001 101 111"),
+                ("NOT NOT $b", "010 011 110 111"),
+                ("attributes.note = \"AND OR (NOT)\" OR $c", "001 011 100 101 111"),
+            ]
+            for tc in cases {
+                check_filtered_delivery(mut ch, tc.0, inputs, tc.1.split(" "))?
+            }
+        }
+    }
+}
+
+test "compat filter quoted literals" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let cases: Vec<(str, str, str, str, str)> = [
+                ("attributes.\"event-type\" = \"keep\"", "event-type", "keep", "event_type", "keep"),
+                ("attributes:\"event\\\"type\"", r#"event\"type"#, "", r#"event"type"#, ""),
+                ("attributes.kind = \"a\\\"b\\\\c\"", "kind", r#"a\"b\\c"#, "kind", r#"a"b\c"#),
+                ("attributes.kind = \"\\u00e9\"", "kind", r"\u00e9", "kind", "é"),
+            ]
+            for tc in cases {
+                let inputs: Vec<google.pubsub.v1.PubsubMessage> = [
+                    pol_msg("decoy", [(tc.3.clone(), tc.4.clone())]),
+                    pol_msg("match", [(tc.1.clone(), tc.2.clone())]),
+                    google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("missing") },
+                ]
+                check_filtered_delivery(mut ch, tc.0, inputs, ["match"])?
+            }
+        }
+    }
+}
+
+priv fn pol_data(m: google.pubsub.v1.ReceivedMessage) -> str fails { NotFound } {
+    std.text.from_utf8((m.message ?? fail NotFound {}).data) ?? ""
+}
+
+priv fn pol_create_ordered_sub(mut ch: grpc.Channel, sub: str, topic: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = ch.unary(
+        google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path,
+        google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_message_ordering: true }.encode(),
+        grpc.CallOptions.default(),
+    )?
+}
+
+priv fn pol_ord_msg(label: str, key: str) -> google.pubsub.v1.PubsubMessage {
+    google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(label), ordering_key: key.clone() }
+}
+
+test "compat ordering pull" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/ordered"
+            let sub = "$project/subscriptions/ordered"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            pol_create_ordered_sub(mut ch, sub, topic)?
+            let _ = del_publish(mut ch, topic, [
+                pol_ord_msg("A1", "A"),
+                pol_ord_msg("A2", "A"),
+                pol_ord_msg("A3", "A"),
+                pol_ord_msg("B1", "B"),
+            ])?
+            let r1 = del_immediate(mut ch, sub, 1, 1)?
+            assert pol_data(r1[0])? == "A1"
+            let r2 = del_immediate(mut ch, sub, 1, 1)?
+            assert pol_data(r2[0])? == "B1"
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            assert del_modack(mut ch, sub, [r1[0].ack_id.clone()], 0).is_none()
+            let r3 = del_immediate(mut ch, sub, 1, 1)?
+            assert pol_data(r3[0])? == "A2"
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            assert del_ack(mut ch, sub, [r3[0].ack_id.clone()]).is_none()
+            let r4 = del_immediate(mut ch, sub, 5, 2)?
+            assert pol_data(r4[0])? == "A3" && pol_data(r4[1])? == "A1"
+            assert del_ack(mut ch, sub, [r2[0].ack_id.clone(), r4[0].ack_id.clone(), r4[1].ack_id.clone()]).is_none()
+        }
+    }
+}
+
+test "compat ordering stream" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/ordered"
+            let sub = "$project/subscriptions/ordered"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            pol_create_ordered_sub(mut ch, sub, topic)?
+            // Java 0.8.38 enforces per-key blocking on unary Pull only (StreamingPull delivered A2 while
+            // unary Pull held A1). Verify both endpoints deliver A1 before A2 and deliver B1 cleanly.
+            let _ = del_publish(mut ch, topic, [pol_ord_msg("A1", "A"), pol_ord_msg("A2", "A"), pol_ord_msg("B1", "B")])?
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest {
+                subscription: sub.clone(), stream_ack_deadline_seconds: 10,
+            }))?
+            let got = pol_drain_stream(mut ch, rx, 3)?
+            let seen_a: Vec<str> = []
+            let seen_b: Vec<str> = []
+            let acks: Vec<str> = []
+            for m in got {
+                let d = pol_data(m)?
+                if d.starts_with("A") { seen_a.push(d) } else { seen_b.push(d) }
+                acks.push(m.ack_id.clone())
+            }
+            assert seen_a == ["A1", "A2"] && seen_b == ["B1"]
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest { ack_ids: acks }.encode())?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+        }
+    }
+}
+
+priv fn pol_check_retry(
+    mut ch: grpc.Channel,
+    sub: str,
+    want_deadline: i32,
+    want_bounds: Option<(i64, i32, i64, i32)>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let got = google.pubsub.v1.Subscription.decode(ch.unary(
+        google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION.path,
+        google.pubsub.v1.GetSubscriptionRequest { subscription: sub.clone() }.encode(),
+        grpc.CallOptions.default(),
+    )?.payload, proto.Options {})?
+    assert got.ack_deadline_seconds == want_deadline
+    if want_bounds is .Some((min_s, min_n, max_s, max_n)) {
+        let .Some(p) = got.retry_policy else { assert false; return }
+        let .Some(lo) = p.minimum_backoff else { assert false; return }
+        let .Some(hi) = p.maximum_backoff else { assert false; return }
+        assert lo.seconds == min_s && lo.nanos == min_n
+        assert hi.seconds == max_s && hi.nanos == max_n
+    } else {
+        assert got.retry_policy.is_none()
+    }
+}
+
+test "compat rest retry policy" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/alpha"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            let cases: Vec<(str, str, Option<(i64, i32, i64, i32)>)> = [
+                ("default", "", .None),
+                ("empty", "{}", .Some((10, 0, 600, 0))),
+                ("min-only", "{\"minimumBackoff\":\"10s\"}", .Some((10, 0, 600, 0))),
+                ("max-only", "{\"maximumBackoff\":\"4s\"}", .None),
+                ("zero", "{\"minimumBackoff\":\"0s\",\"maximumBackoff\":\"0s\"}", .Some((0, 0, 0, 0))),
+                ("fractional", "{\"minimumBackoff\":\"0.250s\",\"maximumBackoff\":\"0.500s\"}", .Some((0, 250_000_000, 0, 500_000_000))),
+                ("max-edge", "{\"minimumBackoff\":\"600s\",\"maximumBackoff\":\"600s\"}", .Some((600, 0, 600, 0))),
+                ("reversed", "{\"minimumBackoff\":\"11s\",\"maximumBackoff\":\"10s\"}", .None),
+                ("negative", "{\"minimumBackoff\":\"-1s\",\"maximumBackoff\":\"10s\"}", .None),
+                ("above-max", "{\"minimumBackoff\":\"1s\",\"maximumBackoff\":\"601s\"}", .None),
+            ]
+            for tc in cases {
+                let name = "$project/subscriptions/${tc.0}"
+                let body = if tc.1.is_empty() {
+                    "{\"topic\":\"$topic\",\"ackDeadlineSeconds\":30}"
+                } else {
+                    "{\"topic\":\"$topic\",\"ackDeadlineSeconds\":30,\"retryPolicy\":${tc.1}}"
+                }
+                let r = rest(addr, .Put, name, body)?
+                if !tc.1.is_empty() && tc.2.is_none() {
+                    assert r.status == 400 && text_of(r).contains("INVALID_ARGUMENT")
+                    assert rest(addr, .Get, name, "")?.status == 404
+                } else {
+                    assert r.status == 200
+                    pol_check_retry(mut ch, name, 30, tc.2)?
+                }
+            }
+            let def = "$project/subscriptions/default"
+            assert rest(addr, .Patch, def, "{\"subscription\":{\"retryPolicy\":{\"minimumBackoff\":\"10s\",\"maximumBackoff\":\"10s\"}},\"updateMask\":\"retryPolicy\"}")?.status == 200
+            pol_check_retry(mut ch, def, 30, .Some((10, 0, 10, 0)))?
+            let bad = rest(addr, .Patch, def, "{\"subscription\":{\"retryPolicy\":{\"minimumBackoff\":\"11s\",\"maximumBackoff\":\"10s\"}},\"updateMask\":\"retryPolicy\"}")?
+            assert bad.status == 400 && text_of(bad).contains("INVALID_ARGUMENT")
+            assert rest(addr, .Patch, def, "{\"subscription\":{\"ackDeadlineSeconds\":45},\"updateMask\":\"ackDeadlineSeconds\"}")?.status == 200
+            pol_check_retry(mut ch, def, 45, .Some((10, 0, 10, 0)))?
+            assert rest(addr, .Patch, def, "{\"subscription\":{},\"updateMask\":\"retryPolicy\"}")?.status == 200
+            pol_check_retry(mut ch, def, 45, .None)?
+        }
+    }
+}
+
+priv fn pol_retry_attempt_ms(mut ch: grpc.Channel, sub: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let start = std.sys.Clock.now()
+    loop {
+        let msgs = google.pubsub.v1.PullResponse.decode(ch.unary(
+            google.pubsub.v1.SUBSCRIBER_PULL.path,
+            google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 1, return_immediately: true }.encode(),
+            grpc.CallOptions.default(),
+        )?.payload, proto.Options {})?.received_messages
+        if !msgs.is_empty() {
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert del_modack(mut ch, sub, [msgs[0].ack_id.clone()], 0).is_none()
+            return elapsed_ms
+        }
+        assert std.sys.Clock.now() - start < 8_000_000_000
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+test "compat retry repeated nack timing" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/retry"
+            let nopol = "$project/subscriptions/nopol"
+            let backed = "$project/subscriptions/backed"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, nopol, topic)?
+            let _ = ch.unary(
+                google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path,
+                google.pubsub.v1.Subscription {
+                    name: backed.clone(),
+                    topic: topic.clone(),
+                    retry_policy: .Some(google.pubsub.v1.RetryPolicy {
+                        minimum_backoff: .Some(google.protobuf.Duration { seconds: 1 }),
+                        maximum_backoff: .Some(google.protobuf.Duration { seconds: 4 }),
+                    }),
+                }.encode(),
+                grpc.CallOptions.default(),
+            )?
+            let _ = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("r") }])?
+            for _ in 0..4 {
+                assert pol_retry_attempt_ms(mut ch, nopol)? < 500
+            }
+            assert pol_retry_attempt_ms(mut ch, backed)? < 500
+            assert pol_retry_attempt_ms(mut ch, backed)? < 500
+            // After the 2nd NACK, both Java (floor ~2s) and Bloopsub (min=1s) delay redelivery.
+            assert pol_retry_attempt_ms(mut ch, backed)? >= 900
+        }
+    }
+}

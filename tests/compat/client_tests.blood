@@ -1,0 +1,37 @@
+namespace bloopsub.tests.compat
+
+priv fn target(value: Option<str>, required: bool) -> Option<std.sys.SocketAddr> fails { std.Malformed } {
+    if value is .Some(s) { return .Some(endpoint(s)?) }
+    if required { fail std.Malformed { at: 0 } }
+    .None
+}
+
+test "compat accepts only numeric loopback with a port" {
+    assert endpoint("127.0.0.1:8085")?.port() == 8085
+    assert endpoint("[::1]:8085")?.port() == 8085
+    assert endpoint("127.23.45.67:1")?.port() == 1
+    assert endpoint("[::ffff:127.0.0.1]:9000")?.port() == 9000
+    for invalid in ["", ":8085", "localhost:8085", "127.0.0.1:0", "0.0.0.0:8085", "8.8.8.8:443", "[::]:8085", "[::1%2]:8085", "[::ffff:8.8.8.8]:443"] {
+        assert (try endpoint(invalid)).is_err()
+    }
+}
+
+test "compat required run fails without an endpoint" {
+    assert (try target(.None, true)).is_err()
+    assert (target(.None, false)?).is_none()
+    assert (target(.Some("127.0.0.1:1"), true)?).is_some()
+}
+
+test "compat live ListTopics accepts a fresh project" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if target(std.sys.Env.var("PUBSUB_TEST_ENDPOINT"), std.sys.Env.var("PUBSUB_TEST_REQUIRED") == .Some("1"))? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let id = std.sys.Clock.now()
+            let request = proto.Writer.new()
+            request.string(1, "projects/demo-$id")
+            let reply = ch.unary("/google.pubsub.v1.Publisher/ListTopics", proto.Writer.finish(move request), grpc.CallOptions.default())?
+            assert reply.payload.is_empty()
+        }
+    }
+}

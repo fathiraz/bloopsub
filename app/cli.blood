@@ -1,0 +1,225 @@
+namespace bloopsub.app.cli
+
+/// The build version `bloopsub --version` prints.
+pub const VERSION: str = "(devel)"
+
+priv const DEFAULT_HOST_PORT: str = "127.0.0.1:8085"
+
+priv const ROOT_HELP: str = "Usage: bloopsub <command> [options]\n  start     Start the local server (GET /healthz for readiness)\n  env-init  Print a shell assignment for PUBSUB_EMULATOR_HOST\n  --help     Show usage\n  --version  Show version\n"
+
+priv const START_HELP: str = "Usage: bloopsub start [options]\n  --host-port string  Listen on an IP address or localhost; use :0 for a free loopback port. Use 0.0.0.0 or [::] only to bind all interfaces. (default \"127.0.0.1:8085\")\n  --project string    Informational project ID; does not restrict API resource names.\n  --help              Show usage\n"
+
+priv const ENV_INIT_HELP: str = "Usage: bloopsub env-init [options]\n  --host-port string  Advertise a hostname or IP address and a nonzero port; no wildcards. Pass the explicit address for non-default or ephemeral listeners. (default \"127.0.0.1:8085\")\n  --shell string      Output format: posix or powershell. (default \"posix\")\n  --help              Show usage\n"
+
+/// A command line that is not valid: printed as `bloopsub: <message>`, exit 2.
+@derive(Eq, Show)
+pub struct Usage {
+    pub message: str
+}
+
+/// What a valid command line asks for: text for stdout, or a server to start.
+pub enum Command {
+    Output { text: str }
+    Start { addr: std.sys.SocketAddr }
+}
+
+/// The flags one subcommand saw. `names` lists the value flags it accepts.
+priv struct Flags {
+    host_port: str = DEFAULT_HOST_PORT
+    shell: str = "posix"
+    help: bool = false
+}
+
+priv fn scan(args: [str], names: Vec<str>, data_dir: bool) -> Flags fails { Usage } {
+    let flags = Flags {}
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n {
+            break
+        }
+        let arg = args[i].clone()
+        if arg == "--" {
+            if i + 1 < n { fail Usage { message: "unexpected argument \"${args[i + 1]}\"" } }
+            break
+        }
+        if arg == "--help" || arg == "-h" {
+            flags.help = true
+            continue(i + 1)
+        }
+        if !arg.starts_with("--") {
+            if arg.starts_with("-") { fail Usage { message: "unknown flag \"$arg\"" } }
+            fail Usage { message: "unexpected argument \"$arg\"" }
+        }
+        let body = arg[2..].clone()
+        let eq = body.find("=") ?? body.len()
+        let name = body[0..eq].clone()
+        if data_dir && name == "data-dir" {
+            fail Usage { message: "--data-dir is unsupported" }
+        }
+        if !names.contains(name) {
+            fail Usage { message: "unknown flag: --$name" }
+        }
+        let next = if eq < body.len() { i + 1 } else { i + 2 }
+        if eq == body.len() && i + 1 >= n {
+            fail Usage { message: "--$name: flag needs an argument" }
+        }
+        let value = if eq < body.len() { body[eq + 1..].clone() } else { args[i + 1].clone() }
+        if name == "host-port" { flags.host_port = value } else if name == "shell" { flags.shell = value }
+        continue(next)
+    }
+    flags
+}
+
+/// Parses `args` (without the program name).
+pub fn parse(args: [str]) -> Command fails { Usage } {
+    if args.is_empty() {
+        return .Output { text: ROOT_HELP }
+    }
+    let first = args[0].clone()
+    if first == "--help" || first == "-h" || first == "--version" {
+        if args.len() != 1 { fail Usage { message: "unexpected arguments after $first" } }
+        if first == "--version" { return .Output { text: "bloopsub $VERSION\n" } }
+        return .Output { text: ROOT_HELP }
+    }
+    if first == "start" {
+        let flags = scan(args, ["host-port", "project"], true)?
+        if flags.help { return .Output { text: START_HELP } }
+        let text = prefixed(flags.host_port, false)?
+        let addr = std.sys.SocketAddr.parse(text) catch {
+            _ => fail Usage { message: "--host-port: expected an IP address or localhost" },
+        }
+        return .Start { addr }
+    }
+    if first == "env-init" {
+        let flags = scan(args, ["host-port", "shell"], false)?
+        if flags.help { return .Output { text: ENV_INIT_HELP } }
+        let addr = prefixed(flags.host_port, true)?
+        if flags.shell == "posix" {
+            let shown = if addr.starts_with("[") { "'$addr'" } else { addr }
+            return .Output { text: "export PUBSUB_EMULATOR_HOST=$shown\n" }
+        }
+        if flags.shell == "powershell" {
+            return .Output { text: "$$env:PUBSUB_EMULATOR_HOST = '$addr'\n" }
+        }
+        fail Usage { message: "--shell must be posix or powershell" }
+    }
+    if first.starts_with("-") { fail Usage { message: "unknown flag \"$first\"" } }
+    fail Usage { message: "unknown command \"$first\"" }
+}
+
+priv fn prefixed(text: str, advertise: bool) -> str fails { Usage } {
+    endpoint(text, advertise) catch {
+        Usage { message } => fail Usage { message: "--host-port: $message" },
+    }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// A `host:port` joined, bracketing an IPv6 host.
+priv fn join(host: str, port: u64) -> str {
+    if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+}
+
+/// Whether `addr` is the unspecified address, including its IPv4-mapped IPv6 form.
+priv fn unspecified(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => {
+            let o = ip.octets()
+            o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+        },
+        .V6(ip) => {
+            let o = ip.octets()
+            for i in 0..10 {
+                if o[i] != 0 { return false }
+            }
+            let mapped = o[10] == 255 && o[11] == 255
+            if !mapped && (o[10] != 0 || o[11] != 0) { return false }
+            o[12] == 0 && o[13] == 0 && o[14] == 0 && o[15] == 0
+        },
+    }
+}
+
+/// RFC 1123 host name: labels of 1–63 letters, digits and `-`, no edge hyphen, at most 253 bytes.
+priv fn valid_hostname(raw: str) -> bool {
+    let host = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if host.is_empty() || host.len() > 253 { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            if !alnum && c != '-' { return false }
+        }
+    }
+    true
+}
+
+/// Whether every dot-separated part is a decimal or `0x` hex number below 2^32: a form some
+/// resolvers read as an IPv4 address.
+priv fn legacy_ipv4(raw: str) -> bool {
+    let host = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    for part in host.split(".") {
+        let hex = part.starts_with("0x") || part.starts_with("0X")
+        let digits = if hex { part[2..].clone() } else { part.clone() }
+        if digits.is_empty() { return false }
+        let value: u64 = 0
+        for i in 0..digits.len() {
+            let c = digits.byte(i)
+            let d: u64 = if c >= '0' && c <= '9' {
+                (c - '0').to_u64()
+            } else if hex && c >= 'a' && c <= 'f' {
+                (c - 'a').to_u64() + 10
+            } else if hex && c >= 'A' && c <= 'F' {
+                (c - 'A').to_u64() + 10
+            } else {
+                return false
+            }
+            value = value * (if hex { 16 } else { 10 }) + d
+            if value > 4_294_967_295 { return false }
+        }
+    }
+    true
+}
+
+/// A normalized `HOST:PORT` for binding (`advertise` false: IP or `localhost`, port 0 allowed,
+/// wildcards allowed) or for a shell export (`advertise` true: IP or host name, nonzero port,
+/// never a wildcard).
+pub fn endpoint(text: str, advertise: bool) -> str fails { Usage } {
+    let shape = Usage { message: "expected HOST:PORT (bracket IPv6 addresses)" }
+    let host = ""
+    let port = ""
+    if text.starts_with("[") {
+        let close = text.find("]") ?? fail shape
+        if close + 1 >= text.len() || text.byte(close + 1) != ':' { fail shape }
+        host = text[1..close].clone()
+        port = text[close + 2..].clone()
+    } else {
+        let colon = text.find(":") ?? fail shape
+        host = text[0..colon].clone()
+        port = text[colon + 1..].clone()
+        if port.contains(":") { fail shape }
+    }
+    if port.is_empty() || !all_digits(port) { fail Usage { message: "invalid port" } }
+    let n = std.num.parse_u64(port) catch { _ => fail Usage { message: "invalid port" } }
+    if n > 65535 || (advertise && n == 0) { fail Usage { message: "invalid port" } }
+    if !advertise && (host == "localhost" || (host.is_empty() && n == 0)) {
+        host = "127.0.0.1"
+    }
+    if !host.contains("%") {
+        let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(join(host, n))
+        if parsed is .Some(addr) {
+            if advertise && unspecified(addr) { fail Usage { message: "cannot advertise a wildcard address" } }
+            return join(host, n)
+        }
+    }
+    if !advertise || !valid_hostname(host) || legacy_ipv4(host) {
+        fail Usage { message: "expected a valid hostname or IP address for env-init, or an IP address or localhost for start" }
+    }
+    join(host, n)
+}

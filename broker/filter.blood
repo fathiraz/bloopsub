@@ -1,0 +1,242 @@
+namespace bloopsub.broker
+
+@derive(Copy)
+priv enum FilterOp {
+    Equal
+    Present
+    Prefix
+    And
+    Or
+}
+
+priv struct FilterNode {
+    op: FilterOp
+    key: str = ""
+    value: str = ""
+    left: u64 = 0
+    right: u64 = 0
+    negated: bool = false
+}
+
+pub struct CompiledFilter {
+    priv nodes: Vec<FilterNode>
+}
+
+pub fn CompiledFilter.charge(f: CompiledFilter) -> u64 {
+    f.nodes.len() * 64
+}
+
+priv fn attr_lookup(attrs: [google.pubsub.v1.PubsubMessage_AttributesEntry], key: str) -> Option<str> {
+    let i = attrs.len()
+    while i > 0 {
+        i -= 1
+        if attrs[i].key == key { return .Some(attrs[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn eval_node(f: CompiledFilter, idx: u64, attrs: [google.pubsub.v1.PubsubMessage_AttributesEntry]) -> bool {
+    let n = f.nodes[idx]
+    let matched = match n.op {
+        .And => eval_node(f, n.left, attrs) && eval_node(f, n.right, attrs),
+        .Or => eval_node(f, n.left, attrs) || eval_node(f, n.right, attrs),
+        _ => match attr_lookup(attrs, n.key) {
+            .None => false,
+            .Some(val) => match n.op {
+                .Present => true,
+                .Equal => val == n.value,
+                .Prefix => val.starts_with(n.value),
+                _ => false,
+            },
+        },
+    }
+    matched != n.negated
+}
+
+pub fn CompiledFilter.matches(f: CompiledFilter, attrs: [google.pubsub.v1.PubsubMessage_AttributesEntry]) -> bool {
+    if f.nodes.is_empty() { return true }
+    eval_node(f, f.nodes.len() - 1, attrs)
+}
+
+priv struct FilterParser {
+    text: str
+    pos: u64 = 0
+    nodes: Vec<FilterNode> = []
+}
+
+priv fn bad_filter() -> bloopsub.api.wire.Status {
+    bloopsub.api.wire.Status { code: .InvalidArgument, message: "unsupported subscription filter" }
+}
+
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn is_ctl(c: u8) -> bool { c <= 0x1f || c == 0x7f }
+
+priv fn is_alpha_or_underscore(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident(c: u8) -> bool {
+    is_alpha_or_underscore(c) || (c >= '0' && c <= '9')
+}
+
+priv fn fp_skip_ws(mut p: FilterParser) {
+    while p.pos < p.text.len() && is_ws(p.text.byte(p.pos)) { p.pos += 1 }
+}
+
+priv fn fp_starts(p: FilterParser, tok: str) -> bool {
+    if p.pos + tok.len() > p.text.len() { return false }
+    for i in 0..tok.len() {
+        if p.text.byte(p.pos + i) != tok.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fp_take(mut p: FilterParser, tok: str) -> bool {
+    if !fp_starts(p, tok) { return false }
+    p.pos += tok.len()
+    true
+}
+
+priv fn fp_take_word(mut p: FilterParser, word: str) -> bool {
+    if !fp_starts(p, word) { return false }
+    let after = p.pos + word.len()
+    if after >= p.text.len() { return false }
+    let next = p.text.byte(after)
+    if !is_ws(next) && next != '(' { return false }
+    p.pos = after
+    true
+}
+
+/// Scans a double-quoted token retaining backslash pairs literally, rejecting control bytes.
+priv fn fp_take_quoted(mut p: FilterParser, allow_empty: bool) -> Option<str> {
+    if p.pos >= p.text.len() || p.text.byte(p.pos) != '"' { return .None }
+    let start = p.pos + 1
+    let i = start
+    while i < p.text.len() {
+        let c = p.text.byte(i)
+        if is_ctl(c) { return .None }
+        if c == '"' {
+            if !allow_empty && i == start { return .None }
+            p.pos = i + 1
+            return .Some(p.text[start..i].clone())
+        }
+        if c == '\\' {
+            if i + 1 >= p.text.len() || is_ctl(p.text.byte(i + 1)) { return .None }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fp_take_key(mut p: FilterParser) -> Option<str> {
+    if p.pos >= p.text.len() { return .None }
+    if p.text.byte(p.pos) == '"' { return fp_take_quoted(mut p, false) }
+    if !is_alpha_or_underscore(p.text.byte(p.pos)) { return .None }
+    let start = p.pos
+    p.pos += 1
+    while p.pos < p.text.len() && is_ident(p.text.byte(p.pos)) { p.pos += 1 }
+    .Some(p.text[start..p.pos].clone())
+}
+
+priv fn fp_push(mut p: FilterParser, move node: FilterNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn fp_take_atom(mut p: FilterParser) -> Option<FilterNode> {
+    let saved = p.pos
+    if fp_take(mut p, "attributes.") {
+        let .Some(key) = fp_take_key(mut p) else { p.pos = saved; return .None }
+        fp_skip_ws(mut p)
+        let negated = if fp_take(mut p, "!=") {
+            true
+        } else if fp_take(mut p, "=") {
+            false
+        } else {
+            p.pos = saved
+            return .None
+        }
+        fp_skip_ws(mut p)
+        let .Some(value) = fp_take_quoted(mut p, true) else { p.pos = saved; return .None }
+        return .Some(FilterNode { op: .Equal, key, value, negated })
+    }
+    if fp_take(mut p, "attributes:") {
+        let .Some(key) = fp_take_key(mut p) else { p.pos = saved; return .None }
+        return .Some(FilterNode { op: .Present, key })
+    }
+    if fp_take(mut p, "hasPrefix(") {
+        fp_skip_ws(mut p)
+        if !fp_take(mut p, "attributes.") { p.pos = saved; return .None }
+        let .Some(key) = fp_take_key(mut p) else { p.pos = saved; return .None }
+        fp_skip_ws(mut p)
+        if !fp_take(mut p, ",") { p.pos = saved; return .None }
+        fp_skip_ws(mut p)
+        let .Some(value) = fp_take_quoted(mut p, false) else { p.pos = saved; return .None }
+        fp_skip_ws(mut p)
+        if !fp_take(mut p, ")") { p.pos = saved; return .None }
+        return .Some(FilterNode { op: .Prefix, key, value })
+    }
+    .None
+}
+
+priv fn fp_operand(mut p: FilterParser) -> Option<u64> {
+    let negated = false
+    loop {
+        fp_skip_ws(mut p)
+        if fp_take_word(mut p, "NOT") || fp_take(mut p, "-") {
+            negated = !negated
+            continue
+        }
+        break
+    }
+    if fp_take(mut p, "(") {
+        let .Some(idx) = fp_expr(mut p) else { return .None }
+        if !fp_take(mut p, ")") { return .None }
+        let cur = p.nodes[idx].negated
+        p.nodes[idx].negated = cur != negated
+        return .Some(idx)
+    }
+    let .Some(node) = fp_take_atom(mut p) else { return .None }
+    node.negated = node.negated != negated
+    .Some(fp_push(mut p, move node))
+}
+
+/// Each parenthesized level can chain `AND` or `OR`, never both.
+priv fn fp_expr(mut p: FilterParser) -> Option<u64> {
+    let .Some(left) = fp_operand(mut p) else { return .None }
+    let chain: Option<FilterOp> = .None
+    loop {
+        fp_skip_ws(mut p)
+        let op = if fp_take_word(mut p, "AND") {
+            FilterOp.And
+        } else if fp_take_word(mut p, "OR") {
+            FilterOp.Or
+        } else {
+            return .Some(left)
+        }
+        if chain is .Some(prev) {
+            let same = match (prev, op) {
+                (.And, .And) => true,
+                (.Or, .Or) => true,
+                _ => false,
+            }
+            if !same { return .None }
+        }
+        chain = .Some(op)
+        let .Some(right) = fp_operand(mut p) else { return .None }
+        left = fp_push(mut p, FilterNode { op, left, right })
+    }
+}
+
+pub fn compile_filter(text: str) -> CompiledFilter fails { bloopsub.api.wire.Status } {
+    if text.len() > 256 { fail bad_filter() }
+    std.bytes.validate_utf8(std.bytes.of_str(text)) ?? fail bad_filter()
+    let p = FilterParser { text: text.clone() }
+    let .Some(_) = fp_expr(mut p) else { fail bad_filter() }
+    if p.pos != p.text.len() { fail bad_filter() }
+    CompiledFilter { nodes: p.nodes }
+}

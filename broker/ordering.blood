@@ -1,0 +1,33 @@
+namespace bloopsub.broker
+
+priv fn ordering_slot(generation: u64, key: str) -> str {
+    "$generation:$key"
+}
+
+priv fn ordering_is_blocked(b: Broker, generation: u64, key: str) -> bool {
+    if key.is_empty() { return false }
+    b.in_flight_keys.contains(ordering_slot(generation, key))
+}
+
+priv fn ordering_acquire(mut b: Broker, generation: u64, key: str) {
+    if key.is_empty() { return }
+    let slot = ordering_slot(generation, key)
+    let count = (b.in_flight_keys.lookup(slot) ?? 0) + 1
+    b.in_flight_keys.insert(slot, count)
+}
+
+priv fn ordering_release(mut b: Broker, generation: u64, key: str) {
+    if key.is_empty() { return }
+    let slot = ordering_slot(generation, key)
+    let .Some(count) = b.in_flight_keys.remove(slot) else { return }
+    if count > 1 { b.in_flight_keys.insert(slot, count - 1) }
+}
+
+priv fn ordering_clear_sub(mut b: Broker, generation: u64) {
+    let prefix = "$generation:"
+    let drop: Vec<str> = []
+    for k in b.in_flight_keys.keys_view() {
+        if k.starts_with(prefix) { drop.push(k.clone()) }
+    }
+    for k in drop { let _ = b.in_flight_keys.remove(k) }
+}

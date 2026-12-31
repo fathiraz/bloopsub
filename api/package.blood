@@ -1,0 +1,9 @@
+Package {
+    name: "bloopsub.api"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "google.pubsub" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

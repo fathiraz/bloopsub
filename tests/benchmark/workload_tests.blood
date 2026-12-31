@@ -1,0 +1,108 @@
+namespace bloopsub.tests.benchmark
+
+priv fn received(index: u64, id: str, ack_id: str) -> google.pubsub.v1.ReceivedMessage {
+    google.pubsub.v1.ReceivedMessage {
+        ack_id: ack_id.clone(),
+        message: .Some(google.pubsub.v1.PubsubMessage { data: payload(template(64), index), message_id: id.clone() }),
+    }
+}
+
+test "workload payload carries its index and rejects damage" {
+    let base = template(1024)
+    let data = payload(base, 41)
+    assert data.len() == 1024 && index_of(base, data) == .Some(41)
+    assert index_of(base, data[..1000]).is_none()
+    data[500] = data[500] ^ 1
+    assert index_of(base, data).is_none()
+}
+
+test "workload rejects invalid parameters" {
+    check_load(SMOKE)?
+    check_load(FINITE)?
+    assert (try check_load(Load { messages: 0, ..FINITE })).is_err()
+    assert (try check_load(Load { bytes: 7, ..FINITE })).is_err()
+    assert (try check_load(Load { batch: 0, ..FINITE })).is_err()
+    assert (try check_load(Load { batch: 1001, ..FINITE })).is_err()
+    assert (try check_load(Load { messages: 1001, ..FINITE })).is_err()
+}
+
+test "workload tally requires every ID once and every ack" {
+    let t = tally(template(64), 0, 2)
+    expect_ids(mut t, ["a", "b"])?
+    assert (try expect_ids(mut t, ["c"])).is_err()
+    assert (try accept(mut t, received(2, "a", "x"))).is_err()
+    assert (try accept(mut t, received(0, "b", "x"))).is_err()
+    assert (try accept(mut t, received(0, "a", ""))).is_err()
+    assert accept(mut t, received(0, "a", "x"))? == 0
+    assert (try accept(mut t, received(0, "a", "y"))).is_err()
+    let _ = accept(mut t, received(1, "b", "y"))?
+    t.acked = 1
+    assert (try settled(t)).is_err()
+    t.acked = 2
+    settled(t)?
+    let dup = tally(template(64), 0, 2)
+    assert (try expect_ids(mut dup, ["a", "a"])).is_err()
+}
+
+test "workload deadlines are fixed" {
+    assert READY_NS == 10_000_000_000 && WORK_NS == 300_000_000_000
+    provide { std.sys.Clock.Fixed } {
+        let now = std.sys.Clock.now()
+        in_time(now + 1)?
+        assert (try in_time(now)).is_err()
+    }
+}
+
+priv fn exercise(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, Invalid } {
+    let _ = await_ready(addr, READY_NS)?
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = "projects/demo-t-work"
+    let smoke = round_trip(mut ch, addr, project, SMOKE, std.sys.Clock.now() + WORK_NS)?
+    assert smoke.latencies.len() == 100
+    let finite = round_trip(mut ch, addr, project, FINITE, std.sys.Clock.now() + WORK_NS)?
+    assert finite.latencies.len() == 1000 && finite.publish_ns > 0 && finite.total_ns >= finite.publish_ns
+    assert sustain(mut ch, addr, project, SMOKE, 10_000_000, 50_000_000)?.0 > 0
+
+    // A deadline that has passed fails after setup and still cleans up.
+    let late: Option<Trip> = try round_trip(mut ch, addr, project, SMOKE, 0)
+    assert late.is_none()
+    let list = google.pubsub.v1.ListTopicsRequest { project }.encode()
+    assert rpc(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, list)?.is_empty()
+    assert rpc(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS, list)?.is_empty()
+}
+
+test "workload smoke and finite profiles settle every message" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bloopsub.server.bind(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bloopsub.server.LOOPBACK), l.port())
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let client: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let ok: Option<()> = try exercise(addr)
+                ok.is_some()
+            }
+            defer { assert std.tasks.Task.join_ok(move client) }
+            bloopsub.server.run(move l, stop)?
+        }
+    }
+}
+
+test "workload warm-up succeeds against a live server" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bloopsub.server.bind(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bloopsub.server.LOOPBACK), l.port())
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let client: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                (try warm_up(addr, 100_000_000)).is_ok()
+            }
+            defer { assert std.tasks.Task.join_ok(move client) }
+            bloopsub.server.run(move l, stop)?
+        }
+    }
+}

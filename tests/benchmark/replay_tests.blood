@@ -1,0 +1,63 @@
+namespace bloopsub.tests.benchmark
+
+priv fn replay_rate(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8], sub: str, want: std.Set<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    let start = std.sys.Clock.now()
+    call(mut ch, method, body)?
+    drain(mut ch, sub, want)?
+    per_second(want.len(), std.sys.Clock.now() - start)
+}
+
+priv fn replay_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, NotFound } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("replay")
+    let topic = "$project/topics/events"
+    let sub = "$project/subscriptions/reader"
+    let late = "$project/subscriptions/late"
+    call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: topic.clone(), message_retention_duration: .Some(google.protobuf.Duration { seconds: 600 }) }.encode())?
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone() }.encode())?
+    let want = publish_thousand(mut ch, topic)?
+    let create: Vec<Vec<u8>> = []
+    let get: Vec<Vec<u8>> = []
+    let list: Vec<Vec<u8>> = []
+    let attached: Vec<Vec<u8>> = []
+    let update: Vec<Vec<u8>> = []
+    let drop: Vec<Vec<u8>> = []
+    for i in 0..OPS {
+        let name = "$project/snapshots/snap-$i"
+        create.push(google.pubsub.v1.CreateSnapshotRequest { name: name.clone(), subscription: sub.clone() }.encode())
+        get.push(google.pubsub.v1.GetSnapshotRequest { snapshot: name.clone() }.encode())
+        list.push(google.pubsub.v1.ListSnapshotsRequest { project: project.clone() }.encode())
+        attached.push(google.pubsub.v1.ListTopicSnapshotsRequest { topic: topic.clone() }.encode())
+        update.push(google.pubsub.v1.UpdateSnapshotRequest { snapshot: .Some(google.pubsub.v1.Snapshot { name: name.clone() }), update_mask: .Some(google.protobuf.FieldMask { paths: ["labels"] }) }.encode())
+        drop.push(google.pubsub.v1.DeleteSnapshotRequest { snapshot: name }.encode())
+    }
+    let out: Map<str, u64> = Map.new()
+    out.insert("create_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SNAPSHOT, create)?)
+    out.insert("get_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SNAPSHOT, get)?)
+    out.insert("list_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SNAPSHOTS, list)?)
+    out.insert("topic_list_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SNAPSHOTS, attached)?)
+    out.insert("update_rejected_ns", median_refusal(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SNAPSHOT.path, update[0], .Unimplemented)?)
+    drain(mut ch, sub, want)?
+    let to_snap = google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Snapshot("$project/snapshots/snap-0")) }.encode()
+    out.insert("snapshot_replay_rate", replay_rate(mut ch, google.pubsub.v1.SUBSCRIBER_SEEK, to_snap, sub, want)?)
+    let to_time = google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Time(google.protobuf.Timestamp {})) }.encode()
+    out.insert("time_replay_rate", replay_rate(mut ch, google.pubsub.v1.SUBSCRIBER_SEEK, to_time, sub, want)?)
+    let backfill = google.pubsub.v1.Subscription { name: late.clone(), topic: topic.clone() }.encode()
+    out.insert("backfill_rate", replay_rate(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, backfill, late, want)?)
+    out.insert("delete_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SNAPSHOT, drop)?)
+    for name in [sub, late] {
+        call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: name.clone() }.encode())?
+    }
+    call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic }.encode())?
+    out
+}
+
+test "bench replay" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("REPLAY", "1,000 x 1 KiB messages on a topic with retention. *_ns are medians of 50 calls; *_rate is messages per second for seek or create plus drain and ACK.", { addr => replay_trial(addr)? })?
+    }
+}

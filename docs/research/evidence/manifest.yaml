@@ -1,0 +1,25 @@
+schema: pubsub.reference.v1
+scope: Historical Java probes. Synthetic identifiers are normalized. Current comparisons are in compatibility.md.
+reference:
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1-emulators
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  arm64_manifest_digest: sha256:875e28da673dbcd3c540679a6a131f3b59467536dbbb48f4a04d9ae213eea40f
+  command: gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
+  endpoint: '127.0.0.1:18085'
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+  proto_url: https://github.com/googleapis/googleapis/blob/25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0/google/pubsub/v1/pubsub.proto
+  proto_sha256: 2747856190e48caceb5b75f5c1320f6eb8c06db7561aeb86e333f4dce76a9767
+records:
+  - ack-001.yaml
+  - cli-001.yaml
+  - local-workflow-001.yaml
+  - pub-001.yaml
+  - pull-001.yaml
+  - push-001.yaml
+  - rest-001.yaml
+  - str-001.yaml
+  - sub-001.yaml
+  - topic-001.yaml
+  - topic-002.yaml

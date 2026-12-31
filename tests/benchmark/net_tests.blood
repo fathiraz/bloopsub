@@ -1,0 +1,36 @@
+namespace bloopsub.tests.benchmark
+
+priv fn net_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, http.Client }
+    fails { grpc.Status, NotFound, http.ClientError } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("net")
+    let request = google.pubsub.v1.ListTopicsRequest { project: project.clone() }.encode()
+    let times = Vec.with_capacity<u64>(TOTAL)
+    for _ in 0..TOTAL {
+        let t = std.sys.Clock.now()
+        let reply = rpc(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, request)?
+        times.push(std.sys.Clock.now() - t)
+        assert reply.is_empty()
+    }
+    let url = "http://${addr.text()}/v1/$project/topics"
+    let gets = Vec.with_capacity<u64>(TOTAL)
+    for _ in 0..TOTAL {
+        let req = http.ClientRequest.new(.Get, url).with_timeout(http.ClientTimeout { total_ms: 5000 })
+        let t = std.sys.Clock.now()
+        let reply = http.Client.execute(req)?
+        gets.push(std.sys.Clock.now() - t)
+        assert reply.status == 200 && reply.body == std.bytes.of_str("{\n}\n")
+    }
+    let out: Map<str, u64> = Map.new()
+    percentiles(mut out, "grpc", times)?
+    percentiles(mut out, "rest", gets)?
+    out
+}
+
+test "bench net" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        measure("NET", "1,000 empty ListTopics calls per protocol. gRPC reuses one channel; REST timing includes HTTP/1.1 connection setup.", { addr => net_trial(addr)? })?
+    }
+}

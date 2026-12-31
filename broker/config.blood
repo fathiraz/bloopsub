@@ -1,0 +1,76 @@
+namespace bloopsub.broker
+
+/// Ingestion and transforms are validated and stored. Neither runs, as on Java.
+priv fn require_fields(source: str, fields: [(str, str)]) fails { bloopsub.api.wire.Status } {
+    let missing: Vec<str> = []
+    for f in fields {
+        if f.1.is_empty() { missing.push(f.0.clone()) }
+    }
+    if !missing.is_empty() {
+        fail refuse(.InvalidArgument, "Missing required fields for $source ingestion settings: ${std.text.join(missing, ", ")}")
+    }
+}
+
+priv fn check_topic_config(mut t: google.pubsub.v1.Topic) fails { bloopsub.api.wire.Status } {
+    if t.ingestion_data_source_settings is .Some(given) {
+        let s = given.clone()
+        match s.source.clone() {
+            .Some(.AwsKinesis(k)) => require_fields("AwsKinesis", [("stream_arn", k.stream_arn), ("consumer_arn", k.consumer_arn),
+                ("aws_role_arn", k.aws_role_arn), ("gcp_service_account", k.gcp_service_account)])?,
+            .Some(.CloudStorage(c)) => {
+                if c.input_format.clone() is .Some(.TextFormat(f)) {
+                    let d = f.delimiter.clone() ?? "\n"
+                    let chars: u64 = 0
+                    for _ in d.chars() { chars += 1 }
+                    if chars != 1 {
+                        fail refuse(.InvalidArgument, "Delimiter for Cloud Storage ingestion text format must be a single character. Delimiter provided: $d")
+                    }
+                    c.input_format = .Some(.TextFormat(google.pubsub.v1.IngestionDataSourceSettings_CloudStorage_TextFormat { delimiter: .Some(d) }))
+                }
+                require_fields("CloudStorage", [("bucket", c.bucket.clone()), ("input_format", if c.input_format.is_some() { "set" } else { "" })])?
+                s.source = .Some(.CloudStorage(c))
+            },
+            .Some(.AzureEventHubs(a)) => require_fields("AzureEventHubs", [("resource_group", a.resource_group), ("namespace", a.r#namespace),
+                ("event_hub", a.event_hub), ("client_id", a.client_id), ("tenant_id", a.tenant_id), ("subscription_id", a.subscription_id),
+                ("gcp_service_account", a.gcp_service_account)])?,
+            .Some(.AwsMsk(m)) => require_fields("AwsMsk", [("cluster_arn", m.cluster_arn), ("topic", m.topic),
+                ("aws_role_arn", m.aws_role_arn), ("gcp_service_account", m.gcp_service_account)])?,
+            .Some(.ConfluentCloud(c)) => require_fields("ConfluentCloud", [("bootstrap_server", c.bootstrap_server), ("cluster_id", c.cluster_id),
+                ("topic", c.topic), ("identity_pool_id", c.identity_pool_id), ("gcp_service_account", c.gcp_service_account)])?,
+            .None => fail refuse(.InvalidArgument, "No ingestion source provided"),
+        }
+        t.ingestion_data_source_settings = .Some(s)
+    }
+    check_transforms(t.message_transforms)?
+}
+
+priv fn check_transforms(list: [google.pubsub.v1.MessageTransform]) fails { bloopsub.api.wire.Status } {
+    let enabled: u64 = 0
+    let inference: u64 = 0
+    for t in list {
+        if t.disabled { continue }
+        enabled += 1
+        if t.transform is .Some(.AiInference(ai)) {
+            inference += 1
+            if ai.endpoint.is_empty() { fail refuse(.InvalidArgument, "The value for endpoint is missing.") }
+        }
+    }
+    if enabled > 5 {
+        fail refuse(.InvalidArgument, "The request exceeds the maximum number of enabled message transforms. Maximum enabled transforms: 5. Enabled transforms: $enabled")
+    }
+    if inference > 1 {
+        fail refuse(.InvalidArgument, "The request exceeds the maximum number of enabled AIInference message transforms. Maximum enabled AIInference transforms: 1. Enabled AIInference transforms: $inference")
+    }
+}
+
+priv fn attached(b: Broker, sub: str, message: str) fails { bloopsub.api.wire.Status } {
+    if b.subs.get_view(sub) is .Some(s) {
+        if s.detached { fail refuse(.FailedPrecondition, message) }
+    }
+}
+
+/// IAM calls check the resource name and are otherwise unsupported, as on Java.
+pub fn iam_unsupported(resource: str) -> bloopsub.api.wire.Status {
+    if (try validate(resource, "topics")).is_ok() || (try validate(resource, "subscriptions")).is_ok() { return refuse(.Unimplemented, "") }
+    refuse(.InvalidArgument, "Invalid [topics, subscriptions] name: (name=$resource)")
+}

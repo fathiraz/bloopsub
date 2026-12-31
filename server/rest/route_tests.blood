@@ -1,0 +1,168 @@
+namespace bloopsub.server.rest
+
+priv fn golden(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/compat/testdata/java/$name.json")?
+}
+
+test "rest matches publish route" {
+    let m = match_route("POST", "/v1/projects/p/topics/t:publish")
+    assert m.is_some()
+    if m is .Some(found) {
+        assert found.route.rpc == "Publish"
+        assert found.vars.lookup("topic") == .Some("projects/p/topics/t")
+    }
+}
+
+test "rest matches dotted patch var" {
+    let m = match_route("PATCH", "/v1/projects/p/topics/t")
+    assert m.is_some()
+    if m is .Some(found) {
+        assert found.route.rpc == "UpdateTopic"
+        assert found.vars.lookup("topic.name") == .Some("projects/p/topics/t")
+    }
+}
+
+test "rest rejects encoded slash and decodes once" {
+    assert match_route("GET", "/v1/projects/p/topics/a%2Fb").is_none()
+    assert match_route("GET", "/v1/projects/p/topics/a%2fb").is_none()
+    let once = match_route("GET", "/v1/projects/p/topics/%61lpha")
+    assert once.is_some()
+    if once is .Some(found) { assert found.vars.lookup("topic") == .Some("projects/p/topics/alpha") }
+    let literal = match_route("GET", "/v1/projects/p/topics/%252F")
+    assert literal.is_some()
+    if literal is .Some(found) { assert found.vars.lookup("topic") == .Some("projects/p/topics/%2F") }
+    assert match_route("GET", "/v1/projects/p/topics/a%zz").is_none()
+    assert match_route("GET", "/v1/projects/p/topics/a%FF").is_none()
+}
+
+test "rest ignores the query and keeps colons in star segments" {
+    let q = match_route("GET", "/v1/projects/p/topics/t?x=1")
+    assert q.is_some()
+    if q is .Some(found) { assert found.vars.lookup("topic") == .Some("projects/p/topics/t") }
+    assert match_route("GET", "/v1/projects/p/topics/t/").is_none()
+    let colon = match_route("GET", "/v1/projects/p/topics/t:publish")
+    assert colon.is_some()
+    if colon is .Some(found) {
+        assert found.route.rpc == "GetTopic"
+        assert found.vars.lookup("topic") == .Some("projects/p/topics/t:publish")
+    }
+}
+
+test "rest unknown route is none" {
+    assert match_route("GET", "/v1/projects/p/unknown").is_none()
+    assert match_route("DELETE", "/v1/projects/p/topics").is_none()
+    assert match_route("POST", "/v1/projects/p/topics/t").is_none()
+    assert match_route("GET", "/nope").is_none()
+}
+
+test "rest error envelope matches java golden" {
+    provide { std.sys.Host } {
+        assert error_body(bloopsub.api.wire.Status { code: .NotFound, message: "Topic not found" }) == golden("get-missing-topic")?
+        assert error_body(bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid [topics] name: (name=projects/demo-golden/topics/%65vents)" }) == golden("invalid-topic-name")?
+        let tail = std.text.from_utf8([0x68u8, 0xC3u8, 0xA9u8, 0x69u8, 0xE2u8, 0x80u8, 0xA8u8, 0x6Au8])?
+        let message = "Invalid [topics] name: (name=projects/demo-golden/topics/a\"b<c&d'e=f\\g\t$tail)"
+        assert error_body(bloopsub.api.wire.Status { code: .InvalidArgument, message }) == golden("invalid-topic-escapes")?
+    }
+    assert error_body(bloopsub.api.wire.Status { code: .Internal, message: "a\u{1}b\u{1f}c\u{7f}d\n" }) == "{\"error\":{\"code\":500,\"message\":\"a\\u0001b\\u001Fc\\u007Fd\\n\",\"status\":\"INTERNAL\"}}"
+    assert http_status(.Cancelled) == 499
+    assert http_status(.ResourceExhausted) == 429
+    assert http_status(.FailedPrecondition) == 400
+    assert http_status(.Aborted) == 409
+    assert bloopsub.api.wire.Code.name(.Cancelled) == "CANCELLED"
+    assert bloopsub.api.wire.Code.number(.Unauthenticated) == 16
+}
+
+test "rest not found body matches java goldens" {
+    provide { std.sys.Host } {
+        let (status, content_type, body) = not_found()
+        assert status == 404
+        assert content_type.is_empty()
+        assert body == golden("unknown-path")?
+        assert body == golden("unknown-api-route")?
+    }
+}
+
+test "rest prefers a matching custom suffix" {
+    let m = match_route("GET", "/v1/projects/demo-test/schemas/abc:listRevisions") ?? fail NotFound {}
+    assert m.route.rpc == "ListSchemaRevisions"
+    assert m.vars.lookup("name") == .Some("projects/demo-test/schemas/abc")
+}
+
+test "rest unsupported methods reject before decoding the body" {
+    let r = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let b = bloopsub.broker.Broker.new()
+    provide { std.sys.Clock.Fixed } {
+        let body = b"{\"type\":\"AVRO\",\"definition\":\"{}\"}"
+        let .Done(resp) = handle("POST", "/v1/projects/demo-test/subscriptions/reader:detach", body, r, mut b) else { fail NotFound {} }
+        assert resp.status == 501
+    }
+}
+
+test "rest large Pull uses the transport limit" {
+    provide { std.sys.Clock.Fixed } {
+        let r = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+        let b = bloopsub.broker.Broker.new()
+        let topic = "projects/demo-test/topics/events"
+        let sub = "projects/demo-test/subscriptions/reader"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: topic.clone() })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { topic: topic.clone(), name: sub.clone() })?
+        let data = Vec.filled<u8>(9_437_184, 0x61)
+        let msg = google.pubsub.v1.PubsubMessage { data: data.clone() }
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic, messages: [msg] })?
+        let .Done(resp) = handle("POST", "/v1/$sub:pull", b"{\"maxMessages\":1}", r, mut b) else { fail NotFound {} }
+        assert resp.status == 200
+        assert resp.body.contains(std.enc.base64_str(data, .Standard))
+    }
+}
+
+test "rest query json decodes values" {
+    let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let input = "google.pubsub.v1.ListTopicsRequest"
+    assert query_json("/v1/projects/p/topics?pageSize=1&pageToken=a%2Bb", registry, input)? == "{\"pageSize\":\"1\",\"pageToken\":\"a+b\"}"
+    assert query_json("/v1/projects/p/topics?page_size=2", registry, input)? == "{\"page_size\":\"2\"}"
+    assert query_json("/x?$$alt=json;enum-encoding=int&bogus=1", registry, input)? == "{}"
+    assert query_json("/x", registry, input)? == "{}"
+    assert (try query_json("/x?pageToken=%zz", registry, input)).is_err()
+}
+
+priv fn rest_status(mut b: bloopsub.broker.Broker, verb: str, path: str, body: str) -> u16 needs { std.sys.Clock } fails { NotFound } {
+    let r = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let .Done(resp) = handle(verb, "/v1/$path", std.bytes.of_str(body), r, mut b) else { fail NotFound {} }
+    resp.status
+}
+
+test "rest path binding rejects a conflicting body name" {
+    provide { std.sys.Clock.Fixed } {
+        let b = bloopsub.broker.Broker.new()
+        let topic = "projects/demo-test/topics/events"
+        let other = "projects/demo-test/topics/other"
+        let sub = "projects/demo-test/subscriptions/reader"
+        let msg = r#""messages":[{"data":"YQ=="}]"#
+        assert rest_status(mut b, "PUT", topic, "{\"name\":\"$other\"}")? == 400
+        assert rest_status(mut b, "GET", other, "")? == 404
+        assert rest_status(mut b, "PUT", topic, "{\"name\":\"\"}")? == 200
+        assert rest_status(mut b, "POST", "$topic:publish", "{\"topic\":\"$other\",$msg}")? == 400
+        assert rest_status(mut b, "POST", "$topic:publish", "{\"topic\":\"$topic\",$msg}")? == 200
+        assert rest_status(mut b, "PUT", sub, "{\"name\":\"${sub}2\",\"topic\":\"$topic\"}")? == 400
+        assert rest_status(mut b, "PUT", sub, "{\"topic\":\"$topic\"}")? == 200
+        assert rest_status(mut b, "POST", "$sub:pull", "{\"subscription\":\"${sub}2\",\"maxMessages\":1,\"returnImmediately\":true}")? == 400
+        assert rest_status(mut b, "POST", "$sub:pull", "{\"subscription\":\"$sub\",\"maxMessages\":1,\"returnImmediately\":true}")? == 200
+    }
+}
+
+test "rest rejects malformed subscription bodies" {
+    provide { std.sys.Clock.Fixed } {
+        let b = bloopsub.broker.Broker.new()
+        let topic = "projects/demo-test/topics/events"
+        let sub = "projects/demo-test/subscriptions/reader"
+        assert rest_status(mut b, "PUT", topic, "{}")? == 200
+        let head = "{'topic':'$topic'"
+        let bodies: Vec<str> = [
+            head.clone(), "[$head}]", "{'topic':true}", "$head,'notAField':1}", "$head,'labels':[]}",
+            "$head,'labels':{'a':'x',}}", "$head,'labels':{'a':'\\u00x0'}}",
+        ]
+        for body in bodies { assert rest_status(mut b, "PUT", sub, body)? == 400 }
+        assert rest_status(mut b, "GET", sub, "")? == 404
+        assert rest_status(mut b, "PUT", sub, "$head}")? == 200
+    }
+}

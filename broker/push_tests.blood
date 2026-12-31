@@ -1,0 +1,138 @@
+namespace bloopsub.broker
+
+priv const INBOX: str = "projects/demo-test/topics/events"
+priv const DEST: str = "projects/demo-test/topics/dead"
+priv const PUSH_SUB: str = "projects/demo-test/subscriptions/reader"
+priv const CALLBACK: str = "http://127.0.0.1:27000/incoming"
+
+priv fn fixture_push(topic: str, name: str, endpoint: str) -> google.pubsub.v1.Subscription {
+    google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone(), push_config: .Some(google.pubsub.v1.PushConfig { push_endpoint: endpoint.clone() }) }
+}
+
+test "broker push restricted to HTTP loopback and invalid changes are atomic" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: INBOX })?
+    for url in ["http://localhost:9/path", "HTTP://LOCALHOST/p%20a?q[]=1@2", "http://[::1]:8080/", CALLBACK] {
+        let _ = b.create_subscription(fixture_push(INBOX, PUSH_SUB, url))?
+        b.delete_subscription(PUSH_SUB)?
+    }
+    for url in ["HTTP://@localhost/", "http://localhost/a[0]", "http://localhost/q?bad=<>", "http://localhost/#fragment", "http://127.0.0.1@outside.invalid/","http://localhost.invalid/", "https://localhost/","http://10.1.2.3/", "http://0.0.0.0/", "http://[::]/", "http://localhost:0/", "invalid",
+        "http://127.0.0.1:9/a street", "http://127.0.0.1:9/?q=a b", "http://127.0.0.1:9/?q=%zz", "http://127.0.0.1:9/?q=%2", "http://127.0.0.1:9/?q=café", "http://127.0.0.1:9/a\r\nX: y"] {
+        assert (try b.create_subscription(fixture_push(INBOX, PUSH_SUB, url))).is_err()
+    }
+    let s = b.create_subscription(fixture_push(INBOX, PUSH_SUB, CALLBACK))?
+    let cost = b.used
+    let req = google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(fixture_push(INBOX, PUSH_SUB, "http://10.0.0.1/")),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["push_config"] }),
+    }
+    assert (try b.update_subscription(req)).is_err()
+    assert b.get_subscription(PUSH_SUB)? == s && b.used == cost
+}
+
+test "broker push dead letter validates destination and attempt bounds" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: INBOX })?
+    let sub = fixture_push(INBOX, PUSH_SUB, "")
+    sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: DEST })
+    assert ((try b.create_subscription(sub)).err() ?? fail NotFound {}).code == .NotFound
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+    for n in [4i32, 101] {
+        sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: DEST, max_delivery_attempts: n })
+        assert ((try b.create_subscription(sub)).err() ?? fail NotFound {}).code == .OutOfRange
+    }
+    sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: DEST })
+    assert (b.create_subscription(sub)?.dead_letter_policy ?? fail NotFound {}).max_delivery_attempts == 5
+}
+
+test "broker push shares leases, backs off and ignores obsolete completions" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "first")?
+        let cfg = google.pubsub.v1.PushConfig { push_endpoint: CALLBACK }
+        b.modify_push(L_SUB_A, .Some(cfg.clone()))?
+        let first = b.next_push(0) ?? fail NotFound {}
+        assert b.next_push(0).is_none()
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        b.finish_push(first.seq, false, 0)
+        b.finish_push(first.seq, true, 0)
+        assert b.next_push(999_999_999).is_none()
+        let second = b.next_push(1_000_000_000) ?? fail NotFound {}
+        assert second.msg == first.msg && second.seq != first.seq
+        b.modify_push(L_SUB_A, .None)?
+        b.finish_push(second.seq, true, 1_000_000_000)
+        let pulled = lease_pull(mut b, L_SUB_A, 1)?
+        assert pulled.len() == 1
+        lease_ack(mut b, L_SUB_A, [pulled[0].ack_id.clone()])?
+        assert b.messages.len() == 0 && b.attempts.len() == 0
+        b.modify_push(L_SUB_A, .Some(cfg))?
+        let _ = lease_publish(mut b, "second")?
+        let old = b.next_push(0) ?? fail NotFound {}
+        b.delete_subscription(L_SUB_A)?
+        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_A, CALLBACK))?
+        let _ = lease_publish(mut b, "third")?
+        let current = b.next_push(0) ?? fail NotFound {}
+        b.finish_push(old.seq, true, 0)
+        assert b.push_active(current.seq)
+        b.finish_push(current.seq, true, 0)
+        assert b.messages.len() == 0 && b.next_deadline().is_none()
+    }
+}
+
+test "broker push disabled on externally reachable listeners" {
+    let b = Broker.new()
+    b.push_allowed = false
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: INBOX })?
+    assert (try b.create_subscription(fixture_push(INBOX, PUSH_SUB, CALLBACK))).is_err()
+}
+
+test "broker push rejects self-listener endpoint" {
+    let b = Broker.new()
+    b.push_self = "127.0.0.1:27000"
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: INBOX })?
+    for url in [CALLBACK, "http://localhost:27000/incoming"] {
+        assert (try b.create_subscription(fixture_push(INBOX, PUSH_SUB, url))).is_err()
+    }
+    let _ = b.create_subscription(fixture_push(INBOX, PUSH_SUB, "http://127.0.0.1:27001/incoming"))?
+}
+
+test "broker push rejects message exceeding Pull single-message limit" {
+    let cfg = google.pubsub.v1.PushConfig { push_endpoint: CALLBACK }
+    let big = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(PULL_SINGLE_BYTES - 100, 97) }
+    assert (try check_push_size(cfg, PUSH_SUB, big)).is_err()
+}
+
+test "broker push waits for free timer capacity without another publish" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_A, CALLBACK))?
+        let id = lease_publish(mut b, "first")?
+        b.deadlines.next_slot = std.sys.TIMER_SLOTS
+        assert b.next_push(0).is_none()
+        b.deadlines.next_slot = 0
+        let p = b.next_push(0) ?? fail NotFound {}
+        assert p.msg.message_id == id
+    }
+}
+
+test "broker push rejects oversized wrapped bodies before spending IDs or changing pull backlog" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let cfg = google.pubsub.v1.PushConfig { push_endpoint: CALLBACK }
+        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_A, CALLBACK))?
+        let pad = std.text.from_utf8_slice(Vec.filled<u8>(6_000_000, 0)) ?? fail NotFound {}
+        let msg = google.pubsub.v1.PubsubMessage { attributes: [google.pubsub.v1.PubsubMessage_AttributesEntry { key: "pad", value: pad }] }
+        let req = google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [msg] }
+        let cost = b.used
+        assert (try b.publish(req)).is_err()
+        assert b.last_message == 0 && b.used == cost
+        b.modify_push(L_SUB_A, .None)?
+        let _ = b.publish(req)?
+        assert (try b.modify_push(L_SUB_A, .Some(cfg))).is_err()
+        assert b.next_push(0).is_none()
+        assert lease_pull(mut b, L_SUB_A, 1)?.len() == 1
+    }
+}

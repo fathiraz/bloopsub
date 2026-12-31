@@ -1,0 +1,472 @@
+namespace bloopsub.broker
+
+priv fn jq(text: str) -> str { text.replace("'", "\"") }
+
+priv const A_REC: str = "{'type':'record','name':'R','fields':[{'name':'text','type':'string'}]}"
+
+/// Schema, then a valid and an invalid value in JSON and in hex binary.
+test "broker avro checks every type in both encodings" {
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("'null'", "null", "0", "", "00"),
+        ("'boolean'", "true", "'true'", "01", "02"),
+        ("'int'", "-2147483648", "2147483648", "02", "feffffffff0f"),
+        ("{'type':'long','logicalType':'timestamp-millis'}", "9223372036854775807", "9223372036854775808", "ffffffffffffffffff01", "ff"),
+        ("'float'", "1.5", "'1.5'", "0000803f", "0000"),
+        ("'double'", "2", "null", "0000000000000040", "00"),
+        ("'bytes'", r"'a\u00ff'", r"'\u0100'", "02ff", "04ff"),
+        ("'string'", "'x'", "5", "0241", "02ff"),
+        ("{'type':'fixed','name':'F','size':2}", "'ab'", "'abc'", "0102", "01"),
+        ("{'type':'enum','name':'E','symbols':['A','B'],'default':'A'}", "'B'", "'C'", "02", "04"),
+        ("{'type':'array','items':'int'}", "[1,2]", "[1,'2']", "04020401020400", "0204"),
+        ("{'type':'map','values':'int'}", "{'k':1}", "{'k':'v'}", "0202410400", "020241"),
+        ("{'type':'record','name':'R','fields':[{'name':'a','type':'int'},{'name':'b','type':'string','default':''}]}",
+            "{'b':'x','a':1}", "{'a':1}", "020241", "02"),
+        ("['null','string']", "{'string':'a'}", "'a'", "020241", "04"),
+        ("['null',{'type':'array','items':'int'}]", "null", "{'int':1}", "00", ""),
+        ("{'type':'record','name':'N','namespace':'ns','fields':[{'name':'next','type':['null','N']}]}",
+            "{'next':{'ns.N':{'next':null}}}", "{'next':{'N':{'next':null}}}", "020200", "0202"),
+        ("{'type':'error','name':'x.E','fields':[{'name':'f','type':{'type':'fixed','name':'F','size':1}},{'name':'g','type':'x.F'}]}",
+            "{'f':'a','g':'b'}", "[]", "0102", "01"),
+    ]
+    for (def, good, bad, bin_good, bin_bad) in cases {
+        let a = compile_avro(jq(def))?
+        let got = "${a.accepts(std.bytes.of_str(jq(good)), false)} ${a.accepts(std.bytes.of_str(jq(bad)), false)} ${a.accepts(std.enc.hex_decode_vec(bin_good)?, true)} ${a.accepts(std.enc.hex_decode_vec(bin_bad)?, true)}"
+        assert "$def $got" == "$def true false true false"
+    }
+}
+
+test "broker avro rejects malformed schemas" {
+    for def in ["", "5", "'foo'", "{'type':{'type':'int'}}", "['int','int']", "['int',['string']]", "{'type':'array'}",
+        "{'type':'record','fields':[]}", "{'type':'record','name':'R'}", "{'type':'fixed','name':'int','size':1}",
+        "{'type':'fixed','name':'a..b','size':1}", "{'type':'fixed','name':'F','size':-1}",
+        "{'type':'enum','name':'E','symbols':['A','A']}", "{'type':'enum','name':'E','symbols':['A'],'default':'B'}",
+        "{'type':'record','name':'R','fields':[{'name':'a','type':'int'},{'name':'a','type':'int'}]}",
+        "{'type':'record','name':'R','fields':[{'name':'1a','type':'int'}]}",
+        "{'type':'record','name':'R','fields':[{'name':'a','type':'int','default':'x'}]}",
+        "{'type':'record','name':'R','fields':[{'name':'a','type':'int','order':'up'}]}",
+        "{'type':'record','name':'R','fields':[{'name':'a','type':{'type':'enum','name':'R','symbols':[]}}]}"] {
+        let e = (try compile_avro(jq(def))).err() ?? fail NotFound {}
+        assert e.code == .InvalidArgument && e.message == "Could not parse schema definition"
+    }
+    let _ = compile_avro(jq("{'type':'record','name':'R','fields':[{'name':'a','type':['null','int'],'default':3,'order':'ignore'}]}"))?
+}
+
+test "broker avro bounds hostile input" {
+    let tree = compile_avro(jq("{'type':'record','name':'N','fields':[{'name':'next','type':['null','N']}]}"))?
+    let deep: Vec<u8> = Vec.filled(100_000, 2)
+    deep.push(0)
+    assert !tree.accepts(deep, true)
+    let nulls = compile_avro(jq("{'type':'array','items':'null'}"))?
+    assert nulls.accepts([4, 0], true)
+    assert !nulls.accepts(std.enc.hex_decode_vec("feffffffffffffffff0100")?, true)
+    let forever = compile_avro(jq("{'type':'record','name':'N','fields':[{'name':'n','type':'N'}]}"))?
+    assert !forever.accepts([], true)
+    let text = compile_avro(jq("'string'"))?
+    assert !text.accepts(std.enc.hex_decode_vec("feffffffffffffffff01")?, true)
+    assert !text.accepts(std.enc.hex_decode_vec("01")?, true)
+    let long = compile_avro(jq("'long'"))?
+    assert !long.accepts(Vec.filled<u8>(11, 0xff), true)
+    assert !long.accepts(std.enc.hex_decode_vec("ffffffffffffffffff02")?, true)
+    assert !long.accepts(std.bytes.of_str("1 2"), false)
+}
+
+priv const A_PROJ: str = "projects/demo-lease"
+priv const A_SCH: str = "projects/demo-lease/schemas/shape"
+
+priv fn a_def(def: str) -> Option<google.pubsub.v1.Schema> {
+    .Some(google.pubsub.v1.Schema { r#type: .Avro, definition: jq(def) })
+}
+
+priv fn a_create(mut b: Broker, id: str, def: str) -> google.pubsub.v1.Schema needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.create_schema(google.pubsub.v1.CreateSchemaRequest { parent: A_PROJ, schema_id: id.clone(), schema: a_def(def) })?
+}
+
+priv fn a_commit(mut b: Broker, def: str) -> google.pubsub.v1.Schema needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.commit_schema(google.pubsub.v1.CommitSchemaRequest { name: A_SCH, schema: a_def(def) })?
+}
+
+priv fn a_get(b: Broker, name: str) -> google.pubsub.v1.Schema fails { bloopsub.api.wire.Status } {
+    b.get_schema(google.pubsub.v1.GetSchemaRequest { name: name.clone() })?
+}
+
+priv fn a_err<T>(r: Result<T, bloopsub.api.wire.Status>) -> str {
+    if r is .Err(e) { "${e.code.name()} ${e.message}" } else { "OK" }
+}
+
+test "broker schema lifecycle and revisions" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let one = a_create(mut b, "shape", A_REC)?
+        assert one.name == A_SCH && one.revision_id.len() == 8
+        assert a_err(try a_create(mut b, "shape", A_REC)) == "ALREADY_EXISTS Schema already exists"
+        assert a_err(try a_create(mut b, "shape", "x")) == "INVALID_ARGUMENT Could not parse schema definition"
+        assert a_err(try b.delete_schema_revision(A_SCH)) == "INVALID_ARGUMENT Cannot delete last revision. Please use DeleteSchema."
+        let two = a_commit(mut b, "'int'")?
+        assert two.revision_id != one.revision_id && a_get(b, A_SCH)? == two
+        assert a_get(b, "$A_SCH@${one.revision_id}")? == one
+        assert a_err(try a_get(b, "$A_SCH@nope")) == "NOT_FOUND Schema revision not found"
+        let basic = b.get_schema(google.pubsub.v1.GetSchemaRequest { name: A_SCH, r#view: .Basic })?
+        assert basic.definition.is_empty()
+        let back = google.pubsub.v1.RollbackSchemaRequest { name: A_SCH, revision_id: one.revision_id.clone() }
+        let three = b.rollback_schema(back)?
+        assert three.definition == one.definition && three.revision_id != one.revision_id
+        assert a_err(try b.rollback_schema(google.pubsub.v1.RollbackSchemaRequest { name: A_SCH })) == "INVALID_ARGUMENT Missing revision ID"
+        assert a_err(try b.rollback_schema(google.pubsub.v1.RollbackSchemaRequest { name: A_SCH, revision_id: "nope" })) == "NOT_FOUND Revision not found"
+        let first = b.list_schema_revisions(google.pubsub.v1.ListSchemaRevisionsRequest { name: A_SCH, page_size: 2 })?
+        assert first.schemas == [one.clone(), two.clone()]
+        let next = b.list_schema_revisions(google.pubsub.v1.ListSchemaRevisionsRequest { name: A_SCH, page_size: 2, page_token: first.next_page_token })?
+        assert next.schemas == [three] && next.next_page_token.is_empty()
+        assert a_err(try b.list_schema_revisions(google.pubsub.v1.ListSchemaRevisionsRequest { name: A_SCH, page_token: "x" })) == "INVALID_ARGUMENT Invalid page token"
+        assert b.delete_schema_revision("$A_SCH@${two.revision_id}")? == two
+        let other = a_create(mut b, "alpha", A_REC)?
+        let page1 = b.list_schemas(google.pubsub.v1.ListSchemasRequest { parent: A_PROJ, page_size: 1 })?
+        assert page1.schemas == [other.clone()] && page1.next_page_token == A_SCH
+        for _ in 0..18 { let _ = a_commit(mut b, "'int'")? }
+        assert a_err(try a_commit(mut b, "'int'")) == "RESOURCE_EXHAUSTED Already at maximum number of schema revisions"
+        b.delete_schema(A_SCH)?
+        b.delete_schema(other.name)?
+        assert b.used == 0 && a_err(try b.delete_schema(A_SCH)) == "NOT_FOUND Schema not found"
+    }
+}
+
+test "broker schema validation and capacity" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let pb = google.pubsub.v1.ValidateSchemaRequest { parent: A_PROJ, schema: .Some(google.pubsub.v1.Schema { r#type: .ProtocolBuffer }) }
+        assert a_err(try b.validate_schema(pb)) == "UNIMPLEMENTED Protocol buffer support not implemented in emulator"
+        assert a_err(try b.validate_schema(google.pubsub.v1.ValidateSchemaRequest { parent: A_PROJ })) == "INVALID_ARGUMENT Invalid schema type"
+        b.validate_schema(google.pubsub.v1.ValidateSchemaRequest { parent: A_PROJ, schema: a_def(A_REC) })?
+        let full = b.budget
+        b.budget = 10
+        assert a_err(try a_create(mut b, "shape", "'int'")) == "RESOURCE_EXHAUSTED State budget exceeded"
+        assert b.used == 0 && b.schemas.len() == 0
+        b.budget = full
+        let _ = a_create(mut b, "shape", "'int'")?
+        let held = b.used
+        b.budget = held
+        assert a_err(try a_commit(mut b, "'int'")) == "RESOURCE_EXHAUSTED State budget exceeded"
+        assert b.used == held
+        let req = google.pubsub.v1.ValidateMessageRequest { parent: A_PROJ, schema_spec: .Some(.Name(A_SCH)), message: [0x31] }
+        assert a_err(try b.validate_message(req)) == "INVALID_ARGUMENT No encoding provided."
+        req.encoding = .Json
+        b.validate_message(req)?
+        req.message = [0x78]
+        assert a_err(try b.validate_message(req)) == "INVALID_ARGUMENT Could not parse JSON Avro message"
+        req.encoding = .Binary
+        req.message = []
+        assert a_err(try b.validate_message(req)) == "INVALID_ARGUMENT Could not parse binary Avro message"
+        req.schema_spec = .Some(.Schema(google.pubsub.v1.Schema { r#type: .Avro, definition: jq("'null'") }))
+        b.validate_message(req)?
+    }
+}
+
+priv fn a_topic(name: str, first: str, last: str) -> google.pubsub.v1.Topic {
+    google.pubsub.v1.Topic { name: name.clone(), schema_settings: .Some(google.pubsub.v1.SchemaSettings {
+        schema: A_SCH, encoding: .Json, first_revision_id: first.clone(), last_revision_id: last.clone() }) }
+}
+
+priv fn a_patch(mut b: Broker, t: google.pubsub.v1.Topic, path: str) -> google.pubsub.v1.Topic fails { bloopsub.api.wire.Status } {
+    b.update_topic(google.pubsub.v1.UpdateTopicRequest { topic: .Some(t.clone()), update_mask: .Some(google.protobuf.FieldMask { paths: path.split(",") }) })?
+}
+
+priv fn a_attr(m: google.pubsub.v1.ReceivedMessage, key: str) -> str {
+    if m.message is .Some(msg) { attr_lookup(msg.attributes, "googclient_schema$key") ?? "" } else { "" }
+}
+
+test "broker schema topic validation and ranges" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        assert a_err(try b.create_topic(a_topic(L_TOPIC, "", ""))) == "NOT_FOUND Schema could not be found"
+        let r1 = a_create(mut b, "shape", "'int'")?.revision_id.clone()
+        let r2 = a_commit(mut b, "'long'")?.revision_id.clone()
+        assert a_err(try b.create_topic(a_topic(L_TOPIC, "x", ""))) == "NOT_FOUND First revision could not be found"
+        assert a_err(try b.create_topic(a_topic(L_TOPIC, "", "x"))) == "NOT_FOUND Last revision could not be found"
+        assert a_err(try b.create_topic(a_topic(L_TOPIC, r2, r1))) == "INVALID_ARGUMENT First revision creation time is after last revision creation time"
+        let _ = b.create_topic(a_topic(L_TOPIC, r1, r2))?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC, filter: "attributes.googclient_schemaencoding = \"JSON\"" })?
+        let _ = a_commit(mut b, "'string'")?
+        let mixed = google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [
+            google.pubsub.v1.PubsubMessage { data: [0x31] }, google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(jq("'x'")) }] }
+        let before = b.used
+        assert a_err(try b.publish(mixed)) == "INVALID_ARGUMENT Could not parse message"
+        assert b.used == before && b.last_message == 0 && b.messages.len() == 0
+        let full = b.budget
+        b.budget = before + 20
+        assert a_err(try lease_publish(mut b, "1")) == "RESOURCE_EXHAUSTED State budget exceeded"
+        assert b.used == before && b.last_message == 0
+        b.budget = full
+        let _ = lease_publish(mut b, "1")?
+        let _ = b.delete_schema_revision("$A_SCH@$r2")?
+        let _ = lease_publish(mut b, "2")?
+        let t = b.get_topic(L_TOPIC)?.schema_settings ?? fail NotFound {}
+        assert t.last_revision_id == "_deleted-schema-revision_"
+        let got = lease_pull(mut b, L_SUB_A, 5)?
+        assert a_attr(got[0], "revisionid") == "_deleted-schema-revision_" && a_attr(got[1], "revisionid") == r1
+        assert a_attr(got[1], "name") == A_SCH && a_attr(got[1], "encoding") == "JSON"
+        assert a_err(try a_patch(mut b, google.pubsub.v1.Topic { name: L_TOPIC }, "message_retention_duration")) == "NOT_FOUND Last revision could not be found"
+        let _ = a_patch(mut b, a_topic(L_TOPIC, "", ""), "schema_settings.first_revision_id,schema_settings.last_revision_id")?
+        let _ = lease_publish(mut b, jq("'x'"))?
+        b.delete_schema(A_SCH)?
+        let _ = a_create(mut b, "shape", "'int'")?
+        assert a_err(try lease_publish(mut b, "3")) == "NOT_FOUND Schema associated with topic deleted."
+        let late = lease_pull(mut b, L_SUB_A, 5)?
+        assert a_attr(late[0], "name") == "_deleted-schema_" && a_attr(late[0], "revisionid") == "_deleted-schema-revision_"
+        let _ = a_patch(mut b, a_topic(L_TOPIC, "", ""), "schema_settings")?
+        let _ = lease_publish(mut b, "3")?
+        let _ = a_patch(mut b, google.pubsub.v1.Topic { name: L_TOPIC }, "schema_settings")?
+        let _ = lease_publish(mut b, "free")?
+        b.delete_subscription(L_SUB_A)?
+        b.delete_topic(L_TOPIC)?
+        b.delete_schema(A_SCH)?
+        assert b.used == 0 && b.ranges.len() == 0
+    }
+}
+
+test "broker schema topic holds dead letters the target rejects" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = a_create(mut b, "shape", "'int'")?
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(a_topic(DEST, "", ""))?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: DEST })?
+        let _ = lease_publish(mut b, "hi")?
+        exhaust(mut b, L_SUB_A)?
+        assert b.held.len() == 1 && b.last_message == 1
+        let _ = a_patch(mut b, google.pubsub.v1.Topic { name: DEST }, "schema_settings")?
+        b.forward_dead_letters()
+        assert b.held.len() == 0 && b.last_message == 2
+    }
+}
+
+priv fn a_once(mut b: Broker, on: bool) fails { bloopsub.api.wire.Status } {
+    let _ = b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: L_SUB_A, enable_exactly_once_delivery: on }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["enable_exactly_once_delivery"] }) })?
+}
+
+priv fn a_ids(msgs: Vec<google.pubsub.v1.ReceivedMessage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs { out.push(m.ack_id.clone()) }
+    out
+}
+
+priv fn a_has(e: bloopsub.api.wire.Status, needle: str) -> bool {
+    std.bytes.rfind(e.details, std.bytes.of_str(needle)).is_some()
+}
+
+test "broker exactly once reports stale ids and applies live ones" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        for t in ["a", "b", "c"] { let _ = lease_publish(mut b, t)? }
+        let ids = a_ids(lease_pull(mut b, L_SUB_A, 5)?)
+        a_once(mut b, true)?
+        lease_ack(mut b, L_SUB_A, [ids[0].clone(), ids[0].clone()])?
+        let e = (try lease_ack(mut b, L_SUB_A, [ids[0].clone(), ids[1].clone()])).err() ?? fail NotFound {}
+        assert e.code == .InvalidArgument && e.message.is_empty()
+        assert a_has(e, "EXACTLY_ONCE_ACKID_FAILURE") && a_has(e, "PERMANENT_FAILURE_INVALID_ACK_ID") && a_has(e, ids[0]) && !a_has(e, ids[1])
+        assert b.leases.len() == 1
+        r_wait(11)
+        assert a_has((try lease_modack(mut b, L_SUB_A, [ids[2].clone()], 20)).err() ?? fail NotFound {}, ids[2])
+        a_once(mut b, false)?
+        lease_ack(mut b, L_SUB_A, [ids[2].clone()])?
+    }
+}
+
+test "broker exactly once ordered acks follow delivery order per key" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC, enable_message_ordering: true, enable_exactly_once_delivery: true })?
+        let req = google.pubsub.v1.PublishRequest { topic: L_TOPIC }
+        for k in ["a", "b", "a", "b", "a"] { req.messages.push(google.pubsub.v1.PubsubMessage { data: [1], ordering_key: k.clone() }) }
+        let _ = b.publish(req)?
+        let ids = a_ids(lease_pull(mut b, L_SUB_A, 10)?)
+        let e = (try lease_ack(mut b, L_SUB_A, [ids[2].clone(), ids[0].clone(), ids[1].clone()])).err() ?? fail NotFound {}
+        assert a_has(e, "TRANSIENT_FAILURE_UNORDERED_ACK_ID") && a_has(e, ids[0]) && a_has(e, ids[2]) && !a_has(e, ids[1])
+        assert b.leases.len() == 4
+        let f = (try lease_ack(mut b, L_SUB_A, [ids[1].clone(), ids[0].clone(), ids[4].clone()])).err() ?? fail NotFound {}
+        assert a_has(f, "PERMANENT_FAILURE_INVALID_ACK_ID") && a_has(f, ids[4]) && b.leases.len() == 3
+        lease_ack(mut b, L_SUB_A, [ids[3].clone(), ids[2].clone(), ids[4].clone()])?
+        assert b.leases.len() == 0
+    }
+}
+
+test "broker exactly once stream confirmations ride the next delivery" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        a_once(mut b, true)?
+        let _ = lease_publish(mut b, "a")?
+        let id = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 30 })?
+        let first = b.next_stream(id)? ?? fail NotFound {}
+        assert (first.subscription_properties ?? fail NotFound {}).exactly_once_delivery_enabled
+        let a = first.received_messages[0].ack_id.clone()
+        b.stream_control(id, google.pubsub.v1.StreamingPullRequest { ack_ids: [a.clone()] })?
+        let _ = lease_publish(mut b, "b")?
+        let second = b.next_stream(id)? ?? fail NotFound {}
+        assert second.acknowledge_confirmation.is_none()
+        let c = second.received_messages[0].ack_id.clone()
+        b.stream_control(id, google.pubsub.v1.StreamingPullRequest { ack_ids: [a.clone(), c.clone()], modify_deadline_ack_ids: [a.clone()], modify_deadline_seconds: [5] })?
+        assert b.next_stream(id)?.is_none()
+        let _ = lease_publish(mut b, "c")?
+        let third = b.next_stream(id)? ?? fail NotFound {}
+        let acks = third.acknowledge_confirmation ?? fail NotFound {}
+        assert acks.ack_ids == [c] && acks.invalid_ack_ids == [a.clone()]
+        assert (third.modify_ack_deadline_confirmation ?? fail NotFound {}).invalid_ack_ids == [a]
+        let _ = lease_publish(mut b, "d")?
+        assert (b.next_stream(id)? ?? fail NotFound {}).acknowledge_confirmation.is_none()
+    }
+}
+
+test "broker exactly once flushes a backlog of confirmations" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        a_once(mut b, true)?
+        let id = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 30 })?
+        let req = google.pubsub.v1.StreamingPullRequest {}
+        for i in 1..=1001 { req.ack_ids.push(make_ack_id(1, sub_tag(L_SUB_A), i)) }
+        b.stream_control(id, req)?
+        assert b.ready.contains(id)
+        let out = b.next_stream(id)? ?? fail NotFound {}
+        assert (out.acknowledge_confirmation ?? fail NotFound {}).invalid_ack_ids.len() == 1001
+        assert b.next_stream(id)?.is_none()
+    }
+}
+
+priv fn a_json_topic(text: str) -> google.pubsub.v1.Topic fails { bloopsub.api.wire.JsonError, proto.Error } {
+    let r = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let t = google.pubsub.v1.Topic.decode(r.from_json("google.pubsub.v1.Topic", jq(text))?, proto.Options {})?
+    t.name = L_TOPIC
+    t
+}
+
+test "broker config ingestion and transforms" {
+    let b = Broker.new()
+    let cases: Vec<(str, str)> = [
+        ("{}", "No ingestion source provided"),
+        ("{'awsKinesis':{}}", "Missing required fields for AwsKinesis ingestion settings: stream_arn, consumer_arn, aws_role_arn, gcp_service_account"),
+        ("{'cloudStorage':{'avroFormat':{}}}", "Missing required fields for CloudStorage ingestion settings: bucket"),
+        ("{'azureEventHubs':{}}", "Missing required fields for AzureEventHubs ingestion settings: resource_group, namespace, event_hub, client_id, tenant_id, subscription_id, gcp_service_account"),
+        ("{'awsMsk':{}}", "Missing required fields for AwsMsk ingestion settings: cluster_arn, topic, aws_role_arn, gcp_service_account"),
+        ("{'confluentCloud':{}}", "Missing required fields for ConfluentCloud ingestion settings: bootstrap_server, cluster_id, topic, identity_pool_id, gcp_service_account"),
+        ("{'cloudStorage':{'textFormat':{'delimiter':'ab'}}}", "Delimiter for Cloud Storage ingestion text format must be a single character. Delimiter provided: ab"),
+    ]
+    for (src, want) in cases {
+        assert a_err(try b.create_topic(a_json_topic("{'ingestionDataSourceSettings':$src}")?)) == "INVALID_ARGUMENT $want"
+    }
+    let t = a_json_topic("{'ingestionDataSourceSettings':{'cloudStorage':{'bucket':'b','textFormat':{}}}}")?
+    let want = a_json_topic(r"{'ingestionDataSourceSettings':{'cloudStorage':{'bucket':'b','textFormat':{'delimiter':'\n'}}}}")?
+    assert b.create_topic(t)? == want
+    let six = a_json_topic("{'messageTransforms':[{},{},{},{},{},{}]}")?
+    assert a_err(try a_patch(mut b, six, "message_transforms")) == "INVALID_ARGUMENT The request exceeds the maximum number of enabled message transforms. Maximum enabled transforms: 5. Enabled transforms: 6"
+    assert a_err(try a_patch(mut b, a_json_topic("{'messageTransforms':[{'aiInference':{}}]}")?, "message_transforms")) == "INVALID_ARGUMENT The value for endpoint is missing."
+    assert a_err(try a_patch(mut b, a_json_topic("{'messageTransforms':[{'aiInference':{'endpoint':'e'}},{'aiInference':{'endpoint':'e'}}]}")?, "message_transforms")) == "INVALID_ARGUMENT The request exceeds the maximum number of enabled AIInference message transforms. Maximum enabled AIInference transforms: 1. Enabled AIInference transforms: 2"
+    let ok = a_json_topic("{'messageTransforms':[{'compression':{'compressionAlgorithm':'ZLIB'}},{'disabled':true}]}")?
+    assert a_patch(mut b, ok, "message_transforms")?.message_transforms.len() == 2
+    assert a_patch(mut b, google.pubsub.v1.Topic { name: L_TOPIC }, "message_transforms,ingestion_data_source_settings")? == google.pubsub.v1.Topic { name: L_TOPIC }
+    let s = google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC, message_transforms: six.message_transforms.clone() }
+    assert a_err(try b.create_subscription(s)).starts_with("INVALID_ARGUMENT The request exceeds")
+    s.message_transforms = ok.message_transforms.clone()
+    s.bigtable_config = .Some(google.pubsub.v1.BigtableConfig { table: "t" })
+    assert b.create_subscription(s)?.bigtable_config == s.bigtable_config
+    let up = google.pubsub.v1.UpdateSubscriptionRequest { subscription: .Some(google.pubsub.v1.Subscription { name: L_SUB_A }), update_mask: .Some(google.protobuf.FieldMask { paths: ["message_transforms"] }) }
+    assert b.update_subscription(up)?.message_transforms.is_empty()
+    up.update_mask = .Some(google.protobuf.FieldMask { paths: ["expiration_policy"] })
+    assert a_err(try b.update_subscription(up)) == "INVALID_ARGUMENT Updating the expiration_policy field is currently unsupported in the Pub/Sub Emulator."
+    up.update_mask = .Some(google.protobuf.FieldMask { paths: ["detached"] })
+    assert a_err(try b.update_subscription(up)).ends_with("the detached field in the Subscription is not mutable.")
+}
+
+test "broker config detached subscriptions refuse delivery" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC, detached: true })?
+        let _ = lease_publish(mut b, "a")?
+        assert b.messages.len() == 0
+        assert a_err(try b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A })) == "FAILED_PRECONDITION Subscription is detached."
+        assert a_err(try lease_ack(mut b, L_SUB_A, [])) == "FAILED_PRECONDITION Subscription is detached."
+        assert a_err(try lease_modack(mut b, L_SUB_A, [], 5)) == "FAILED_PRECONDITION Subscription is detached"
+        assert a_err(try r_seek(mut b, L_SUB_A, SNAP)) == "FAILED_PRECONDITION Subscription is detached."
+        assert a_err(try r_snap(mut b, SNAP, L_SUB_A)) == "FAILED_PRECONDITION Subscription is detached."
+        assert a_err(try b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 10 })) == "FAILED_PRECONDITION Subscription is detached."
+        assert b.list_topic_subscriptions(google.pubsub.v1.ListTopicSubscriptionsRequest { topic: L_TOPIC })?.subscriptions.is_empty()
+    }
+}
+
+test "broker stream ping answers once per burst" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let quiet = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 10 })?
+        b.stream_control(quiet, google.pubsub.v1.StreamingPullRequest {})?
+        assert b.next_stream(quiet)?.is_none()
+        let id = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 10, protocol_version: 1 })?
+        assert b.next_stream(id)? == .Some(google.pubsub.v1.StreamingPullResponse {})
+        assert b.next_stream(id)?.is_none()
+        let _ = lease_publish(mut b, "a")?
+        b.stream_control(id, google.pubsub.v1.StreamingPullRequest {})?
+        b.stream_control(id, google.pubsub.v1.StreamingPullRequest { stream_ack_deadline_seconds: 20 })?
+        assert b.next_stream(id)? == .Some(google.pubsub.v1.StreamingPullResponse {})
+        assert (b.next_stream(id)? ?? fail NotFound {}).received_messages.len() == 1
+    }
+}
+
+test "broker exactly once stalled confirmations respect admission and release" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        a_once(mut b, true)?
+        let first = google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 30 }
+        let stale = make_ack_id(1, sub_tag(L_SUB_A), 999)
+        let frame = google.pubsub.v1.StreamingPullRequest { ack_ids: [stale.clone()] }
+        let base = b.used
+        let id = b.open_stream(first)?
+        for _ in 0..=MAX_STREAM_OUTSTANDING { b.stream_control(id, frame)? }
+        let refused = (try b.stream_control(id, frame)).err() ?? fail NotFound {}
+        assert refused.code == .ResourceExhausted && b.used > base
+        let response = b.next_stream(id)? ?? fail NotFound {}
+        assert (response.acknowledge_confirmation ?? fail NotFound {}).invalid_ack_ids.len() == 1001
+        assert b.used == base
+        b.stream_control(id, frame)?
+        b.close_waiter(id)
+        assert b.used == base
+
+        let oversized = first.clone()
+        oversized.ack_ids = Vec.filled(MAX_SUBSCRIPTION_OUTSTANDING + 1, stale.clone())
+        assert ((try b.open_stream(oversized)).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.waiter_count() == 0 && b.used == base
+        b.budget = base
+        first.modify_deadline_ack_ids = [stale]
+        first.modify_deadline_seconds = [0]
+        assert ((try b.open_stream(first)).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.waiter_count() == 0 && b.used == base
+    }
+}
+
+test "broker exactly once confirmation admission precedes settlement" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        a_once(mut b, true)?
+        let _ = lease_publish(mut b, "a")?
+        let live = lease_pull(mut b, L_SUB_A, 1)?[0].ack_id.clone()
+        let id = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 30 })?
+        let frame = google.pubsub.v1.StreamingPullRequest {
+            ack_ids: [live.clone()], modify_deadline_ack_ids: [live.clone()], modify_deadline_seconds: [0],
+        }
+        let limit = b.budget
+        b.budget = b.used
+        assert ((try b.stream_control(id, frame)).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.leases.len() == 1
+        b.budget = limit
+        b.stream_control(id, frame)?
+        assert b.leases.is_empty()
+        let _ = lease_publish(mut b, "b")?
+        let response = b.next_stream(id)? ?? fail NotFound {}
+        assert (response.modify_ack_deadline_confirmation ?? fail NotFound {}).invalid_ack_ids == [live]
+    }
+}

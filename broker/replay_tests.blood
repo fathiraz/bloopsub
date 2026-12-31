@@ -1,0 +1,347 @@
+namespace bloopsub.broker
+
+priv const SNAP: str = "projects/demo-lease/snapshots/saved"
+priv const SNAP2: str = "projects/demo-lease/snapshots/other"
+
+priv fn r_snap(mut b: Broker, name: str, sub: str) -> google.pubsub.v1.Snapshot needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.create_snapshot(google.pubsub.v1.CreateSnapshotRequest { name: name.clone(), subscription: sub.clone() })?
+}
+
+priv fn r_wait(seconds: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(seconds * 1_000_000_000))
+}
+
+priv fn r_drain(mut b: Broker, sub: str) -> str needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let out = ""
+    for m in lease_pull(mut b, sub, 100)? {
+        out.push(std.text.from_utf8((m.message ?? fail NotFound {}).data) ?? "")
+        lease_ack(mut b, sub, [m.ack_id.clone()])?
+    }
+    out
+}
+
+test "broker snapshot lifecycle and expiry time" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        r_wait(100)
+        let empty = r_snap(mut b, SNAP2, L_SUB_A)?
+        assert (empty.expire_time ?? fail NotFound {}).seconds == 604900
+        let _ = lease_publish(mut b, "a")?
+        r_wait(50)
+        let made = r_snap(mut b, SNAP, L_SUB_A)?
+        assert made.topic == L_TOPIC && (made.expire_time ?? fail NotFound {}).seconds == 604900
+        assert b.get_snapshot(SNAP)? == made
+        assert ((try r_snap(mut b, SNAP, "bad")).err() ?? fail NotFound {}).code == .AlreadyExists
+        assert ((try r_snap(mut b, "projects/demo-lease/snapshots/third", "bad")).err() ?? fail NotFound {}).code == .NotFound
+        let page1 = b.list_snapshots(google.pubsub.v1.ListSnapshotsRequest { project: "projects/demo-lease", page_size: 1 })?
+        assert page1.snapshots[0].name == SNAP2 && page1.next_page_token == SNAP
+        let attached = b.list_topic_snapshots(google.pubsub.v1.ListTopicSnapshotsRequest { topic: L_TOPIC })?
+        assert attached.snapshots == [SNAP2, SNAP]
+        r_wait(604800 - 3600)
+        assert ((try r_snap(mut b, "projects/demo-lease/snapshots/third", L_SUB_A)).err() ?? fail NotFound {}).code == .FailedPrecondition
+        b.delete_snapshot(SNAP)?
+        assert ((try b.delete_snapshot(SNAP)).err() ?? fail NotFound {}).code == .NotFound
+        assert ((try b.get_snapshot(SNAP)).err() ?? fail NotFound {}).code == .NotFound
+    }
+}
+
+test "broker snapshot shares payloads until the last reference" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let base = b.used
+        let _ = lease_publish(mut b, "a")?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        let _ = r_snap(mut b, SNAP2, L_SUB_A)?
+        let _ = lease_publish(mut b, "b")?
+        assert r_drain(mut b, L_SUB_A)? == "ab"
+        assert b.messages.len() == 2
+        b.delete_snapshot(SNAP)?
+        assert b.messages.len() == 2
+        b.delete_snapshot(SNAP2)?
+        assert b.messages.len() == 0 && b.used == base && b.logs.len() == 0
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        let _ = lease_publish(mut b, "c")?
+        b.delete_topic(L_TOPIC)?
+        assert b.logs.len() == 0
+        let late = r_snap(mut b, SNAP2, L_SUB_A)?
+        assert late.topic == L_TOPIC && b.logs.len() == 0
+        b.delete_subscription(L_SUB_A)?
+        b.delete_snapshot(SNAP)?
+        b.delete_snapshot(SNAP2)?
+        assert b.used == 0 && b.messages.len() == 0 && b.history.len() == 0
+    }
+}
+
+priv fn r_seek(mut b: Broker, sub: str, snap: str) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.seek(google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Snapshot(snap.clone())) })?
+}
+
+priv fn r_seek_at(mut b: Broker, sub: str, seconds: i64) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    b.seek(google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Time(google.protobuf.Timestamp { seconds })) })?
+}
+
+priv fn r_keep(mut b: Broker, sub: str) fails { bloopsub.api.wire.Status } {
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: sub.clone(), topic: L_TOPIC, retain_acked_messages: true })?
+}
+
+test "broker seek replays, drops stale leases and wakes waiters" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A, L_SUB_B])?
+        let base = b.used
+        let _ = lease_publish(mut b, "a")?
+        assert r_drain(mut b, L_SUB_A)? == "a"
+        let id = lease_publish(mut b, "b")?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        assert r_drain(mut b, L_SUB_A)? == "b"
+        let .Parked(w) = b.pull(google.pubsub.v1.PullRequest { subscription: L_SUB_A, max_messages: 5 })? else { fail NotFound {} }
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert b.take_ready() == [w]
+        let got = (b.resume_pull(w)? ?? fail NotFound {}).received_messages
+        assert (got[0].message ?? fail NotFound {}).message_id == id
+        r_seek(mut b, L_SUB_A, SNAP)?
+        lease_ack(mut b, L_SUB_A, [got[0].ack_id.clone()])?
+        let _ = lease_publish(mut b, "c")?
+        assert r_drain(mut b, L_SUB_A)? == "bc"
+        let settled = b.used
+        for _ in 0..3 {
+            r_seek(mut b, L_SUB_A, SNAP)?
+            assert r_drain(mut b, L_SUB_A)? == "bc"
+        }
+        assert b.used == settled
+        assert r_drain(mut b, L_SUB_B)? == "abc"
+        let _ = r_snap(mut b, SNAP2, L_SUB_A)?
+        b.delete_snapshot(SNAP)?
+        assert b.messages.len() == 0
+        r_seek(mut b, L_SUB_B, SNAP2)?
+        assert r_drain(mut b, L_SUB_B)? == ""
+        b.delete_snapshot(SNAP2)?
+        assert b.used == base
+    }
+}
+
+test "broker seek to time honors retention" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        r_keep(mut b, L_SUB_B)?
+        for text in ["a", "b", "c"] {
+            r_wait(10)
+            let _ = lease_publish(mut b, text)?
+        }
+        r_seek_at(mut b, L_SUB_A, 20)?
+        r_seek_at(mut b, L_SUB_A, 0)?
+        assert r_drain(mut b, L_SUB_A)? == "bc"
+        r_seek_at(mut b, L_SUB_B, 30)?
+        assert r_drain(mut b, L_SUB_B)? == "c"
+        r_seek_at(mut b, L_SUB_B, 0)?
+        assert r_drain(mut b, L_SUB_B)? == "c"
+        r_seek_at(mut b, L_SUB_B, 100)?
+        assert r_drain(mut b, L_SUB_B)? == ""
+        r_seek_at(mut b, L_SUB_B, 30)?
+        assert r_drain(mut b, L_SUB_B)? == "c"
+        b.delete_subscription(L_SUB_A)?
+        b.delete_subscription(L_SUB_B)?
+        b.delete_topic(L_TOPIC)?
+        assert b.used == 0
+    }
+}
+
+test "broker seek clears streams, pushes and retries" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: L_SUB_A, topic: L_TOPIC, enable_message_ordering: true, retain_acked_messages: true,
+        })?
+        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_B, CALLBACK))?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, PUSH_SUB, L_TOPIC, DEST)?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("a"), ordering_key: "k" }] })?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: L_SUB_A, stream_ack_deadline_seconds: 10, max_outstanding_messages: 1 })?
+        assert b.next_stream(sid)?.is_some()
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert b.next_stream(sid)?.is_some()
+        let old = b.next_push(0) ?? fail NotFound {}
+        r_seek(mut b, L_SUB_B, SNAP)?
+        b.finish_push(old.seq, true, 0)
+        let again = b.next_push(0) ?? fail NotFound {}
+        b.finish_push(again.seq, false, 0)
+        assert b.retries.len() == 1
+        r_seek(mut b, L_SUB_B, SNAP)?
+        assert b.retries.len() == 0 && b.next_push(0).is_some()
+        let one = lease_pull(mut b, PUSH_SUB, 1)?
+        lease_modack(mut b, PUSH_SUB, [one[0].ack_id.clone()], 0)?
+        r_seek(mut b, PUSH_SUB, SNAP)?
+        assert lease_pull(mut b, PUSH_SUB, 1)?[0].delivery_attempt == 1
+        b.close_waiter(sid)
+        for sub in [L_SUB_A, L_SUB_B, PUSH_SUB] { b.delete_subscription(sub)? }
+        b.delete_snapshot(SNAP)?
+        b.delete_topic(L_TOPIC)?
+        b.delete_topic(DEST)?
+        assert b.used == 0 && b.messages.len() == 0 && b.next_deadline().is_none()
+    }
+}
+
+test "broker seek rejects expired snapshots and isolates recreated topics" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "a")?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        r_wait(604800)
+        assert ((try r_seek(mut b, L_SUB_A, SNAP)).err() ?? fail NotFound {}).code == .FailedPrecondition
+        let _ = r_drain(mut b, L_SUB_A)?
+        let _ = r_snap(mut b, SNAP2, L_SUB_A)?
+        b.delete_topic(L_TOPIC)?
+        lease_setup(mut b, [L_SUB_B])?
+        let _ = lease_publish(mut b, "z")?
+        assert r_drain(mut b, L_SUB_B)? == "z"
+        r_seek(mut b, L_SUB_B, SNAP2)?
+        assert r_drain(mut b, L_SUB_B)? == "z"
+        assert ((try r_seek(mut b, L_SUB_A, SNAP2)).err() ?? fail NotFound {}).code == .FailedPrecondition
+    }
+}
+
+test "broker retention backfills and releases on delete" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let bad = google.protobuf.Duration { seconds: 600, nanos: -1 }
+        assert ((try b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC, message_retention_duration: .Some(bad) })).err() ?? fail NotFound {}).message == "invalid message_retention_duration"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC, message_retention_duration: .Some(google.protobuf.Duration { seconds: 600 }) })?
+        let _ = lease_publish(mut b, "a")?
+        let _ = b.create_subscription(fixture_push(L_TOPIC, L_SUB_A, CALLBACK))?
+        let p = b.next_push(0) ?? fail NotFound {}
+        b.finish_push(p.seq, true, 0)
+        r_seek_at(mut b, L_SUB_A, 0)?
+        assert b.next_push(0).is_some()
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        b.delete_snapshot(SNAP)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: L_TOPIC })?
+        assert r_drain(mut b, L_SUB_B)? == "a"
+        b.delete_topic(L_TOPIC)?
+        r_seek_at(mut b, L_SUB_B, 0)?
+        assert r_drain(mut b, L_SUB_B)? == "a"
+        b.delete_subscription(L_SUB_A)?
+        b.delete_subscription(L_SUB_B)?
+        assert b.used == 0 && b.messages.len() == 0
+    }
+}
+
+test "broker retention keeps forwarded dead letters" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: DEST })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: L_SUB_A, topic: L_TOPIC, retain_acked_messages: true,
+            dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: DEST }),
+        })?
+        let _ = lease_publish(mut b, "a")?
+        exhaust(mut b, L_SUB_A)?
+        assert r_drain(mut b, L_SUB_B)? == "a"
+        r_seek_at(mut b, L_SUB_A, 0)?
+        assert r_drain(mut b, L_SUB_A)? == "a"
+    }
+}
+
+test "broker replay capacity failures change nothing" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [L_SUB_A])?
+        let _ = lease_publish(mut b, "a")?
+        let full = b.budget
+        b.budget = b.used
+        assert ((try r_snap(mut b, SNAP, L_SUB_A)).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.snapshots.len() == 0 && b.logs.len() == 0 && b.used == b.budget
+        b.budget = full
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        b.budget = b.used
+        assert ((try lease_publish(mut b, "b")).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.last_message == 1
+    }
+}
+
+test "broker replay capacity rejects seek and backfill atomically" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC, message_retention_duration: .Some(google.protobuf.Duration { seconds: 600 }) })?
+        let _ = lease_publish(mut b, "a")?
+        let full = b.budget
+        let probe = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC })?
+        b.delete_subscription(L_SUB_A)?
+        let _ = lease_publish(mut b, "b")?
+        b.budget = b.used + probe.encoded_len()
+        let before = b.used
+        assert ((try b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC })).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.used == before && !b.subs.contains(L_SUB_A) && b.history.len() == 0
+        b.budget = full
+        b.delete_topic(L_TOPIC)?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: L_TOPIC })?
+        let _ = lease_publish(mut b, "a")?
+        let _ = lease_publish(mut b, "b")?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        r_seek_at(mut b, L_SUB_B, 100)?
+        let _ = r_snap(mut b, SNAP2, L_SUB_A)?
+        let _ = lease_publish(mut b, "c")?
+        let live = lease_pull(mut b, L_SUB_B, 1)?
+        b.budget = b.used
+        assert ((try r_seek(mut b, L_SUB_B, SNAP)).err() ?? fail NotFound {}).code == .ResourceExhausted
+        assert b.used == b.budget && sub_lease_count(b, L_SUB_B) == 1
+        lease_ack(mut b, L_SUB_B, [live[0].ack_id.clone()])?
+        b.budget = full
+        r_seek(mut b, L_SUB_B, SNAP)?
+        assert r_drain(mut b, L_SUB_B)? == "abc"
+    }
+}
+
+test "broker seek keeps topic-retained messages it acknowledges" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC, message_retention_duration: .Some(google.protobuf.Duration { seconds: 600 }) })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_A, topic: L_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: L_TOPIC })?
+        let _ = lease_publish(mut b, "a")?
+        assert r_drain(mut b, L_SUB_A)? == "a"
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        let used = b.used
+        r_seek(mut b, L_SUB_B, SNAP)?
+        assert r_drain(mut b, L_SUB_B)? == ""
+        r_seek_at(mut b, L_SUB_B, 0)?
+        r_seek_at(mut b, L_SUB_B, 100)?
+        r_seek_at(mut b, L_SUB_B, 0)?
+        assert b.used == used && r_drain(mut b, L_SUB_B)? == "a"
+    }
+}
+
+test "broker seek leaves held transfers pending" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = lease_publish(mut b, "a")?
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        exhaust(mut b, L_SUB_A)?
+        r_seek_at(mut b, L_SUB_A, 0)?
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert b.held.len() == 1 && r_drain(mut b, L_SUB_A)? == ""
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: DEST })?
+        b.forward_dead_letters()
+        assert r_drain(mut b, L_SUB_B)? == "a"
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert r_drain(mut b, L_SUB_A)? == "a"
+        b.delete_snapshot(SNAP)?
+        b.delete_subscription(L_SUB_A)?
+        b.delete_subscription(L_SUB_B)?
+        b.delete_topic(L_TOPIC)?
+        b.delete_topic(DEST)?
+        assert b.used == 0
+    }
+}

@@ -1,0 +1,175 @@
+namespace bloopsub.broker
+
+/// 0 means the default 10 s. Bloopsub keeps the documented 10–600 s range; Java also accepts 1–9.
+priv fn ack_deadline(seconds: i32) -> i32 fails { bloopsub.api.wire.Status } {
+    if seconds == 0 { return 10 }
+    if seconds < 10 || seconds > 600 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "ack_deadline_secs out of bounds" }
+    }
+    seconds
+}
+
+/// An empty name takes the topic's project and `sub-<n>`, from the next generation up to the first free name.
+pub fn Broker.create_subscription(mut b: Broker, sub: google.pubsub.v1.Subscription) -> google.pubsub.v1.Subscription fails { bloopsub.api.wire.Status } {
+    let s = sub.clone()
+    let generation = b.generation + 1
+    if s.name.is_empty() {
+        validate(s.topic, "topics")?
+        let parent = "projects/${s.topic.split("/")[1]}/subscriptions/sub-"
+        s.name = loop (n: u64 = generation) {
+            if !b.subs.contains("$parent$n") { break "$parent$n" }
+            continue(n + 1)
+        }
+    }
+    validate(s.name, "subscriptions")?
+    validate(s.topic, "topics")?
+    s.ack_deadline_seconds = ack_deadline(s.ack_deadline_seconds)?
+    if s.retry_policy is .Some(p) {
+        s.retry_policy = .Some(normalize_retry_policy(p)?)
+    }
+    let compiled: Option<CompiledFilter> = if s.filter.is_empty() {
+        .None
+    } else {
+        .Some(compile_filter(s.filter)?)
+    }
+    if !b.topics.contains(s.topic) {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription topic does not exist" }
+    }
+    if b.subs.contains(s.name) {
+        fail bloopsub.api.wire.Status { code: .AlreadyExists, message: "Subscription already exists" }
+    }
+    validate_push(b, s.push_config)?
+    check_retention(s.message_retention_duration)?
+    s.dead_letter_policy = normalize_target(b, s.dead_letter_policy)?
+    check_transforms(s.message_transforms)?
+    if s.push_config.is_none() { s.push_config = .Some(google.pubsub.v1.PushConfig {}) }
+    if s.message_retention_duration.is_none() {
+        s.message_retention_duration = .Some(google.protobuf.Duration { seconds: 604800 })
+    }
+    let filter_cost = if compiled is .Some(f) { f.charge() } else { 0 }
+    let earlier: Vec<u64> = []
+    let since = b.last_message
+    if b.logs.get_view(s.topic) is .Some(log) {
+        if log.backfill && !s.detached {
+            since = log.since
+            for id in log.ids {
+                let .Some(item) = b.messages.get_view(id) else { continue }
+                if compiled is .Some(f) {
+                    if !f.matches(item.message.attributes) { continue }
+                }
+                if s.push_config is .Some(cfg) { check_push_size(cfg, s.name, item.message)? }
+                earlier.push(id)
+            }
+        }
+    }
+    reserve(mut b, s.encoded_len() + filter_cost + share_cost(b, earlier))?
+    add_shares(mut b, earlier)
+    let topic_retains = if b.topics.get_view(s.topic) is .Some(t) { t.message_retention_duration.is_some() } else { false }
+    b.generation = generation
+    b.generations.insert(s.name.clone(), generation)
+    b.subs.insert(s.name.clone(), s.clone())
+    if compiled is .Some(f) { b.filters.insert(s.name.clone(), move f) }
+    fill_queue(mut b, s.name, earlier)
+    b.history.insert(s.name.clone(), History { topic: s.topic.clone(), since, topic_retains })
+    if !earlier.is_empty() { push_ready(mut b, s.name) }
+    b.forward_left = b.held.len()
+    s
+}
+
+pub fn Broker.get_subscription(b: Broker, name: str) -> google.pubsub.v1.Subscription fails { bloopsub.api.wire.Status } {
+    validate(name, "subscriptions")?
+    b.subs.lookup(name) ?? fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+}
+
+/// Subscriptions owned by the project, whatever their topic's project.
+pub fn Broker.list_subscriptions(b: Broker, req: google.pubsub.v1.ListSubscriptionsRequest)
+    -> google.pubsub.v1.ListSubscriptionsResponse fails { bloopsub.api.wire.Status } {
+    project(req.project)?
+    let prefix = "${req.project}/subscriptions/"
+    let (names, next) = page(b.subs.keys_view().to_vec(), req.page_size, req.page_token, "subscriptions", prefix)?
+    let response = google.pubsub.v1.ListSubscriptionsResponse { next_page_token: next }
+    for name in names {
+        if b.subs.lookup(name) is .Some(s) { response.subscriptions.push(s) }
+    }
+    response
+}
+
+/// Validate the complete patch before charging and replacing the stored subscription.
+pub fn Broker.update_subscription(mut b: Broker, req: google.pubsub.v1.UpdateSubscriptionRequest)
+    -> google.pubsub.v1.Subscription fails { bloopsub.api.wire.Status } {
+    let patch = req.subscription.clone() ?? google.pubsub.v1.Subscription {}
+    validate(patch.name, "subscriptions")?
+    let .Some(s) = b.subs.lookup(patch.name) else {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription not found." }
+    }
+    let paths: Vec<str> = if req.update_mask is .Some(m) { m.paths.clone() } else { [] }
+    if paths.is_empty() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "The update_mask in the UpdateSubscriptionRequest must be set, and must contain a non-empty paths list." }
+    }
+    for path in paths {
+        if path == "ack_deadline_seconds" || path == "retry_policy" || path == "push_config" || path == "dead_letter_policy"
+            || path == "retain_acked_messages" || path == "message_retention_duration" || path == "enable_exactly_once_delivery" || path == "message_transforms" { continue }
+        if path == "filter" || path == "expiration_policy" {
+            fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Updating the $path field is currently unsupported in the Pub/Sub Emulator." }
+        }
+        let reason = if path == "topic" || path == "enable_message_ordering" || path == "name" || path == "detached" {
+            "the $path field in the Subscription is not mutable."
+        } else {
+            "$path is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'."
+        }
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid update_mask provided in the UpdateSubscriptionRequest: $reason" }
+    }
+    let prior = s.push_config.clone()
+    let before = s.encoded_len()
+    for path in paths {
+        if path == "ack_deadline_seconds" {
+            s.ack_deadline_seconds = ack_deadline(patch.ack_deadline_seconds)?
+        } else if path == "push_config" {
+            validate_push(b, patch.push_config)?
+            s.push_config = .Some(patch.push_config.clone() ?? google.pubsub.v1.PushConfig {})
+        } else if path == "message_transforms" {
+            check_transforms(patch.message_transforms)?
+            s.message_transforms = patch.message_transforms.clone()
+        } else if path == "enable_exactly_once_delivery" {
+            s.enable_exactly_once_delivery = patch.enable_exactly_once_delivery
+        } else if path == "retain_acked_messages" {
+            s.retain_acked_messages = patch.retain_acked_messages
+        } else if path == "message_retention_duration" {
+            check_retention(patch.message_retention_duration)?
+            s.message_retention_duration = .Some(patch.message_retention_duration.clone() ?? google.protobuf.Duration { seconds: WEEK_S })
+        } else if path == "dead_letter_policy" {
+            s.dead_letter_policy = normalize_target(b, patch.dead_letter_policy)?
+        } else if path == "retry_policy" {
+            s.retry_policy = if patch.retry_policy is .Some(p) {
+                .Some(normalize_retry_policy(p)?)
+            } else {
+                .None
+            }
+        }
+    }
+    if prior != s.push_config {
+        if s.push_config is .Some(cfg) { check_backlog(b, s.name, cfg)? }
+    }
+    let after = s.encoded_len()
+    if after > before { reserve(mut b, after - before)? } else { release(mut b, before - after) }
+    b.subs.insert(s.name.clone(), s.clone())
+    if prior != s.push_config { reset_push(mut b, s.name) }
+    s
+}
+
+/// Drops the queue, active leases and their shares of each message, releases the charge, and wakes waiters so they close.
+pub fn Broker.delete_subscription(mut b: Broker, name: str) fails { bloopsub.api.wire.Status } {
+    validate(name, "subscriptions")?
+    let s = b.subs.remove(name) ?? fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    let filter_cost = if b.filters.remove(name) is .Some(f) { f.charge() } else { 0 }
+    release(mut b, s.encoded_len() + filter_cost)
+    let generation = b.generations.remove(name) ?? 0
+    clear_backlog(mut b, name, generation)
+    clear_held(mut b, generation)
+    if b.history.remove(name) is .Some(h) { drop_shares(mut b, h.retained.items_view()) }
+    for id in b.waiters.keys_view() {
+        if b.waiters.get_view(id) is .Some(w) {
+            if w.request.subscription == name { let _ = b.ready.insert(id) }
+        }
+    }
+}

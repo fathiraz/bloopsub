@@ -1,0 +1,188 @@
+namespace bloopsub.broker
+
+priv const WEEK_S: i64 = 604800
+
+/// Messages published to a topic while a snapshot or topic retention can still replay them.
+priv struct TopicLog {
+    backfill: bool = false
+    since: u64 = 0
+    ids: Vec<u64> = []
+}
+
+priv struct Saved {
+    config: google.pubsub.v1.Snapshot
+    ordered: bool
+    /// Last message ID issued before the snapshot was taken.
+    mark: u64
+    ids: Vec<u64>
+}
+
+/// What a subscription received, kept after its topic is deleted.
+priv struct History {
+    topic: str
+    /// Only IDs above this reached the subscription.
+    since: u64
+    topic_retains: bool
+    retained: std.Set<u64> = std.Set.new()
+}
+
+priv fn wall_stamp() -> google.protobuf.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }
+}
+
+priv fn stamp_before(a: google.protobuf.Timestamp, b: google.protobuf.Timestamp) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
+priv fn published(b: Broker, id: u64) -> google.protobuf.Timestamp {
+    if b.messages.get_view(id) is .Some(item) { item.message.publish_time.clone() ?? google.protobuf.Timestamp {} }
+    else { google.protobuf.Timestamp {} }
+}
+
+/// Bytes needed to add one more share of each message. Shares are paid up to their high-water mark.
+priv fn share_cost(b: Broker, ids: [u64]) -> u64 {
+    let cost: u64 = 0
+    for id in ids {
+        if b.messages.get_view(id) is .Some(item) {
+            if item.remaining >= item.paid { cost += 8 }
+        }
+    }
+    cost
+}
+
+/// Adds one share per message. The caller has reserved `share_cost`.
+priv fn add_shares(mut b: Broker, ids: [u64]) {
+    for id in ids {
+        let .Some(item) = b.messages.remove(id) else { continue }
+        item.remaining += 1
+        if item.remaining > item.paid {
+            item.paid += 1
+            item.bytes += 8
+        }
+        b.messages.insert(id, move item)
+    }
+}
+
+priv fn drop_shares(mut b: Broker, ids: [u64]) {
+    for id in ids { drop_reference(mut b, id) }
+}
+
+/// Every unacknowledged message of a subscription, in publish order.
+priv fn backlog(b: Broker, name: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if b.queues.get_view(name) is .Some(q) {
+        for i in 0..q.len() {
+            if q.get(i) is .Some(id) { ids.push(id) }
+        }
+    }
+    if b.sub_leases.get_view(name) is .Some(active) {
+        for seq in active.items_view() {
+            if b.leases.get_view(seq) is .Some(l) { ids.push(l.msg_id) }
+        }
+    }
+    for seq in b.retries.keys_view() {
+        if b.retries.get_view(seq) is .Some(r) {
+            if r.sub == name { ids.push(r.msg_id) }
+        }
+    }
+    ids.sort()
+    ids
+}
+
+/// Only a topic created with retention backfills. Snapshots of an earlier topic with this name still apply.
+priv fn open_log(mut b: Broker, topic: google.pubsub.v1.Topic) {
+    if topic.message_retention_duration.is_some() {
+        b.logs.insert(topic.name.clone(), TopicLog { backfill: true, since: b.last_message })
+        return
+    }
+    for name in b.snapshots.keys_view() {
+        if b.snapshots.get_view(name) is .Some(saved) {
+            if saved.config.topic == topic.name {
+                b.logs.insert(topic.name.clone(), TopicLog {})
+                return
+            }
+        }
+    }
+}
+
+pub fn Broker.create_snapshot(mut b: Broker, req: google.pubsub.v1.CreateSnapshotRequest) -> google.pubsub.v1.Snapshot
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    validate(req.name, "snapshots")?
+    if b.snapshots.contains(req.name) { fail bloopsub.api.wire.Status { code: .AlreadyExists, message: "Snapshot already exists" } }
+    let .Some(s) = b.subs.lookup(req.subscription) else {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    }
+    attached(b, s.name, "Subscription is detached.")?
+    let topic = if b.history.get_view(s.name) is .Some(h) { h.topic.clone() } else { s.topic.clone() }
+    let ids = backlog(b, s.name)
+    let now = wall_stamp()
+    let expire = if ids.is_empty() { now.clone() } else { published(b, ids[0]) }
+    for id in ids {
+        let t = published(b, id)
+        if stamp_before(t, expire) { expire = t }
+    }
+    expire.seconds += WEEK_S
+    let soonest = now.clone()
+    soonest.seconds += 3600
+    if stamp_before(expire, soonest) {
+        fail bloopsub.api.wire.Status { code: .FailedPrecondition, message: "The operation could not be completed because the requested source subscription's backlog is too old." }
+    }
+    let config = google.pubsub.v1.Snapshot { name: req.name.clone(), topic: topic.clone(), expire_time: .Some(expire) }
+    reserve(mut b, config.encoded_len() + share_cost(b, ids))?
+    add_shares(mut b, ids)
+    if s.topic != DELETED_TOPIC && !b.logs.contains(topic) { b.logs.insert(topic, TopicLog {}) }
+    b.snapshots.insert(req.name.clone(), Saved { config: config.clone(), ordered: s.enable_message_ordering, mark: b.last_message, ids })
+    config
+}
+
+pub fn Broker.get_snapshot(b: Broker, name: str) -> google.pubsub.v1.Snapshot fails { bloopsub.api.wire.Status } {
+    validate(name, "snapshots")?
+    let .Some(saved) = b.snapshots.get_view(name) else { fail bloopsub.api.wire.Status { code: .NotFound, message: "Snapshot does not exist" } }
+    saved.config.clone()
+}
+
+pub fn Broker.list_snapshots(b: Broker, req: google.pubsub.v1.ListSnapshotsRequest)
+    -> google.pubsub.v1.ListSnapshotsResponse fails { bloopsub.api.wire.Status } {
+    project(req.project)?
+    let (names, next) = page(b.snapshots.keys_view().to_vec(), req.page_size, req.page_token, "snapshots", "${req.project}/snapshots/")?
+    let response = google.pubsub.v1.ListSnapshotsResponse { next_page_token: next }
+    for name in names { response.snapshots.push(b.get_snapshot(name)?) }
+    response
+}
+
+pub fn Broker.list_topic_snapshots(b: Broker, req: google.pubsub.v1.ListTopicSnapshotsRequest)
+    -> google.pubsub.v1.ListTopicSnapshotsResponse fails { bloopsub.api.wire.Status } {
+    validate(req.topic, "topics")?
+    let attached: Vec<str> = []
+    for name in b.snapshots.keys_view() {
+        if b.snapshots.get_view(name) is .Some(saved) {
+            if saved.config.topic == req.topic { attached.push(name.clone()) }
+        }
+    }
+    let (snapshots, next) = page(attached, req.page_size, req.page_token, "snapshots", "projects/")?
+    google.pubsub.v1.ListTopicSnapshotsResponse { snapshots, next_page_token: next }
+}
+
+pub fn Broker.delete_snapshot(mut b: Broker, name: str) fails { bloopsub.api.wire.Status } {
+    let config = b.get_snapshot(name)?
+    let .Some(saved) = b.snapshots.remove(name) else { return }
+    release(mut b, config.encoded_len())
+    drop_shares(mut b, saved.ids)
+    let .Some(log) = b.logs.remove(config.topic) else { return }
+    if log.backfill {
+        b.logs.insert(config.topic.clone(), move log)
+        return
+    }
+    let oldest = std.u64.MAX
+    for other in b.snapshots.keys_view() {
+        if b.snapshots.get_view(other) is .Some(o) {
+            if o.config.topic == config.topic { oldest = std.num.min(oldest, o.mark) }
+        }
+    }
+    let kept: Vec<u64> = []
+    for id in log.ids {
+        if id > oldest { kept.push(id) } else { drop_reference(mut b, id) }
+    }
+    if oldest != std.u64.MAX { b.logs.insert(config.topic.clone(), TopicLog { ids: kept }) }
+}

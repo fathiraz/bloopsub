@@ -1,0 +1,132 @@
+namespace bloopsub.server.rest
+
+/// A REST request matched to one `google.api.http` binding, with its path variables.
+pub struct Match {
+    pub route: bloopsub.api.wire.Route
+    pub vars: Map<str, str>
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// One path segment percent-decoded exactly once; .None for a bad escape or invalid UTF-8.
+priv fn decode_segment(raw: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let n = raw.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = raw.byte(i)
+        if b != '%' {
+            out.push(b)
+            continue(i + 1)
+        }
+        if i + 2 >= n {
+            return .None
+        }
+        let .Some(hi) = hex_value(raw.byte(i + 1)) else { return .None }
+        let .Some(lo) = hex_value(raw.byte(i + 2)) else { return .None }
+        out.push(hi * 16u8 + lo)
+        continue(i + 3)
+    }
+    let text: Option<str> = try std.text.from_utf8(out)
+    text
+}
+
+/// Matches `segments` against a template path such as `/v1/{topic=projects/*/topics/*}`.
+priv fn bind(template: str, segments: Vec<str>) -> Option<Map<str, str>> {
+    let body = template[1..].clone()
+    let pieces = body.split("/")
+    if pieces.len() != segments.len() {
+        return .None
+    }
+    let vars: Map<str, str> = Map.new()
+    let name = ""
+    let value: Vec<str> = []
+    for i in 0..pieces.len() {
+        let piece = pieces[i].clone()
+        let opens = piece.starts_with("{")
+        let closes = piece.ends_with("}")
+        if opens {
+            let eq = piece.find("=") ?? std.u64.MAX
+            if eq == std.u64.MAX {
+                name = piece[1..piece.len() - 1].clone()
+                piece = "*"
+            } else {
+                name = piece[1..eq].clone()
+                piece = piece[eq + 1..].clone()
+            }
+        }
+        if closes && piece.ends_with("}") {
+            piece = piece[0..piece.len() - 1].clone()
+        }
+        let seg = segments[i].clone()
+        if piece == "*" {
+            if seg.is_empty() { return .None }
+        } else if piece != seg {
+            return .None
+        }
+        if !name.is_empty() {
+            value.push(seg)
+        }
+        if closes {
+            vars.insert(name.clone(), std.text.join(value, "/"))
+            name = ""
+            value = []
+        }
+    }
+    .Some(vars)
+}
+
+/// The binding for `verb raw_path`, or .None (Java answers 404 `Not Found`). The query is
+/// ignored, an encoded slash never matches, and other escapes are decoded exactly once.
+pub fn match_route(verb: str, raw_path: str) -> Option<Match> {
+    let path = raw_path[0..(raw_path.find("?") ?? raw_path.len())].clone()
+    if !path.starts_with("/") || path.contains("%2F") || path.contains("%2f") {
+        return .None
+    }
+    let fallback: Option<Match> = .None
+    for route in bloopsub.api.gen.routes() {
+        if route.verb == verb {
+            let template = route.template.clone()
+            let rest = path.clone()
+            let colon = template.find("}:") ?? std.u64.MAX
+            let ok = true
+            if colon != std.u64.MAX {
+                let suffix = template[colon + 1..].clone()
+                template = template[0..colon + 1].clone()
+                if rest.ends_with(suffix) {
+                    rest = rest[0..rest.len() - suffix.len()].clone()
+                } else {
+                    ok = false
+                }
+            }
+            if ok {
+                let segments: Vec<str> = []
+                let decoded = true
+                let tail = rest[1..].clone()
+                for raw in tail.split("/") {
+                    if decode_segment(raw) is .Some(s) {
+                        segments.push(s)
+                    } else {
+                        decoded = false
+                    }
+                }
+                if decoded {
+                    if bind(template, segments) is .Some(vars) {
+                        let found = Match { route: route.clone(), vars }
+                        if colon != std.u64.MAX || !path.contains(":") { return .Some(move found) }
+                        // A following custom verb can be more specific than a wildcard.
+                        fallback = .Some(move found)
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}

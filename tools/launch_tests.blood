@@ -1,0 +1,34 @@
+namespace bloopsub.tools.site
+
+priv fn sample_run() -> Run {
+    Run {
+        recorded: "2026-12-31", host: "arm64", versions: "blood / pubsub-emulator 0.8.38",
+        binary_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        workload: "fixture", failures: [], first: ["java", "blood", "java"],
+    }
+}
+
+test "launch summary requires matched release evidence" {
+    let starts = sample_run()
+    starts.first = Vec.filled<str>(30, "java")
+    let process = sample_run()
+    let metrics: Map<str, Pair> = Map.new()
+    let pair = Pair { java: 2_000_000.0, blood: 1_000_000.0, improvement: .None }
+    for key in ["ready_ns", "idle_kib", "wrapper_kib_raw", "artifact_kib"] { metrics.insert(key.clone(), pair) }
+    assert (try summary(starts, process, metrics, metrics)).is_err()
+    metrics.insert("http_ready_ns", pair)
+    let ok = summary(starts, process, metrics, metrics)?
+    assert launch_table(ok).contains("| HTTP 200 (ms) | 2 | 1 |")
+    assert ok.rows[3].blood.is_none()
+    process.recorded = "2026-12-30"
+    assert (try summary(starts, process, metrics, metrics)).is_err()
+    process.recorded = starts.recorded.clone()
+    process.binary_sha256 = "other"
+    assert (try summary(starts, process, metrics, metrics)).is_err()
+    process.binary_sha256 = starts.binary_sha256.clone()
+    process.failures.push("timeout")
+    assert (try summary(starts, process, metrics, metrics)).is_err()
+    process.failures = []
+    process.host = ""
+    assert (try summary(starts, process, metrics, metrics)).is_err()
+}

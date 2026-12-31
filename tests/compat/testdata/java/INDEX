@@ -1,0 +1,15 @@
+list-topics-empty GET 200 application/json
+create-topic PUT 200 application/json
+create-dlq-topic PUT 200 application/json
+create-subscription PUT 200 application/json
+list-topics GET 200 application/json
+publish POST 200 application/json
+pull POST 200 application/json
+get-missing-topic GET 404 application/json
+unknown-api-route GET 404
+unknown-path GET 404
+pull-escapes POST 200 application/json
+invalid-topic-name GET 400 application/json
+invalid-topic-escapes GET 400 application/json
+delete-topic DELETE 200 application/json
+list-topics-page GET 200 application/json

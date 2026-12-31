@@ -1,0 +1,53 @@
+namespace bloopsub.tests.benchmark
+
+priv fn meta_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status, NotFound } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("meta")
+    let base = "$project/topics/base"
+    make_topic(mut ch, base)?
+    let t_create: Vec<Vec<u8>> = []
+    let t_get: Vec<Vec<u8>> = []
+    let t_update: Vec<Vec<u8>> = []
+    let s_create: Vec<Vec<u8>> = []
+    let s_get: Vec<Vec<u8>> = []
+    let s_update: Vec<Vec<u8>> = []
+    for i in 0..OPS {
+        let topic = "$project/topics/topic-$i"
+        let sub = "$project/subscriptions/sub-$i"
+        t_create.push(google.pubsub.v1.Topic { name: topic.clone() }.encode())
+        t_get.push(google.pubsub.v1.GetTopicRequest { topic: topic.clone() }.encode())
+        t_update.push(google.pubsub.v1.UpdateTopicRequest {
+            topic: .Some(google.pubsub.v1.Topic { name: topic, message_retention_duration: .Some(google.protobuf.Duration { seconds: 600 }) }),
+            update_mask: .Some(google.protobuf.FieldMask { paths: ["message_retention_duration"] }),
+        }.encode())
+        s_create.push(google.pubsub.v1.Subscription { name: sub.clone(), topic: base.clone() }.encode())
+        s_get.push(google.pubsub.v1.GetSubscriptionRequest { subscription: sub.clone() }.encode())
+        s_update.push(google.pubsub.v1.UpdateSubscriptionRequest {
+            subscription: .Some(google.pubsub.v1.Subscription { name: sub, ack_deadline_seconds: 20 }),
+            update_mask: .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds"] }),
+        }.encode())
+    }
+    let out: Map<str, u64> = Map.new()
+    out.insert("create_topic_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, t_create)?)
+    out.insert("get_topic_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_GET_TOPIC, t_get)?)
+    out.insert("update_topic_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_UPDATE_TOPIC, t_update)?)
+    out.insert("list_topics_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, same(google.pubsub.v1.ListTopicsRequest { project: project.clone() }.encode()))?)
+    out.insert("create_sub_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, s_create)?)
+    out.insert("get_sub_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION, s_get)?)
+    out.insert("update_sub_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, s_update)?)
+    out.insert("list_subs_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS, same(google.pubsub.v1.ListSubscriptionsRequest { project: project.clone() }.encode()))?)
+    out.insert("list_topic_subs_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SUBSCRIPTIONS, same(google.pubsub.v1.ListTopicSubscriptionsRequest { topic: base.clone() }.encode()))?)
+    out.insert("delete_sub_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, s_get)?)
+    out.insert("delete_topic_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, t_get)?)
+    drop_topic(mut ch, base)?
+    out
+}
+
+test "bench meta" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("META", "*_ns are medians of 50 calls. Lists hold 50 resources. Updates set topic retention and the subscription ack deadline.", { addr => meta_trial(addr)? })?
+    }
+}

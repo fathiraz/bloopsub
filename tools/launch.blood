@@ -1,0 +1,115 @@
+namespace bloopsub.tools.site
+
+priv const BENCH: str = "docs/research/benchmarks"
+priv const BEGIN: str = "<!-- launch:start -->\n"
+priv const END: str = "\n<!-- launch:end -->"
+
+priv struct Invalid { reason: str }
+
+@derive(std.Json)
+priv struct Run {
+    recorded: str
+    host: str
+    versions: str
+    binary_sha256: str
+    workload: str
+    first: Vec<str>
+    failures: Vec<str>
+}
+
+@derive(Copy, std.Json)
+priv struct Pair {
+    java: f64
+    blood: f64
+    improvement: Option<f64>
+}
+
+@derive(std.Json)
+priv struct Row {
+    label: str
+    unit: str
+    java: f64
+    blood: Option<f64>
+}
+
+@derive(std.Json)
+priv struct Launch {
+    recorded: str
+    host: str
+    versions: str
+    binary_sha256: str
+    method: str
+    rows: Vec<Row>
+}
+
+priv fn summary(a: Run, b: Run, startup: Map<str, Pair>, process: Map<str, Pair>) -> Launch fails { Invalid } {
+    if !a.failures.is_empty() || !b.failures.is_empty() || a.first.len() != 30 || b.first.len() != 3
+        || a.host.is_empty() || a.host != b.host || a.versions.is_empty() || a.versions != b.versions
+        || a.recorded.is_empty() || a.recorded != b.recorded || a.binary_sha256.len() != 64 || a.binary_sha256 != b.binary_sha256 {
+        fail Invalid { reason: "startup and process require successful trials from one release run" }
+    }
+    let rows: Vec<Row> = []
+    for (key, label) in [("http_ready_ns", "HTTP 200"), ("ready_ns", "gRPC ListTopics"), ("idle_kib", "Idle RSS"), ("wrapper_kib_raw", "gcloud wrapper"), ("artifact_kib", "Jar or executable")] {
+        let time = key.ends_with("_ns")
+        let metric = if time { startup.lookup(key) } else { process.lookup(key) }
+        let pair = metric ?? fail Invalid { reason: "missing $key" }
+        let scale = if time { 1_000_000.0 } else { 1024.0 }
+        let value: Option<f64> = if key == "wrapper_kib_raw" { .None } else { .Some(pair.blood / scale) }
+        rows.push(Row { label: label.clone(), unit: if time { "ms" } else { "MiB" }, java: pair.java / scale, blood: value })
+    }
+    Launch {
+        recorded: a.recorded.clone(), host: a.host.clone(), versions: a.versions.clone(), binary_sha256: a.binary_sha256.clone(),
+        method: "Medians on loopback. 30 fresh starts per probe from spawn to GET /v1/projects/demo/topics returning HTTP 200 or first successful gRPC ListTopics. Java includes gcloud. Three process pairs, idle RSS after five seconds. Jar size excludes the JVM.",
+        rows,
+    }
+}
+
+priv fn decimal(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    if n % 100 == 0 { return "${n / 100}" }
+    let fraction = "${n % 100 + 100}"
+    "${n / 100}.${fraction[1..]}"
+}
+
+priv fn launch_table(data: Launch) -> str {
+    let table = "| Measurement | Java | bloopsub |\n|---|---:|---:|\n"
+    for row in data.rows {
+        let blood = if row.blood is .Some(x) { decimal(x) } else { "—" }
+        table.push("| ${row.label} (${row.unit}) | ${decimal(row.java)} | $blood |\n")
+    }
+    table.push("\n${data.method}\n\n${data.recorded} · ${data.host} · ${data.versions} · SHA-256 `${data.binary_sha256}`")
+    table
+}
+
+priv fn checked_readme(source: str, table: str, update: bool) -> str fails { Invalid } {
+    let bad = Invalid { reason: "expected one launch section in README.md" }
+    let parts = source.split(BEGIN)
+    if parts.len() != 2 { fail bad }
+    let rest = parts[1].split(END)
+    if rest.len() != 2 { fail bad }
+    if !update && rest[0] != table { fail Invalid { reason: "stale README launch table" } }
+    "${parts[0]}$BEGIN$table$END${rest[1]}"
+}
+
+priv fn read_run(id: str) -> (Run, Map<str, Pair>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let base = "$BENCH/$id"
+    let info = std.json.decode<Run>(std.sys.Fs.read_text("$base/manifest.json")?)?
+    let pairs = std.json.decode<Map<str, Pair>>(std.sys.Fs.read_text("$base/comparison.json")?)?
+    (info, pairs)
+}
+
+priv fn readme(update: bool) -> (str, Launch) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (s, times) = read_run("STARTUP")?
+    let (p, usage) = read_run("PROCESS")?
+    let data = summary(s, p, times, usage)?
+    let json = "${std.json.encode(data)}\n"
+    let path = "$BENCH/launch.json"
+    let text = checked_readme(std.sys.Fs.read_text("README.md")?, launch_table(data), update)?
+    if update {
+        std.sys.write_text(path, json)?
+        std.sys.write_text("README.md", text)?
+    } else if std.sys.Fs.read_text(path)? != json {
+        fail Invalid { reason: "launch.json differs from release measurements" }
+    }
+    (text, data)
+}

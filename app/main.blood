@@ -1,0 +1,42 @@
+namespace bloopsub.app
+
+/// Runs the command line: output on stdout, diagnostics on stderr as `bloopsub: <message>`.
+/// Exit 0 on success, 1 on a runtime failure, 2 on invalid usage.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let command = bloopsub.app.cli.parse(std.os.args()) catch {
+            bloopsub.app.cli.Usage { message } => {
+                std.sys.Stdio.eprintln("bloopsub: $message")
+                return 2
+            },
+        }
+        let addr = match command {
+            .Output { text } => {
+                std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("bloopsub: cannot write output")
+                        return 1
+                    },
+                }
+                return 0
+            },
+            .Start { addr } => addr,
+        }
+        let listener = bloopsub.server.bind(addr) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloopsub: cannot listen on ${addr.text()}: address unavailable or in use")
+                return 1
+            },
+        }
+        let port = listener.port()
+        std.sys.Stdio.eprintln("listening on ${addr.with_port(port).text()}")
+        std.sys.Stdio.eprintln("INFO: Server started, listening on $port")
+        bloopsub.server.run(move listener, std.sync.Atomic.new<bool>(false)) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloopsub: server failed")
+                return 1
+            },
+        }
+        0
+    }
+}

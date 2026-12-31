@@ -1,0 +1,130 @@
+namespace bloopsub.tests.benchmark
+
+priv const ADV_DEF: str = r#"{"type":"record","name":"Event","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"},{"name":"ok","type":"boolean"},{"name":"score","type":"double"},{"name":"tags","type":{"type":"array","items":"string"}},{"name":"note","type":["null","string"]}]}"#
+priv const ADV_JSON: str = r#"{"id":42,"name":"created","ok":true,"score":1.5,"tags":["a","b","c"],"note":{"string":"hello"}}"#
+priv const ADV_BIN: str = "540e6372656174656401000000000000f83f0602610262026300020a68656c6c6f"
+
+priv fn adv_rev(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    google.pubsub.v1.Schema.decode(rpc(mut ch, method, body)?, proto.Options {})?.revision_id.clone()
+}
+
+priv fn adv_named(name: str) -> Vec<u8> { google.pubsub.v1.GetSchemaRequest { name: name.clone() }.encode() }
+
+priv fn adv_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, NotFound, std.Malformed } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let p = fresh("adv")
+    let def: Option<google.pubsub.v1.Schema> = .Some(google.pubsub.v1.Schema { r#type: .Avro, definition: ADV_DEF })
+    let out: Map<str, u64> = Map.new()
+    let create: Vec<Vec<u8>> = []
+    let names: Vec<Vec<u8>> = []
+    let commit: Vec<Vec<u8>> = []
+    let back: Vec<Vec<u8>> = []
+    let drop: Vec<Vec<u8>> = []
+    for i in 0..OPS {
+        create.push(google.pubsub.v1.CreateSchemaRequest { parent: p.clone(), schema_id: "shape-$i", schema: def.clone() }.encode())
+        names.push(adv_named("$p/schemas/shape-$i"))
+        commit.push(google.pubsub.v1.CommitSchemaRequest { name: "$p/schemas/shape-$i", schema: def.clone() }.encode())
+    }
+    out.insert("create_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_CREATE_SCHEMA, create)?)
+    out.insert("get_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_GET_SCHEMA, names)?)
+    out.insert("list_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMAS, same(google.pubsub.v1.ListSchemasRequest { parent: p.clone() }.encode()))?)
+    out.insert("commit_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_COMMIT_SCHEMA, commit)?)
+    for i in 0..OPS {
+        let rev = adv_rev(mut ch, google.pubsub.v1.SCHEMA_SERVICE_GET_SCHEMA, names[i])?
+        back.push(google.pubsub.v1.RollbackSchemaRequest { name: "$p/schemas/shape-$i", revision_id: rev.clone() }.encode())
+        drop.push(adv_named("$p/schemas/shape-$i@$rev"))
+    }
+    out.insert("rollback_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_ROLLBACK_SCHEMA, back)?)
+    out.insert("revisions_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMA_REVISIONS, names)?)
+    out.insert("delete_revision_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA_REVISION, drop)?)
+    out.insert("validate_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_VALIDATE_SCHEMA, same(google.pubsub.v1.ValidateSchemaRequest { parent: p.clone(), schema: def.clone() }.encode()))?)
+    let schema = "$p/schemas/shape-0"
+    let json = std.bytes.of_str(ADV_JSON)
+    let check = google.pubsub.v1.ValidateMessageRequest { parent: p.clone(), schema_spec: .Some(.Name(schema.clone())), encoding: .Json, message: json.clone() }
+    out.insert("validate_message_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_VALIDATE_MESSAGE, same(check.encode()))?)
+    let pb = google.pubsub.v1.ValidateSchemaRequest { parent: p.clone(), schema: .Some(google.pubsub.v1.Schema { r#type: .ProtocolBuffer, definition: "message M {}" }) }
+    out.insert("proto_rejected_ns", median_refusal(mut ch, google.pubsub.v1.SCHEMA_SERVICE_VALIDATE_SCHEMA.path, pb.encode(), .Unimplemented)?)
+
+    let encodings: Vec<(str, google.pubsub.v1.Encoding, Vec<u8>)> = [("json", .Json, json), ("binary", .Binary, std.enc.hex_decode_vec(ADV_BIN)?)]
+    for (label, enc, data) in encodings {
+        let topic = "$p/topics/$label"
+        let sub = "$p/subscriptions/$label"
+        call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: topic.clone(), schema_settings: .Some(google.pubsub.v1.SchemaSettings { schema: schema.clone(), encoding: enc }) }.encode())?
+        call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_exactly_once_delivery: true }.encode())?
+        let start = std.sys.Clock.now()
+        let ids = publish_ids(mut ch, topic, Vec.filled(BATCH, google.pubsub.v1.PubsubMessage { data: data.clone() }), TOTAL / BATCH)?
+        out.insert("${label}_validate_rate", per_second(TOTAL, std.sys.Clock.now() - start))
+        let began = std.sys.Clock.now()
+        drain(mut ch, sub, ids)?
+        if label == "json" { out.insert("exactly_once_rate", per_second(TOTAL, std.sys.Clock.now() - began)) }
+        call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub }.encode())?
+        call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic }.encode())?
+    }
+    out.insert("delete_ns", median_call(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA, names)?)
+
+    let topic = "$p/topics/config"
+    call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: topic.clone() }.encode())?
+    let udf = google.pubsub.v1.MessageTransform { transform: .Some(.JavascriptUdf(google.pubsub.v1.JavaScriptUDF { function_name: "f", code: "x" })) }
+    let kinesis = google.pubsub.v1.IngestionDataSourceSettings_AwsKinesis { stream_arn: "a", consumer_arn: "b", aws_role_arn: "c", gcp_service_account: "d" }
+    let topics: Vec<(str, google.pubsub.v1.Topic)> = [
+        ("ingestion", google.pubsub.v1.Topic { ingestion_data_source_settings: .Some(google.pubsub.v1.IngestionDataSourceSettings { source: .Some(.AwsKinesis(kinesis)) }) }),
+        ("transform", google.pubsub.v1.Topic { message_transforms: [udf] }),
+        ("protect", google.pubsub.v1.Topic { kms_key_name: "k", message_storage_policy: .Some(google.pubsub.v1.MessageStoragePolicy { allowed_persistence_regions: ["r"] }) }),
+    ]
+    for (label, shape) in topics {
+        let bodies: Vec<Vec<u8>> = []
+        let gone: Vec<Vec<u8>> = []
+        for i in 0..OPS {
+            let t = shape.clone()
+            t.name = "$p/topics/$label-$i"
+            gone.push(google.pubsub.v1.DeleteTopicRequest { topic: t.name.clone() }.encode())
+            bodies.push(t.encode())
+        }
+        out.insert("${label}_ns", median_call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, bodies)?)
+        let _ = median_call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, gone)?
+    }
+    let subs: Vec<(str, google.pubsub.v1.Subscription)> = [
+        ("bigquery", google.pubsub.v1.Subscription { bigquery_config: .Some(google.pubsub.v1.BigQueryConfig { table: "p.d.t" }) }),
+        ("storage", google.pubsub.v1.Subscription { cloud_storage_config: .Some(google.pubsub.v1.CloudStorageConfig { bucket: "b" }) }),
+        ("link", google.pubsub.v1.Subscription { analytics_hub_subscription_info: .Some(google.pubsub.v1.Subscription_AnalyticsHubSubscriptionInfo { listing: "l" }) }),
+    ]
+    for (label, shape) in subs {
+        let bodies: Vec<Vec<u8>> = []
+        let gone: Vec<Vec<u8>> = []
+        for i in 0..OPS {
+            let s = shape.clone()
+            s.name = "$p/subscriptions/$label-$i"
+            s.topic = topic.clone()
+            gone.push(google.pubsub.v1.DeleteSubscriptionRequest { subscription: s.name.clone() }.encode())
+            bodies.push(s.encode())
+        }
+        out.insert("${label}_ns", median_call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, bodies)?)
+        let _ = median_call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, gone)?
+    }
+    let sub = google.pubsub.v1.Subscription { name: "$p/subscriptions/reader", topic: topic.clone() }
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode())?
+    let expire = google.pubsub.v1.UpdateSubscriptionRequest { subscription: .Some(sub.clone()), update_mask: .Some(google.protobuf.FieldMask { paths: ["expiration_policy"] }) }
+    out.insert("expiry_rejected_ns", median_refusal(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION.path, expire.encode(), .InvalidArgument)?)
+    out.insert("detach_rejected_ns", median_refusal(mut ch, google.pubsub.v1.PUBLISHER_DETACH_SUBSCRIPTION.path, google.pubsub.v1.DetachSubscriptionRequest { subscription: sub.name.clone() }.encode(), .Unimplemented)?)
+    let kinds: Vec<(str, str)> = [("topic", topic.clone()), ("subscription", sub.name.clone()), ("snapshot", "$p/snapshots/saved")]
+    for (kind, resource) in kinds {
+        let want: grpc.Code = if kind == "snapshot" { .InvalidArgument } else { .Unimplemented }
+        for m in ["GetIamPolicy", "SetIamPolicy", "TestIamPermissions"] {
+            let body = google.pubsub.v1.GetTopicRequest { topic: resource.clone() }.encode()
+            out.insert("${kind}_${m}_ns", median_refusal(mut ch, "/google.iam.v1.IAMPolicy/$m", body, want)?)
+        }
+    }
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub.name }.encode())?
+    call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic }.encode())?
+    out
+}
+
+test "bench advanced" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("ADVANCED", "*_ns are medians of 50 calls. *_validate_rate is messages per second publishing 1,000 six-field Avro records in batches of 100; exactly_once_rate is pull plus ACK of those messages.", { addr => adv_trial(addr)? })?
+    }
+}

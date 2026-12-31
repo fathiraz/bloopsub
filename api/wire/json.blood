@@ -1,0 +1,408 @@
+namespace bloopsub.api.wire
+
+/// Why a proto3 JSON document was rejected.
+@derive(Eq, Show)
+pub enum JsonError {
+    Malformed { at: u64 },
+    UnknownField { name: str },
+    BadValue { field: str },
+}
+
+/// Writes JSON in the byte layout of protobuf-java `JsonFormat.printer()`, as the Java
+/// emulator answers REST calls: two-space indent, one member per line, `{\n}` for an empty
+/// object, inline arrays (`[{` ... `}, {` ... `}]`), and int64 values quoted.
+pub struct JavaJson {
+    priv out: std.bytes.Bytes
+    priv depth: u64
+    priv first: Vec<bool>
+    priv array: Vec<bool>
+}
+
+pub fn JavaJson.new() -> JavaJson {
+    JavaJson { out: std.bytes.Bytes.new(), depth: 0, first: [], array: [] }
+}
+
+/// Separator before a value: arrays put ", " between elements; objects already wrote the key.
+priv fn JavaJson.value(mut j: JavaJson) {
+    let top = j.array.len()
+    if top == 0 || !j.array[top - 1] {
+        return
+    }
+    if !j.first[top - 1] {
+        j.out.push_str(", ")
+    }
+    j.first[top - 1] = false
+}
+
+priv fn JavaJson.indent(mut j: JavaJson) {
+    for _ in 0..j.depth {
+        j.out.push_str("  ")
+    }
+}
+
+pub fn JavaJson.begin_object(mut j: JavaJson) {
+    j.value()
+    j.out.push_str("{")
+    j.depth += 1
+    j.first.push(true)
+    j.array.push(false)
+}
+
+pub fn JavaJson.end_object(mut j: JavaJson) {
+    let _ = j.first.pop() ?? true
+    let _ = j.array.pop() ?? false
+    j.depth -= 1
+    j.out.push_str("\n")
+    j.indent()
+    j.out.push_str("}")
+}
+
+pub fn JavaJson.key(mut j: JavaJson, k: str) {
+    let top = j.first.len() - 1
+    if j.first[top] {
+        j.out.push_str("\n")
+    } else {
+        j.out.push_str(",\n")
+    }
+    j.first[top] = false
+    j.indent()
+    push_quoted(mut j.out, k)
+    j.out.push_str(": ")
+}
+
+pub fn JavaJson.begin_array(mut j: JavaJson) {
+    j.value()
+    j.out.push_str("[")
+    j.first.push(true)
+    j.array.push(true)
+}
+
+pub fn JavaJson.end_array(mut j: JavaJson) {
+    let _ = j.first.pop() ?? true
+    let _ = j.array.pop() ?? true
+    j.out.push_str("]")
+}
+
+pub fn JavaJson.string(mut j: JavaJson, s: str) {
+    j.value()
+    push_quoted(mut j.out, s)
+}
+
+pub fn JavaJson.int64(mut j: JavaJson, n: i64) {
+    j.value()
+    j.out.push_str("\"")
+    j.out.push_i64(n)
+    j.out.push_str("\"")
+}
+
+pub fn JavaJson.uint64(mut j: JavaJson, n: u64) {
+    j.value()
+    j.out.push_str("\"")
+    j.out.push_u64(n)
+    j.out.push_str("\"")
+}
+
+pub fn JavaJson.int32(mut j: JavaJson, n: i32) {
+    j.value()
+    j.out.push_i64(n.to_i64())
+}
+
+pub fn JavaJson.uint32(mut j: JavaJson, n: u32) {
+    j.value()
+    j.out.push_u64(n.to_u64())
+}
+
+pub fn JavaJson.boolean(mut j: JavaJson, b: bool) {
+    j.value()
+    j.out.push_str(if b { "true" } else { "false" })
+}
+
+/// A number already in JSON text form (doubles, JSON `null`).
+pub fn JavaJson.raw(mut j: JavaJson, text: str) {
+    j.value()
+    j.out.push_str(text)
+}
+
+pub fn JavaJson.finish(move j: JavaJson) -> str {
+    std.bytes.Bytes.into_vec(move j.out).to_str() ?? ""
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// Java's escaping: quote, backslash, named controls, other controls and U+2028/U+2029 as
+/// lowercase `\u00xx`; everything else, including `/` and non-ASCII, stays as written.
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b == 0xE2u8 && i + 2 < n && s.byte(i + 1) == 0x80u8 && (s.byte(i + 2) == 0xA8u8 || s.byte(i + 2) == 0xA9u8) {
+            out.push_str(if s.byte(i + 2) == 0xA8u8 { "\\u2028" } else { "\\u2029" })
+            continue(i + 3)
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX.byte((b / 16u8).to_u64()))
+            out.push_byte(HEX.byte((b % 16u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.push_byte('"')
+}
+
+/// Fraction digits Java prints: none, 3, 6 or 9.
+priv fn push_nanos(mut out: str, nanos: i64) {
+    if nanos == 0 {
+        return
+    }
+    let digits: u64 = if nanos % 1000000 == 0 { 3 } else if nanos % 1000 == 0 { 6 } else { 9 }
+    let scaled = if digits == 3 { nanos / 1000000 } else if digits == 6 { nanos / 1000 } else { nanos }
+    let text = "$scaled"
+    out.push(".")
+    for _ in text.len()..digits {
+        out.push("0")
+    }
+    out.push(text)
+}
+
+priv const MAX_DURATION: i64 = 315_576_000_000
+
+/// protobuf Duration JSON: seconds with 0, 3, 6 or 9 fraction digits and an `s` suffix.
+pub fn duration_text(seconds: i64, nanos: i32) -> str fails { JsonError } {
+    if seconds < -MAX_DURATION || seconds > MAX_DURATION || nanos <= -1_000_000_000 || nanos >= 1_000_000_000
+        || (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) {
+        fail JsonError.BadValue { field: "duration" }
+    }
+    let out = ""
+    if seconds < 0 || nanos < 0 {
+        out.push("-")
+    }
+    let s = if seconds < 0 { -seconds } else { seconds }
+    let n = if nanos < 0 { -nanos.to_i64() } else { nanos.to_i64() }
+    out.push("$s")
+    push_nanos(mut out, n)
+    out.push("s")
+    out
+}
+
+/// Digits of `s[from..to]` as a number, or .None if any byte is not a digit.
+priv fn digits(s: str, from: u64, to: u64) -> Option<i64> {
+    if from >= to || to > s.len() {
+        return .None
+    }
+    let n: i64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        // All supported components fit the protobuf duration seconds range.
+        n = n * 10 + (b - '0').to_i64()
+        if n > MAX_DURATION { return .None }
+    }
+    .Some(n)
+}
+
+/// Up to nine fraction digits `s[from..to]` scaled to nanoseconds.
+priv fn fraction(s: str, from: u64, to: u64) -> Option<i64> {
+    if to - from > 9 {
+        return .None
+    }
+    let .Some(n) = digits(s, from, to) else { return .None }
+    let scaled = n
+    for _ in (to - from)..9 {
+        scaled *= 10
+    }
+    .Some(scaled)
+}
+
+pub fn parse_duration(s: str) -> (i64, i32) fails { JsonError } {
+    let bad = JsonError.BadValue { field: "duration" }
+    if !s.ends_with("s") {
+        fail bad
+    }
+    let neg = s.starts_with("-")
+    let start: u64 = if neg { 1 } else { 0 }
+    let end = s.len() - 1
+    let dot = s.find(".") ?? end
+    let .Some(secs) = digits(s, start, dot) else { fail bad }
+    let nanos: i64 = 0
+    if dot < end {
+        let .Some(f) = fraction(s, dot + 1, end) else { fail bad }
+        nanos = f
+    }
+    if neg { (-secs, (-nanos).to_i32()) } else { (secs, nanos.to_i32()) }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's days_from_civil).
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn push_two(mut out: str, n: i64) {
+    if n < 10 {
+        out.push("0")
+    }
+    out.push("$n")
+}
+
+/// protobuf Timestamp JSON: RFC 3339 in UTC with 0, 3, 6 or 9 fraction digits.
+pub fn timestamp_text(seconds: i64, nanos: i32) -> str fails { JsonError } {
+    if seconds < -62_135_596_800 || seconds > 253_402_300_799 || nanos < 0 || nanos >= 1_000_000_000 {
+        fail JsonError.BadValue { field: "timestamp" }
+    }
+    let days = (if seconds >= 0 { seconds } else { seconds - 86399 }) / 86400
+    let rem = seconds - days * 86400
+    // Hinnant's civil_from_days.
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let out = ""
+    let year = "$y"
+    for _ in year.len()..4 {
+        out.push("0")
+    }
+    out.push(year)
+    out.push("-")
+    push_two(mut out, m)
+    out.push("-")
+    push_two(mut out, d)
+    out.push("T")
+    push_two(mut out, rem / 3600)
+    out.push(":")
+    push_two(mut out, rem % 3600 / 60)
+    out.push(":")
+    push_two(mut out, rem % 60)
+    push_nanos(mut out, nanos.to_i64())
+    out.push("Z")
+    out
+}
+
+/// RFC 3339 `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|+HH:MM|-HH:MM)` to UTC seconds and nanos.
+pub fn parse_timestamp(s: str) -> (i64, i32) fails { JsonError } {
+    let bad = JsonError.BadValue { field: "timestamp" }
+    if s.len() < 20 || s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != 't') || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail bad
+    }
+    let .Some(y) = digits(s, 0, 4) else { fail bad }
+    let .Some(mo) = digits(s, 5, 7) else { fail bad }
+    let .Some(d) = digits(s, 8, 10) else { fail bad }
+    let .Some(h) = digits(s, 11, 13) else { fail bad }
+    let .Some(mi) = digits(s, 14, 16) else { fail bad }
+    let .Some(se) = digits(s, 17, 19) else { fail bad }
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59 {
+        fail bad
+    }
+    let i: u64 = 19
+    let nanos: i64 = 0
+    if s.byte(i) == '.' {
+        let k: u64 = i + 1
+        while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' {
+            k += 1
+        }
+        let .Some(f) = fraction(s, i + 1, k) else { fail bad }
+        nanos = f
+        i = k
+    }
+    let offset: i64 = 0
+    let zone = s[i..].clone()
+    if zone == "Z" || zone == "z" {
+    } else if zone.len() == 6 && (zone.byte(0) == '+' || zone.byte(0) == '-') && zone.byte(3) == ':' {
+        let .Some(oh) = digits(zone, 1, 3) else { fail bad }
+        let .Some(om) = digits(zone, 4, 6) else { fail bad }
+        if oh > 23 || om > 59 { fail bad }
+        offset = (oh * 3600 + om * 60) * (if zone.byte(0) == '-' { -1 } else { 1 })
+    } else {
+        fail bad
+    }
+    let secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - offset
+    if secs < -62_135_596_800 || secs > 253_402_300_799 { fail bad }
+    (secs, nanos.to_i32())
+}
+
+/// protobuf's JSON name: drop each `_` and capitalize the letter after it.
+pub fn lower_camel(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let upper = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' {
+            upper = true
+        } else if upper && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+            upper = false
+        } else {
+            out.push_byte(b)
+            upper = false
+        }
+    }
+    std.bytes.Bytes.into_vec(move out).to_str() ?? ""
+}
+
+priv fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte('_')
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out).to_str() ?? ""
+}
+
+/// FieldMask JSON: lowerCamel paths joined by commas.
+pub fn field_mask_text(paths: [str]) -> str {
+    let parts: Vec<str> = []
+    for p in paths {
+        parts.push(lower_camel(p))
+    }
+    std.text.join(parts, ",")
+}
+
+pub fn parse_field_mask(s: str) -> Vec<str> fails { JsonError } {
+    let out: Vec<str> = []
+    if s.is_empty() {
+        return out
+    }
+    for p in s.split(",") {
+        if p.is_empty() {
+            fail JsonError.BadValue { field: "fieldMask" }
+        }
+        out.push(snake(p))
+    }
+    out
+}

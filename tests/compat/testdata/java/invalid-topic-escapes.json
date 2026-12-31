@@ -1,0 +1,1 @@
+{"error":{"code":400,"message":"Invalid [topics] name: (name=projects\/demo-golden\/topics\/a\"b<c&d'e=f\\g\théi\u2028j)","status":"INVALID_ARGUMENT"}}

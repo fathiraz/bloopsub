@@ -1,0 +1,34 @@
+namespace bloopsub.server
+
+test "server push accepts only observed callback success codes" {
+    for code in [200u16,201,204] { assert push_ok(code) }
+    for code in [202u16,203,302,400,500] { assert !push_ok(code) }
+}
+
+priv fn raw_post(attrs: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry>) -> bloopsub.broker.Push {
+    bloopsub.broker.Push {
+        seq: 1, sub: "projects/test/subscriptions/inbox",
+        msg: google.pubsub.v1.PubsubMessage { data: [0u8, 255], attributes: attrs.clone() },
+        config: google.pubsub.v1.PushConfig {
+            push_endpoint: "http://127.0.0.1/",
+            wrapper: .Some(.NoWrapper(google.pubsub.v1.PushConfig_NoWrapper { write_metadata: true })),
+        },
+    }
+}
+
+test "server push isolates request headers, preserves binary data and bounds metadata" {
+    let attrs: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> = []
+    for key in ["Host","content-length","Authorization","Transfer-Encoding","X-Goog-Pubsub-Message-Id","Proxy-Authorization","Connection","Content-Type","Content-Encoding","Keep-Alive","Origin","Referer","User-Agent"] {
+        attrs.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: key.clone(), value: "spoof" })
+    }
+    let req = post(raw_post(attrs))?
+    for a in attrs { assert req.headers.get(a.key) != .Some("spoof") }
+    assert req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+    assert req.body.len() == 2
+    attrs.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: "note", value: "line\r\nInjected: yes" })
+    let injected: Option<http.ClientRequest> = try post(raw_post(attrs))
+    assert injected.is_none()
+    let big = std.text.from_utf8_slice(Vec.filled<u8>(8193, 97)) ?? fail NotFound {}
+    let oversized: Option<http.ClientRequest> = try post(raw_post([google.pubsub.v1.PubsubMessage_AttributesEntry { key: "large", value: big }]))
+    assert oversized.is_none()
+}

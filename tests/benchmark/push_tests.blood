@@ -1,0 +1,87 @@
+namespace bloopsub.tests.benchmark
+
+priv fn push_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let path = "/demo-push-${std.sys.Clock.now()}"
+    let project = "projects$path"
+    let base = bloopsub.tests.compat.callback_url()?
+    let source = "$project/topics/source"
+    let dest = "$project/topics/dead"
+    let trial: Map<str, u64> = Map.new()
+    let rejected: Vec<u64> = []
+    for topic in [source.clone(), dest.clone()] {
+        call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: topic.clone() }.encode())?
+    }
+    for name in ["wrapped", "raw", "auth", "retry500", "forwarded"] {
+        let cfg = google.pubsub.v1.PushConfig { push_endpoint: "$base$path/$name" }
+        let sub = google.pubsub.v1.Subscription {
+            name: "$project/subscriptions/$name", topic: if name == "forwarded" { dest.clone() } else { source.clone() },
+        }
+        if name == "retry500" {
+            sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: dest.clone(), max_delivery_attempts: 5 })
+        }
+        if name == "raw" { cfg.wrapper = .Some(.NoWrapper(google.pubsub.v1.PushConfig_NoWrapper { write_metadata: true })) }
+        if name == "auth" {
+            cfg.authentication_method = .Some(.OidcToken(google.pubsub.v1.PushConfig_OidcToken { service_account_email: "test@example.com", audience: "test" }))
+        }
+        if name != "wrapped" && name != "raw" { sub.push_config = .Some(cfg.clone()) }
+        call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode())?
+        if name == "wrapped" {
+            let req = google.pubsub.v1.ModifyPushConfigRequest { subscription: sub.name.clone(), push_config: .Some(cfg) }
+            let start = std.sys.Clock.now()
+            call(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_PUSH_CONFIG, req.encode())?
+            trial.insert("modify_ns", std.sys.Clock.now() - start)
+        } else if name == "raw" {
+            sub.push_config = .Some(cfg)
+            let patch = google.pubsub.v1.UpdateSubscriptionRequest {
+                subscription: .Some(sub), update_mask: .Some(google.protobuf.FieldMask { paths: ["push_config"] }),
+            }
+            let start = std.sys.Clock.now()
+            call(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, patch.encode())?
+            trial.insert("update_ns", std.sys.Clock.now() - start)
+        }
+    }
+    let payload = Vec.filled<u8>(1024, 0x61)
+    let data = std.enc.base64_str(payload, .Standard)
+    let msg = google.pubsub.v1.PubsubMessage { data: payload, attributes: [google.pubsub.v1.PubsubMessage_AttributesEntry { key: "probe", value: "push" }] }
+    let request = google.pubsub.v1.PublishRequest { topic: source, messages: [msg] }.encode()
+    let start = std.sys.Clock.now()
+    call(mut ch, google.pubsub.v1.PUBLISHER_PUBLISH, request)?
+    bloopsub.tests.compat.await_receipts(path, 9, 15_000)?
+    let records = bloopsub.tests.compat.receipts(path)?
+    assert records.len() == 9
+    for r in records {
+        let ns = r.when_ns - start
+        let headers = std.text.ascii_lower_str(r.headers)
+        if r.path == "$path/raw" {
+            assert r.status == 204 && r.body.len() == 1024 && headers.contains("probe: push")
+            assert std.bytes.of_str(r.body) == Vec.filled<u8>(1024, 0x61)
+            trial.insert("unwrapped_ns", ns)
+            continue
+        }
+        assert r.body.contains(data) && !headers.contains("authorization:")
+        if r.path == "$path/retry500" {
+            assert r.status == 500
+            rejected.push(ns)
+        } else {
+            assert r.status == 204
+            if r.path == "$path/forwarded" {
+                assert rejected.len() == 5 && r.body.contains("CloudPubSubDeadLetterSourceDeliveryCount")
+                trial.insert("forwarded_ns", ns)
+            } else if r.path == "$path/auth" { trial.insert("oidc_config_ns", ns) }
+            else { assert r.path == "$path/wrapped"; trial.insert("wrapped_ns", ns) }
+        }
+    }
+    assert trial.len() == 6
+    for i in 1..5 { trial.insert("retry_${i}_ns_raw", rejected[i] - rejected[i - 1]) }
+    trial
+}
+
+test "bench push" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("PUSH", "One gRPC publish of 1 KiB to four subscribers. One wrapped, one raw with metadata, one OIDC configuration without credentials, five HTTP 500s and one forwarded delivery. Receipt times from publish start. retry_*_ns_raw are the gaps between rejected callbacks.", { addr => push_trial(addr)? })?
+    }
+}

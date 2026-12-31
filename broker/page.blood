@@ -1,0 +1,21 @@
+namespace bloopsub.broker
+
+/// One page of `names` in Java's form: sorted, starting at `token`, at most `size` names (0 means all).
+/// The next token is the first name of the following page, as Java issues it.
+/// Bloopsub also rejects a negative size and a token that is not a `kind` name under `prefix`.
+priv fn page(names: Vec<str>, size: i32, token: str, kind: str, prefix: str) -> (Vec<str>, str) fails { bloopsub.api.wire.Status } {
+    if size < 0 { fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "negative page size" } }
+    if !token.is_empty() {
+        let scoped = token.starts_with(prefix) && (try validate(token, kind)).is_ok()
+        if !scoped { fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "invalid page token for list scope" } }
+    }
+    let sorted = names.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for name in sorted {
+        if !name.starts_with(prefix) || name < token { continue }
+        if size > 0 && out.len() == size.to_u64() { return (out, name.clone()) }
+        out.push(name.clone())
+    }
+    (out, "")
+}

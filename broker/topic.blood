@@ -1,0 +1,132 @@
+namespace bloopsub.broker
+
+/// The topic Java gives a subscription whose topic was deleted.
+pub const DELETED_TOPIC: str = "_deleted-topic_"
+
+priv fn project(name: str) fails { bloopsub.api.wire.Status } {
+    let parts = name.split("/")
+    if parts.len() != 2 || parts[0] != "projects" || parts[1].is_empty() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid [projects] name: (name=$name)" }
+    }
+}
+
+pub fn Broker.create_topic(mut b: Broker, topic: google.pubsub.v1.Topic) -> google.pubsub.v1.Topic fails { bloopsub.api.wire.Status } {
+    validate(topic.name, "topics")?
+    check_retention(topic.message_retention_duration)?
+    let span: Option<Span> = if topic.schema_settings is .Some(s) { .Some(schema_span(b, s)?) } else { .None }
+    let t = topic.clone()
+    check_topic_config(mut t)?
+    if b.topics.contains(topic.name) {
+        fail bloopsub.api.wire.Status { code: .AlreadyExists, message: "Topic already exists" }
+    }
+    reserve(mut b, t.encoded_len())?
+    set_span(mut b, topic.name, span)
+    b.topics.insert(topic.name.clone(), t.clone())
+    open_log(mut b, topic)
+    t
+}
+
+pub fn Broker.get_topic(b: Broker, name: str) -> google.pubsub.v1.Topic fails { bloopsub.api.wire.Status } {
+    validate(name, "topics")?
+    b.topics.lookup(name) ?? fail bloopsub.api.wire.Status { code: .NotFound, message: "Topic not found" }
+}
+
+pub fn Broker.list_topics(b: Broker, req: google.pubsub.v1.ListTopicsRequest) -> google.pubsub.v1.ListTopicsResponse fails { bloopsub.api.wire.Status } {
+    project(req.project)?
+    let prefix = "${req.project}/topics/"
+    let (names, next) = page(b.topics.keys_view().to_vec(), req.page_size, req.page_token, "topics", prefix)?
+    let response = google.pubsub.v1.ListTopicsResponse { next_page_token: next }
+    for name in names {
+        if b.topics.lookup(name) is .Some(t) { response.topics.push(t) }
+    }
+    response
+}
+
+/// Java checks the topic exists before the mask and revalidates the whole result.
+pub fn Broker.update_topic(mut b: Broker, req: google.pubsub.v1.UpdateTopicRequest) -> google.pubsub.v1.Topic fails { bloopsub.api.wire.Status } {
+    let patch = req.topic.clone() ?? google.pubsub.v1.Topic {}
+    validate(patch.name, "topics")?
+    let .Some(t) = b.topics.lookup(patch.name) else { fail bloopsub.api.wire.Status { code: .NotFound, message: "Topic not found." } }
+    let paths: Vec<str> = if req.update_mask is .Some(m) { m.paths.clone() } else { [] }
+    if paths.is_empty() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "The update_mask in the UpdateTopicRequest must be set, and must contain a non-empty paths list." }
+    }
+    for path in paths {
+        match path {
+            "message_retention_duration" | "schema_settings" | "schema_settings.schema" | "schema_settings.encoding"
+                | "schema_settings.first_revision_id" | "schema_settings.last_revision_id"
+                | "ingestion_data_source_settings" | "message_transforms" => continue,
+            _ => (),
+        }
+        fail bloopsub.api.wire.Status {
+            code: .InvalidArgument,
+            message: "Invalid update_mask provided in the UpdateTopicRequest: $path is not a known Topic field. Note that field paths must be of the form 'schema_settings' rather than 'schemaSetings'.",
+        }
+    }
+    let before = t.encoded_len()
+    if paths.contains("message_retention_duration") {
+        check_retention(patch.message_retention_duration)?
+        t.message_retention_duration = .Some(patch.message_retention_duration.clone() ?? google.protobuf.Duration { seconds: 2_678_400 })
+    }
+    if paths.contains("schema_settings") { t.schema_settings = patch.schema_settings.clone() }
+    let given = patch.schema_settings.clone() ?? google.pubsub.v1.SchemaSettings {}
+    let s = t.schema_settings.clone() ?? google.pubsub.v1.SchemaSettings {}
+    let touched = false
+    for path in paths {
+        match path {
+            "schema_settings.schema" => s.schema = given.schema.clone(),
+            "schema_settings.encoding" => s.encoding = given.encoding,
+            "schema_settings.first_revision_id" => s.first_revision_id = given.first_revision_id.clone(),
+            "schema_settings.last_revision_id" => s.last_revision_id = given.last_revision_id.clone(),
+            _ => continue,
+        }
+        touched = true
+    }
+    if touched { t.schema_settings = .Some(s) }
+    if paths.contains("ingestion_data_source_settings") { t.ingestion_data_source_settings = patch.ingestion_data_source_settings.clone() }
+    if paths.contains("message_transforms") { t.message_transforms = patch.message_transforms.clone() }
+    let span: Option<Span> = if t.schema_settings is .Some(v) { .Some(schema_span(b, v)?) } else { .None }
+    check_topic_config(mut t)?
+    let after = t.encoded_len()
+    if after > before { reserve(mut b, after - before)? } else { release(mut b, before - after) }
+    set_span(mut b, t.name, span)
+    b.forward_left = b.held.len()
+    b.topics.insert(t.name.clone(), t.clone())
+    t
+}
+
+/// Removes the topic and points its subscriptions at `DELETED_TOPIC`, so a recreated topic starts with none.
+pub fn Broker.delete_topic(mut b: Broker, name: str) fails { bloopsub.api.wire.Status } {
+    validate(name, "topics")?
+    let topic = b.topics.remove(name) ?? fail bloopsub.api.wire.Status { code: .NotFound, message: "Topic not found" }
+    release(mut b, topic.encoded_len())
+    set_span(mut b, name, .None)
+    if b.logs.remove(name) is .Some(log) { drop_shares(mut b, log.ids) }
+    let attached: Vec<str> = []
+    for sub in b.subs.keys_view() {
+        if b.subs.get_view(sub) is .Some(s) {
+            if s.topic == name { attached.push(sub.clone()) }
+        }
+    }
+    for sub in attached {
+        let .Some(s) = b.subs.lookup(sub) else { continue }
+        let before = s.encoded_len()
+        s.topic = DELETED_TOPIC
+        release(mut b, before - s.encoded_len())
+        b.subs.insert(sub.clone(), move s)
+    }
+}
+
+/// Subscriptions from any project attached to the topic; an absent topic has none.
+pub fn Broker.list_topic_subscriptions(b: Broker, req: google.pubsub.v1.ListTopicSubscriptionsRequest)
+    -> google.pubsub.v1.ListTopicSubscriptionsResponse fails { bloopsub.api.wire.Status } {
+    validate(req.topic, "topics")?
+    let attached: Vec<str> = []
+    for sub in b.subs.keys_view() {
+        if b.subs.get_view(sub) is .Some(s) {
+            if s.topic == req.topic && !s.detached { attached.push(sub.clone()) }
+        }
+    }
+    let (subscriptions, next) = page(attached, req.page_size, req.page_token, "subscriptions", "projects/")?
+    google.pubsub.v1.ListTopicSubscriptionsResponse { subscriptions, next_page_token: next }
+}

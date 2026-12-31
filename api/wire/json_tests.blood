@@ -1,0 +1,140 @@
+namespace bloopsub.api.wire
+
+// 2026-12-30T00:00:00Z
+priv const DAY: i64 = 1798588800
+
+test "json java layout empty message" {
+    let j = JavaJson.new()
+    j.begin_object()
+    j.end_object()
+    assert JavaJson.finish(move j) == "{\n}"
+}
+
+test "json java layout matches captured list" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("tests/compat/testdata/java/list-topics.json")?
+        let j = JavaJson.new()
+        j.begin_object()
+        j.key("topics")
+        j.begin_array()
+        j.begin_object()
+        j.key("name")
+        j.string("projects/demo-golden/topics/dlq")
+        j.end_object()
+        j.begin_object()
+        j.key("name")
+        j.string("projects/demo-golden/topics/events")
+        j.key("labels")
+        j.begin_object()
+        j.key("env")
+        j.string("test")
+        j.key("team")
+        j.string("core")
+        j.end_object()
+        j.end_object()
+        j.end_array()
+        j.end_object()
+        // Java ends every success body with a newline after the JSON layout.
+        assert "${JavaJson.finish(move j)}\n" == golden
+    }
+}
+
+test "json java layout nests empty objects and inline scalars" {
+    let j = JavaJson.new()
+    j.begin_object()
+    j.key("pushConfig")
+    j.begin_object()
+    j.end_object()
+    j.key("ackDeadlineSeconds")
+    j.int32(20)
+    j.key("messageIds")
+    j.begin_array()
+    j.string("1")
+    j.string("2")
+    j.end_array()
+    j.key("size")
+    j.int64(-7)
+    j.key("on")
+    j.boolean(true)
+    j.end_object()
+    assert JavaJson.finish(move j) == "{\n  \"pushConfig\": {\n  },\n  \"ackDeadlineSeconds\": 20,\n  \"messageIds\": [\"1\", \"2\"],\n  \"size\": \"-7\",\n  \"on\": true\n}"
+}
+
+test "json duration text and parse" {
+    assert duration_text(600, 0)? == "600s"
+    assert duration_text(1, 500000000)? == "1.500s"
+    assert duration_text(0, 1)? == "0.000000001s"
+    assert duration_text(1, 120000)? == "1.000120s"
+    assert duration_text(-1, -500000000)? == "-1.500s"
+    assert parse_duration("600s")? == (600, 0)
+    assert parse_duration("1.5s")? == (1, 500000000)
+    assert parse_duration("-1.500s")? == (-1, -500000000)
+    assert parse_duration("0.000000001s")? == (0, 1)
+    for bad in ["1.5", "s", "1.0000000001s", "1.-5s", ""] {
+        let r = try parse_duration(bad)
+        assert r.is_err()
+    }
+}
+
+test "json timestamp text and parse" {
+    assert timestamp_text(DAY, 0)? == "2026-12-30T00:00:00Z"
+    assert timestamp_text(DAY, 123000000)? == "2026-12-30T00:00:00.123Z"
+    assert timestamp_text(DAY, 123400000)? == "2026-12-30T00:00:00.123400Z"
+    assert parse_timestamp("2026-12-30T00:00:00Z")? == (DAY, 0)
+    assert parse_timestamp("2026-12-30T00:00:00.123Z")? == (DAY, 123000000)
+    assert parse_timestamp("2026-12-30T07:00:00+07:00")? == (DAY, 0)
+    let r = try parse_timestamp("yesterday")
+    assert r.is_err()
+}
+
+test "json field mask camel round trip" {
+    assert lower_camel("message_retention_duration") == "messageRetentionDuration"
+    assert field_mask_text(["message_retention_duration", "labels"]) == "messageRetentionDuration,labels"
+    assert parse_field_mask("messageRetentionDuration,labels")? == ["message_retention_duration", "labels"]
+    assert parse_field_mask("retry_policy,retry_policy.minimum_backoff")? == ["retry_policy", "retry_policy.minimum_backoff"]
+    assert parse_field_mask("")?.is_empty()
+}
+
+test "json rejects invalid duration and timestamp ranges" {
+    for input in ["315576000001s", "-315576000001s", "9223372036854775808s"] {
+        assert (try parse_duration(input)).is_err()
+    }
+    assert parse_duration("315576000000s")? == (315576000000, 0)
+    let r = Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let bad = google.protobuf.Duration { seconds: 1, nanos: -1 }
+    assert (r.to_json("google.protobuf.Duration", bad.encode()) ?? "") == ""
+    let huge = google.protobuf.Duration { seconds: std.i64.MIN }
+    assert (r.to_json("google.protobuf.Duration", huge.encode()) ?? "") == ""
+    let stamp = google.protobuf.Timestamp { seconds: 253402300800 }
+    assert (r.to_json("google.protobuf.Timestamp", stamp.encode()) ?? "") == ""
+    let negative = google.protobuf.Timestamp { nanos: -1 }
+    assert (r.to_json("google.protobuf.Timestamp", negative.encode()) ?? "") == ""
+    assert (try parse_timestamp("0001-01-01T00:00:00+01:00")).is_err()
+}
+
+test "json accepts only known fieldless messages" {
+    let r = Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    for name in ["google.protobuf.Empty", "google.pubsub.v1.PushConfig.PubsubWrapper"] {
+        let bin = r.from_json(name, "{}")?
+        assert bin.is_empty()
+        assert r.to_json(name, bin)? == "{\n}\n"
+        assert (try r.from_json(name, "{\"unknown\":true}")).is_err()
+    }
+    assert (try r.from_json("missing.Type", "{}")).is_err()
+}
+
+test "json accepts single-quoted strings like Java" {
+    let r = Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let t = "google.pubsub.v1.Topic"
+    let want = r.from_json(t, "{\"labels\":{\"a\":\"say \\\"hi\\\"\",\"b\":\"it's\",\"c\":\"it's\",\"d\":\"v\"}}")?
+    assert r.from_json(t, "{'labels':{'a':'say \"hi\"','b':'it\\'s','c':\"it's\",'d':\"v\"}}")? == want
+    assert r.from_json(t, "{\"labels\":{\"c\":\"it\\'s\"}}")? == r.from_json(t, "{\"labels\":{\"c\":\"it's\"}}")?
+    assert (try r.from_json(t, "{'labels':{'a':'open}}")).is_err()
+}
+
+test "json writes fields in field number order like Java" {
+    let r = Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let t = "google.pubsub.v1.Subscription"
+    let out = r.to_json(t, r.from_json(t, "{'bigqueryConfig':{'table':'t'},'ackDeadlineSeconds':10}")?)?
+    assert out == "{\n  \"ackDeadlineSeconds\": 10,\n  \"bigqueryConfig\": {\n    \"table\": \"t\"\n  }\n}\n"
+}

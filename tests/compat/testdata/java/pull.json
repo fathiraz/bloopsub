@@ -1,0 +1,14 @@
+{
+  "receivedMessages": [{
+    "ackId": "projects/demo-golden/subscriptions/workers:1",
+    "message": {
+      "data": "aGk=",
+      "attributes": {
+        "k": "<a&b='c'>"
+      },
+      "messageId": "1",
+      "publishTime": "2026-12-30T20:52:24.898Z"
+    },
+    "deliveryAttempt": 1
+  }]
+}

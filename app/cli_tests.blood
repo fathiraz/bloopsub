@@ -1,0 +1,90 @@
+namespace bloopsub.app.cli
+
+/// What `args` prints, `start <addr>` for a start command, or `usage: <message>`.
+priv fn outcome(args: [str]) -> str {
+    let command = parse(args) catch {
+        Usage { message } => return "usage: $message",
+    }
+    match command {
+        .Output { text } => text,
+        .Start { addr } => "start ${addr.text()}",
+    }
+}
+
+/// The usage message `args` fails with, or `""` when they parse.
+priv fn refusal(args: [str]) -> str {
+    let _ = parse(args) catch {
+        Usage { message } => return message,
+    }
+    ""
+}
+
+test "cli env-init prints shell assignment" {
+    assert outcome(["env-init"]) == "export PUBSUB_EMULATOR_HOST=127.0.0.1:8085\n"
+    assert outcome(["env-init", "--host-port=[::1]:8085"]) == "export PUBSUB_EMULATOR_HOST='[::1]:8085'\n"
+    assert outcome(["env-init", "--shell=powershell"]) == "$$env:PUBSUB_EMULATOR_HOST = '127.0.0.1:8085'\n"
+    assert outcome(["env-init", "--host-port=local.example:9000"]) == "export PUBSUB_EMULATOR_HOST=local.example:9000\n"
+    assert outcome(["env-init", "--host-port=localhost:08085"]) == "export PUBSUB_EMULATOR_HOST=localhost:8085\n"
+    assert outcome(["env-init", "--host-port", "127.0.0.2:9000"]) == "export PUBSUB_EMULATOR_HOST=127.0.0.2:9000\n"
+}
+
+test "cli env-init rejects unsafe endpoints" {
+    let bad: Vec<str> = [
+        "--host-port=0.0.0.0:8085", "--host-port=[::]:8085", "--host-port=[::ffff:0.0.0.0]:8085",
+        "--host-port=x;echo bad:8085", r"--host-port=x'$(id):8085", "--host-port=host\n:8085",
+        "--host-port=localhost", "--host-port=localhost:65536", "--host-port=localhost:+80",
+        "--host-port=localhost:0", "--host-port=:8085", "--shell=unknown",
+        "--host-port=0:8085", "--host-port=0.0:8085", "--host-port=000.000.000.000:8085", "--host-port=0x0:8085",
+    ]
+    for arg in bad {
+        let message = refusal(["env-init", arg.clone()])
+        if message.is_empty() { let _ = dbg(arg.clone()) }
+        assert !message.is_empty()
+    }
+}
+
+test "cli usage errors name the problem" {
+    assert refusal(["start", "--unknown"]).contains("unknown")
+    assert refusal(["start", "--data-dir=/tmp"]).contains("unsupported")
+    assert refusal(["start", "--data-dir"]).contains("unsupported")
+    assert refusal(["start", "--help", "--unknown"]).contains("unknown")
+    assert refusal(["start", "--help", "--data-dir=/tmp"]).contains("unsupported")
+    assert refusal(["env-init", "unexpected"]).contains("unexpected")
+    assert refusal(["missing"]).contains("unknown command")
+    assert refusal(["--version", "unexpected"]).contains("unexpected")
+    assert refusal(["env-init", "--help", "extra"]).contains("unexpected")
+    assert refusal(["start", "--shell=powershell"]).contains("shell")
+    assert refusal(["env-init", "--project=demo"]).contains("project")
+    assert refusal(["start", "--version"]).contains("version")
+    assert refusal(["--version", "env-init"]).contains("unexpected")
+    assert refusal(["--shell=powershell", "env-init"]).contains("--shell")
+    assert refusal(["__complete", "env-init", ""]).contains("unknown command")
+    assert refusal(["", "help"]).contains("unknown command")
+    assert refusal(["env-init", "-test.unknown"]).contains("-test.unknown")
+    assert refusal(["env-init", "--help", "-test.unknown"]).contains("-test.unknown")
+    assert refusal(["env-init", "-htest.unknown"]).contains("-htest.unknown")
+    assert refusal(["env-init", "--", "-test.unknown"]).contains("unexpected argument")
+    assert refusal(["env-init", "--shell", "-test.unknown"]).contains("--shell must be")
+    assert refusal(["completion"]).contains("unknown command")
+    assert refusal(["start", "--host-port=:8085"]).contains("--host-port")
+    assert refusal(["start", "--host-port"]).contains("--host-port")
+}
+
+test "cli help and version" {
+    let root = "Usage: bloopsub <command> [options]\n  start     Start the local server (GET /healthz for readiness)\n  env-init  Print a shell assignment for PUBSUB_EMULATOR_HOST\n  --help     Show usage\n  --version  Show version\n"
+    assert outcome([]) == root
+    assert outcome(["--help"]) == root
+    let start = outcome(["start", "--help"])
+    assert start.contains("--host-port") && start.contains("--project")
+    let env = outcome(["env-init", "--help"])
+    assert env.contains("--host-port") && env.contains("--shell") && env.contains("explicit")
+    assert outcome(["--version"]) == "bloopsub (devel)\n"
+}
+
+test "cli start binds loopback by default" {
+    assert outcome(["start"]) == "start 127.0.0.1:8085"
+    assert outcome(["start", "--host-port=:0"]) == "start 127.0.0.1:0"
+    assert outcome(["start", "--host-port=localhost:0"]) == "start 127.0.0.1:0"
+    assert outcome(["start", "--host-port=0.0.0.0:0"]) == "start 0.0.0.0:0"
+    assert outcome(["start", "--host-port=[::1]:0", "--project=demo"]) == "start [::1]:0"
+}

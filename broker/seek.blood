@@ -1,0 +1,149 @@
+namespace bloopsub.broker
+
+/// Java accepts 10 minutes to 31 days for topics and subscriptions alike.
+priv fn check_retention(d: Option<google.protobuf.Duration>) fails { bloopsub.api.wire.Status } {
+    let .Some(v) = d else { return }
+    if (try bloopsub.api.wire.duration_text(v.seconds, v.nanos)).is_err() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "invalid message_retention_duration" }
+    }
+    if v.seconds < 600 || v.seconds > 2_678_400 || (v.seconds == 2_678_400 && v.nanos > 0) {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "message_retention_duration out of bounds" }
+    }
+}
+
+priv fn accepts(b: Broker, sub: str, id: u64) -> bool {
+    let .Some(f) = b.filters.get_view(sub) else { return true }
+    if b.messages.get_view(id) is .Some(item) { f.matches(item.message.attributes) } else { false }
+}
+
+priv fn retains(b: Broker, sub: str) -> bool {
+    let .Some(h) = b.history.get_view(sub) else { return false }
+    if h.topic_retains { return true }
+    if b.subs.get_view(sub) is .Some(s) { s.retain_acked_messages } else { false }
+}
+
+/// Settles one share of a subscription, keeping it when acknowledgements are retained.
+priv fn settle_share(mut b: Broker, sub: str, id: u64) {
+    if !retains(b, sub) {
+        drop_reference(mut b, id)
+        return
+    }
+    let .Some(h) = b.history.remove(sub) else { return }
+    let _ = h.retained.insert(id)
+    b.history.insert(sub.clone(), move h)
+}
+
+/// Drops every delivery, lease, retry and attempt count of a subscription.
+priv fn clear_backlog(mut b: Broker, name: str, generation: u64) {
+    let _ = b.push_ready.remove(name)
+    let _ = b.pushing.remove(name)
+    if b.sub_leases.remove(name) is .Some(active) {
+        for seq in active.items_view().to_vec() {
+            if detach_lease(mut b, seq, true) is .Some(lease) { drop_reference(mut b, lease.msg_id) }
+        }
+    }
+    ordering_clear_sub(mut b, generation)
+    retry_clear_sub(mut b, name, generation)
+    let q = b.queues.remove(name) ?? std.VecDeque.new()
+    while !q.is_empty() {
+        let .Some(id) = q.pop_front() else { break }
+        drop_reference(mut b, id)
+    }
+}
+
+priv fn fill_queue(mut b: Broker, name: str, ids: [u64]) {
+    let q: std.VecDeque<u64> = std.VecDeque.new()
+    for id in ids { q.push_back(id) }
+    b.queues.insert(name.clone(), move q)
+}
+
+/// Holds a share across `clear_backlog`, which drops the one it replaces.
+priv fn lend_share(mut b: Broker, id: u64) {
+    let .Some(item) = b.messages.remove(id) else { return }
+    item.remaining += 1
+    b.messages.insert(id, move item)
+}
+
+pub fn Broker.seek(mut b: Broker, req: google.pubsub.v1.SeekRequest) needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    require_subscription(b, req.subscription)?
+    let _ = b.expire(std.sys.Clock.now())
+    let name = req.subscription
+    let s = b.get_subscription(name)?
+    attached(b, name, "Subscription is detached.")?
+    let .Some(h) = b.history.lookup(name) else { return }
+    let current = backlog(b, name)
+    let generation = b.generations.lookup(name) ?? 0
+    let held = held_ids(b, generation)
+    let next: Vec<u64> = []
+    match req.target {
+        .Some(.Time(t)) => {
+            if (try bloopsub.api.wire.timestamp_text(t.seconds, t.nanos)).is_err() {
+                fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "An invalid time was specified in the SeekRequest. See definition of Timestamp." }
+            }
+            if s.enable_message_ordering { fail bloopsub.api.wire.Status { code: .Unimplemented, message: "Unimplemented" } }
+            for id in current {
+                if !stamp_before(published(b, id), t) { next.push(id) }
+            }
+            for id in h.retained.items_view() {
+                if !stamp_before(published(b, id), t) { next.push(id) }
+            }
+        },
+        .Some(.Snapshot(target)) if !target.is_empty() => {
+            let config = b.get_snapshot(target)?
+            if config.topic != s.topic {
+                fail bloopsub.api.wire.Status { code: .FailedPrecondition, message: "The subscription's topic ${s.topic} is different from that of the snapshot ${config.topic}; they must match in order for Seek work. Note that if a topic is deleted and then re-created with the same name, it is considered a distinct topic for these purposes." }
+            }
+            if !stamp_before(wall_stamp(), config.expire_time ?? google.protobuf.Timestamp {}) {
+                fail bloopsub.api.wire.Status { code: .FailedPrecondition, message: "The operation could not be completed because the required source subscription's backlog is too old." }
+            }
+            let .Some(saved) = b.snapshots.lookup(target) else { return }
+            if s.enable_message_ordering && !saved.ordered {
+                fail bloopsub.api.wire.Status { code: .FailedPrecondition, message: "Subscriptions with ordering keys enabled cannot be seeked to snapshots of subscriptions without ordering keys enabled, as it may cause out-of-order redelivery." }
+            }
+            let candidates = saved.ids.clone()
+            if b.logs.get_view(s.topic) is .Some(log) {
+                for id in log.ids {
+                    if id > saved.mark { candidates.push(id) }
+                }
+            }
+            for id in candidates {
+                if id > h.since && !held.contains(id) && accepts(b, name, id) { next.push(id) }
+            }
+        },
+        _ => fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "No target was specified in the SeekRequest. Must specify either a time or a snapshot" },
+    }
+    next.sort()
+    if s.push_config is .Some(cfg) {
+        for id in next {
+            if b.messages.get_view(id) is .Some(item) { check_push_size(cfg, name, item.message)? }
+        }
+    }
+    // A share the subscription already owns is reused, so only new ones can cost budget.
+    let owned: std.Set<u64> = std.Set.new()
+    for id in current { let _ = owned.insert(id) }
+    let fresh: Vec<u64> = []
+    for id in next {
+        if !owned.contains(id) && !h.retained.contains(id) { fresh.push(id) }
+    }
+    reserve(mut b, share_cost(b, fresh))?
+    let kept: std.Set<u64> = std.Set.new()
+    for id in next {
+        let _ = kept.insert(id)
+        if owned.contains(id) || h.retained.contains(id) { lend_share(mut b, id) }
+        if h.retained.remove(id) { drop_reference(mut b, id) }
+    }
+    // Java retains every message of a topic-retained subscription, however it was acknowledged.
+    if h.topic_retains {
+        for id in current {
+            if !kept.contains(id) {
+                lend_share(mut b, id)
+                let _ = h.retained.insert(id)
+            }
+        }
+    }
+    add_shares(mut b, fresh)
+    b.history.insert(name.clone(), move h)
+    clear_backlog(mut b, name, generation)
+    fill_queue(mut b, name, next)
+    mark_ready(mut b, name)
+}

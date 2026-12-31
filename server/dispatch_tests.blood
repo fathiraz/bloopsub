@@ -1,0 +1,34 @@
+namespace bloopsub.server
+
+test "dispatch grpc needs h2 media and post" {
+    let path = "/google.pubsub.v1.Publisher/Publish"
+    assert classify(true, false, "POST", path, .Some("application/grpc+proto")) == .Grpc
+    assert classify(true, false, "POST", path, .Some("application/grpc")) == .Grpc
+    assert classify(true, false, "POST", path, .Some("application/grpc; charset=utf-8")) == .Grpc
+    assert classify(true, false, "GET", path, .Some("application/grpc")) == .MethodNotAllowed { allow: "POST" }
+    assert classify(false, false, "POST", path, .Some("application/grpc")) == .NotFound
+    assert classify(true, false, "POST", path, .Some("application/grpcx")) == .NotFound
+}
+
+test "dispatch rest needs v1 path and json" {
+    let path = "/v1/projects/p/topics/t:publish"
+    assert classify(false, false, "POST", path, .None) == .Rest
+    assert classify(false, false, "POST", path, .Some("application/json; charset=utf-8")) == .Rest
+    assert classify(false, false, "POST", path, .Some("Application/JSON")) == .Rest
+    assert classify(true, false, "POST", path, .Some("application/json")) == .Rest
+    assert classify(false, false, "POST", path, .Some("text/plain")) == .NotFound
+    assert classify(false, true, "POST", path, .None) == .NotFound
+    assert classify(false, false, "GET", "/v2/projects/p/topics", .None) == .NotFound
+    assert classify(false, false, "GET", "/nope", .None) == .NotFound
+}
+
+test "dispatch health is exact" {
+    assert classify(false, false, "GET", "/healthz", .None) == .Health
+    assert classify(false, false, "HEAD", "/healthz", .None) == .Health
+    assert classify(true, false, "GET", "/healthz", .None) == .Health
+    assert classify(false, true, "GET", "/healthz", .None) == .Health
+    assert classify(false, false, "POST", "/healthz", .None) == .MethodNotAllowed { allow: "GET, HEAD" }
+    assert classify(false, false, "GET", "/healthz/", .None) == .NotFound
+    assert classify(false, false, "GET", "//healthz", .None) == .NotFound
+    assert classify(false, false, "GET", "/h%65althz", .None) == .NotFound
+}

@@ -1,0 +1,81 @@
+namespace bloopsub.tests.benchmark
+
+priv fn delivery_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, NotFound } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("del")
+    let topic = "$project/topics/delivery"
+    let s_pull = "$project/subscriptions/pull-sub"
+    let s_stream = "$project/subscriptions/stream-sub"
+    let s_rec = "$project/subscriptions/rec-sub"
+    let out: Map<str, u64> = Map.new()
+    make_topic(mut ch, topic)?
+    make_sub(mut ch, s_pull, topic)?
+    let t_pull = std.sys.Clock.now()
+    let want_pull = publish_thousand(mut ch, topic)?
+    drain(mut ch, s_pull, want_pull)?
+    out.insert("unary_rate", per_second(TOTAL, std.sys.Clock.now() - t_pull))
+    drop_sub(mut ch, s_pull)?
+
+    make_sub(mut ch, s_stream, topic)?
+    let t_stream = std.sys.Clock.now()
+    let want_stream = publish_thousand(mut ch, topic)?
+    let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(30000), .Open)?
+    ch.send(tx, google.pubsub.v1.StreamingPullRequest { subscription: s_stream.clone(), stream_ack_deadline_seconds: 60 }.encode())?
+    let seen: std.Set<str> = std.Set.new()
+    while seen.len() < TOTAL {
+        let data = ch.recv(rx)? ?? fail NotFound {}
+        let msgs = google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages
+        if msgs.is_empty() { continue }
+        let acks = Vec.with_capacity<str>(msgs.len())
+        for rm in msgs {
+            let id = (rm.message ?? fail NotFound {}).message_id.clone()
+            assert want_stream.contains(id) && seen.insert(id)
+            acks.push(rm.ack_id.clone())
+        }
+        ch.send(tx, google.pubsub.v1.StreamingPullRequest { ack_ids: acks }.encode())?
+    }
+    ch.half_close(tx)?
+    let _ = ch.recv(rx)?
+    ch.release(rx)
+    out.insert("stream_rate", per_second(TOTAL, std.sys.Clock.now() - t_stream))
+    drop_sub(mut ch, s_stream)?
+
+    make_sub(mut ch, s_rec, topic)?
+    let one = make_batch(1)
+    let cycles: Vec<u64> = []
+    let pulls: Vec<u64> = []
+    let nacks: Vec<u64> = []
+    let acks: Vec<u64> = []
+    for _ in 0..BATCH {
+        let t0 = std.sys.Clock.now()
+        let ids = publish_ids(mut ch, topic, one, 1)?
+        let t1 = std.sys.Clock.now()
+        let first = pull(mut ch, s_rec, 1)?
+        pulls.push(std.sys.Clock.now() - t1)
+        assert first.len() == 1
+        let nack = google.pubsub.v1.ModifyAckDeadlineRequest { subscription: s_rec.clone(), ack_ids: [first[0].ack_id.clone()], ack_deadline_seconds: 0 }.encode()
+        nacks.push(timed(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE, nack)?)
+        let again = pull(mut ch, s_rec, 1)?
+        assert again.len() == 1
+        assert ids.contains((again[0].message ?? fail NotFound {}).message_id) && again[0].ack_id != first[0].ack_id
+        let done = google.pubsub.v1.AcknowledgeRequest { subscription: s_rec.clone(), ack_ids: [again[0].ack_id.clone()] }.encode()
+        acks.push(timed(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, done)?)
+        cycles.push(std.sys.Clock.now() - t0)
+    }
+    percentiles(mut out, "recovery", cycles)?
+    out.insert("pull_ns", rank(pulls, 50)?)
+    out.insert("modack_ns", rank(nacks, 50)?)
+    out.insert("ack_ns", rank(acks, 50)?)
+    drop_sub(mut ch, s_rec)?
+    drop_topic(mut ch, topic)?
+    out
+}
+
+test "bench delivery" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("DELIVERY", "*_rate is messages per second for publishing, draining and acknowledging 1,000 x 1 KiB in batches of 100. *_ns come from 100 single-message publish, pull, nack, redeliver and ack cycles.", { addr => delivery_trial(addr)? })?
+    }
+}

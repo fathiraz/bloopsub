@@ -1,0 +1,153 @@
+namespace bloopsub.broker
+
+test "broker page token is scoped and survives deletion" {
+    let b = Broker.new()
+    let ids: Vec<str> = ["alpha", "bravo", "delta"]
+    for id in ids { let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/proj-a/topics/$id" })? }
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/proj-b/topics/other" })?
+    let first = b.list_topics(google.pubsub.v1.ListTopicsRequest { project: "projects/proj-a", page_size: 1 })?
+    assert first.topics.len() == 1 && first.topics[0].name == "projects/proj-a/topics/alpha"
+    assert first.next_page_token == "projects/proj-a/topics/bravo"
+    let foreign = try b.list_topics(google.pubsub.v1.ListTopicsRequest { project: "projects/proj-b", page_token: first.next_page_token.clone() })
+    if foreign is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+    let attached = try b.list_topic_subscriptions(google.pubsub.v1.ListTopicSubscriptionsRequest {
+        topic: "projects/proj-a/topics/alpha", page_token: first.next_page_token.clone(),
+    })
+    if attached is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+    let negative = try b.list_topics(google.pubsub.v1.ListTopicsRequest { project: "projects/proj-a", page_size: -1 })
+    if negative is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+    b.delete_topic("projects/proj-a/topics/bravo")?
+    let next = b.list_topics(google.pubsub.v1.ListTopicsRequest {
+        project: "projects/proj-a", page_size: 1, page_token: first.next_page_token.clone(),
+    })?
+    assert next.topics.len() == 1 && next.topics[0].name == "projects/proj-a/topics/delta"
+    assert next.next_page_token.is_empty()
+}
+
+test "broker topic delete releases budget" {
+    let b = Broker.new()
+    let baseline = b.used
+    let labels: Vec<google.pubsub.v1.Topic_LabelsEntry> = [google.pubsub.v1.Topic_LabelsEntry { key: "env", value: "test" }]
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/proj-a/topics/alpha", labels })?
+    assert b.used > baseline
+    b.delete_topic("projects/proj-a/topics/alpha")?
+    assert b.used == baseline
+    let missing = try b.delete_topic("projects/proj-a/topics/alpha")
+    if missing is .Err(e) { assert e.code == .NotFound } else { assert false }
+}
+
+priv const ALPHA: str = "projects/proj-a/topics/alpha"
+priv const READER: str = "projects/proj-a/subscriptions/reader"
+
+priv fn publish_text(mut b: Broker, topic: str, text: str) fails { bloopsub.api.wire.Status } {
+    let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(text) }
+    provide { std.sys.Clock.Fixed } { let _ = b.publish(google.pubsub.v1.PublishRequest { topic: ALPHA, messages: [msg] })? }
+}
+
+priv fn pull_ready(mut b: Broker, sub: str) -> Vec<google.pubsub.v1.ReceivedMessage> fails { bloopsub.api.wire.Status, NotFound } {
+    let outcome = provide { std.sys.Clock.Fixed } {
+        b.pull(google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 10, return_immediately: true })?
+    }
+    let .Ready(resp) = outcome else { fail NotFound {} }
+    resp.received_messages.clone()
+}
+
+priv fn generation_of(ack_id: str) -> str {
+    ack_id[0..(ack_id.find("-") ?? ack_id.len())].clone()
+}
+
+test "broker subscription generations are distinct" {
+    let b = Broker.new()
+    let sub = google.pubsub.v1.Subscription { name: "projects/proj-a/subscriptions/reader", topic: ALPHA }
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let _ = b.create_subscription(sub)?
+    publish_text(mut b, ALPHA, "m1")?
+    let first = pull_ready(mut b, sub.name)?
+    assert first.len() == 1
+    b.delete_subscription(sub.name)?
+    let _ = b.create_subscription(sub)?
+    publish_text(mut b, ALPHA, "m2")?
+    let second = pull_ready(mut b, sub.name)?
+    assert second.len() == 1 && (second[0].message ?? fail NotFound {}).data == std.bytes.of_str("m2")
+    assert generation_of(first[0].ack_id) != generation_of(second[0].ack_id)
+    let fresh = Broker.new()
+    let _ = fresh.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let _ = fresh.create_subscription(google.pubsub.v1.Subscription { name: "projects/proj-a/subscriptions/sub-2", topic: ALPHA })?
+    let generated = fresh.create_subscription(google.pubsub.v1.Subscription { topic: ALPHA })?
+    assert generated.name == "projects/proj-a/subscriptions/sub-3"
+}
+
+test "broker subscription ack deadline is strict" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let deadlines: Vec<i32> = [-1, 5, 9, 601]
+    for deadline in deadlines {
+        let r = try b.create_subscription(google.pubsub.v1.Subscription { name: "projects/proj-a/subscriptions/bounds", topic: ALPHA, ack_deadline_seconds: deadline })
+        if r is .Err(e) { assert e.code == .InvalidArgument && e.message == "ack_deadline_secs out of bounds" } else { assert false }
+    }
+    let edge = b.create_subscription(google.pubsub.v1.Subscription { name: "projects/proj-a/subscriptions/bounds", topic: ALPHA, ack_deadline_seconds: 600 })?
+    assert edge.ack_deadline_seconds == 600
+}
+
+test "broker delete subscription completes parked pull" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let names: Vec<str> = ["projects/proj-a/subscriptions/first", "projects/proj-a/subscriptions/second"]
+    for name in names { let _ = b.create_subscription(google.pubsub.v1.Subscription { name: name.clone(), topic: ALPHA })? }
+    let .Parked(id) = provide { std.sys.Clock.Fixed } { b.pull(google.pubsub.v1.PullRequest { subscription: names[0].clone(), max_messages: 1 })? } else { fail NotFound {} }
+    b.delete_subscription(names[0])?
+    assert b.take_ready().contains(id)
+    let gone = provide { std.sys.Clock.Fixed } { try b.resume_pull(id) }
+    if gone is .Err(e) { assert e.code == .NotFound } else { assert false }
+    assert b.waiter_count() == 0
+    let .Parked(other) = provide { std.sys.Clock.Fixed } { b.pull(google.pubsub.v1.PullRequest { subscription: names[1].clone(), max_messages: 1 })? } else { fail NotFound {} }
+    b.delete_topic(ALPHA)?
+    assert b.waiter_count() == 1
+    b.close_waiter(other)
+    assert b.waiter_count() == 0
+}
+
+test "broker metadata budget returns to baseline" {
+    let b = Broker.new()
+    let baseline = b.used
+    for _ in 0..200 {
+        let labels: Vec<google.pubsub.v1.Topic_LabelsEntry> = [google.pubsub.v1.Topic_LabelsEntry { key: "env", value: "test" }]
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA, labels })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: READER, topic: ALPHA })?
+        publish_text(mut b, ALPHA, "payload")?
+        b.delete_subscription(READER)?
+        b.delete_topic(ALPHA)?
+    }
+    assert b.used == baseline
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let created = b.create_subscription(google.pubsub.v1.Subscription { name: READER, topic: ALPHA })?
+    let before = b.used
+    let req = google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: READER, ack_deadline_seconds: 600 }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds"] }),
+    }
+    let updated = b.update_subscription(req)?
+    assert updated.ack_deadline_seconds == 600
+    assert b.used - before == updated.encoded_len() - created.encoded_len()
+}
+
+test "broker parked waiters do not cross subscription generations" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: ALPHA })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: READER, topic: ALPHA })?
+    let .Parked(pull) = provide { std.sys.Clock.Fixed } { b.pull(google.pubsub.v1.PullRequest { subscription: READER, max_messages: 1 })? } else { fail NotFound {} }
+    let stream = provide { std.sys.Clock.Fixed } {
+        b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: READER, stream_ack_deadline_seconds: 10 })?
+    }
+    b.delete_subscription(READER)?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: READER, topic: ALPHA })?
+    publish_text(mut b, ALPHA, "new")?
+    let _ = b.take_ready()
+    let stale = provide { std.sys.Clock.Fixed } { try b.resume_pull(pull) }
+    if stale is .Err(e) { assert e.code == .NotFound } else { assert false }
+    let stale_stream = provide { std.sys.Clock.Fixed } { try b.next_stream(stream) }
+    if stale_stream is .Err(e) { assert e.code == .NotFound } else { assert false }
+    assert b.waiter_count() == 0
+    let fresh = pull_ready(mut b, READER)?
+    assert fresh.len() == 1 && (fresh[0].message ?? fail NotFound {}).data == std.bytes.of_str("new")
+}

@@ -1,0 +1,12 @@
+namespace bloopsub.api.wire
+
+/// One `google.api.http` binding from the pinned Pub/Sub contract.
+/// `verb` is GET, POST, PUT, PATCH or DELETE; `body` is "", "*" or a field name.
+@derive(Eq, Show)
+pub struct Route {
+    pub service: str
+    pub rpc: str
+    pub verb: str
+    pub template: str
+    pub body: str
+}

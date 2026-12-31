@@ -1,0 +1,50 @@
+namespace bloopsub.tests.benchmark
+
+test "runner selects every suite or the named ones" {
+    assert select([])?.len() == SUITES.len()
+    assert select(["finite", "net"])? == ["net", "finite"]
+    assert (try select(["nope"])).is_err()
+    assert (try select(["--unexpected"])).is_err()
+}
+
+test "runner parses ps CPU time from macOS and Linux" {
+    assert cpu_ms("0:01.56")? == 1560
+    assert cpu_ms("123:04.5")? == 7_384_500
+    assert cpu_ms("01:02:03")? == 3_723_000
+    assert cpu_ms("2-01:00:00")? == 176_400_000
+    assert (try cpu_ms("soon")).is_err()
+    assert (try cpu_ms("")).is_err()
+}
+
+test "runner separates the server from its wrapper" {
+    let table = "  10  10  50000   0:00.40 /usr/bin/python3 /sdk/gcloud.py beta\n  11  10 128000   0:01.50 /usr/bin/java -jar /sdk/lib/emu.jar --port=1\n  20  20   9000   0:00.10 target/bloopsub start\n"
+    let java = usage(table, 10)?
+    assert java.rss_kib == 128000 && java.cpu_ms == 1500 && java.wrapper_kib == 50000 && java.jar == "/sdk/lib/emu.jar"
+    let blood = usage(table, 20)?
+    assert blood.rss_kib == 9000 && blood.cpu_ms == 100 && blood.wrapper_kib == 0 && blood.jar == ""
+    assert (try usage(table, 30)).is_err()
+}
+
+test "runner refuses an occupied port" {
+    provide { std.sys.Host } {
+        let held = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move held) ?? () }
+        let addr = bloopsub.tests.compat.endpoint("127.0.0.1:${std.sys.Net.local_port(held)?}")?
+        assert (try free_port(addr)).is_err()
+    }
+}
+
+test "runner invalidates every selected suite before starting" {
+    provide { std.sys.MemFs } {
+        let info = Manifest { host: "h", versions: "v", binary_sha256: "s", workload: "w" }
+        let trials = Vec.filled(3, sample(1024, 10))
+        for id in ["NET", "META", "PUSH"] { record(id, info.clone(), trials, trials)? }
+        invalidate(["net", "push"], info)?
+        let all = load_evidence()?
+        for id in ["NET", "PUSH"] {
+            let e = all.get(id)?
+            assert e.comparison.is_empty() && e.manifest.failures == [UNFINISHED]
+        }
+        assert !all.get("META")?.comparison.is_empty()
+    }
+}

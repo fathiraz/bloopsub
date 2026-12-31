@@ -1,0 +1,323 @@
+namespace bloopsub.broker
+
+priv const MAX_REVISIONS: u64 = 20
+priv const GONE_BYTES: u64 = 32
+
+priv struct Revision {
+    seq: u64
+    config: google.pubsub.v1.Schema
+    avro: Avro
+    cost: u64
+}
+
+/// Revisions oldest first. `gone` keeps where deleted revisions stood, for ranges that name them.
+priv struct SchemaSet {
+    revisions: Vec<Revision> = []
+    gone: Map<str, u64> = Map.new()
+}
+
+priv fn refuse(code: bloopsub.api.wire.Code, message: str) -> bloopsub.api.wire.Status {
+    bloopsub.api.wire.Status { code, message: message.clone() }
+}
+
+priv fn schema_avro(s: google.pubsub.v1.Schema) -> Avro fails { bloopsub.api.wire.Status } {
+    match s.r#type {
+        .Avro => compile_avro(s.definition)?,
+        .ProtocolBuffer => fail refuse(.Unimplemented, "Protocol buffer support not implemented in emulator"),
+        _ => fail refuse(.InvalidArgument, "Invalid schema type"),
+    }
+}
+
+/// Splits `<name>@<revision>`.
+priv fn split_revision(full: str) -> (str, str) fails { bloopsub.api.wire.Status } {
+    let at = full.find("@") ?? full.len()
+    let name = full[0..at].clone()
+    validate(name, "schemas")?
+    let rev = if at < full.len() { full[at + 1..].clone() } else { "" }
+    (name, rev)
+}
+
+priv fn revision_at(set: SchemaSet, rev: str, missing: str) -> u64 fails { bloopsub.api.wire.Status } {
+    for i in 0..set.revisions.len() {
+        if set.revisions[i].config.revision_id == rev { return i }
+    }
+    fail refuse(.NotFound, missing)
+}
+
+priv fn viewed(s: google.pubsub.v1.Schema, mode: google.pubsub.v1.SchemaView) -> google.pubsub.v1.Schema {
+    let out = s.clone()
+    if mode is .Basic { out.definition = "" }
+    out
+}
+
+priv fn new_revision(mut b: Broker, name: str, s: google.pubsub.v1.Schema, move avro: Avro) -> Revision
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let seq = b.revision_seq + 1
+    let now = std.num.max(std.sys.Clock.wall().ns, b.revision_ns + 1)
+    let id = std.bytes.Bytes.new()
+    id.push_u32_be(seq.to_u32())
+    let config = google.pubsub.v1.Schema {
+        name: name.clone(), r#type: .Avro, definition: s.definition.clone(), revision_id: std.enc.hex_str(id.view_of()),
+        revision_create_time: .Some(google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }),
+    }
+    let cost = config.encoded_len() + avro.charge()
+    reserve(mut b, cost)?
+    b.revision_seq = seq
+    b.revision_ns = now
+    Revision { seq, config, avro, cost }
+}
+
+priv fn add_revision(mut b: Broker, name: str, s: google.pubsub.v1.Schema, move avro: Avro) -> google.pubsub.v1.Schema
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let r = new_revision(mut b, name, s, move avro)?
+    let out = r.config.clone()
+    let set = b.schemas.remove(name) ?? SchemaSet {}
+    set.revisions.push(move r)
+    b.schemas.insert(name.clone(), move set)
+    out
+}
+
+pub fn Broker.create_schema(mut b: Broker, req: google.pubsub.v1.CreateSchemaRequest) -> google.pubsub.v1.Schema
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let name = "${req.parent}/schemas/${req.schema_id}"
+    validate(name, "schemas")?
+    let s = req.schema.clone() ?? google.pubsub.v1.Schema {}
+    let avro = schema_avro(s)?
+    if b.schemas.contains(name) { fail refuse(.AlreadyExists, "Schema already exists") }
+    add_revision(mut b, name, s, move avro)?
+}
+
+pub fn Broker.commit_schema(mut b: Broker, req: google.pubsub.v1.CommitSchemaRequest) -> google.pubsub.v1.Schema
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    validate(req.name, "schemas")?
+    let .Some(set) = b.schemas.get_view(req.name) else { fail refuse(.NotFound, "Schema not found") }
+    if set.revisions.len() >= MAX_REVISIONS { fail refuse(.ResourceExhausted, "Already at maximum number of schema revisions") }
+    let s = req.schema.clone() ?? google.pubsub.v1.Schema {}
+    let avro = schema_avro(s)?
+    add_revision(mut b, req.name, s, move avro)?
+}
+
+pub fn Broker.rollback_schema(mut b: Broker, req: google.pubsub.v1.RollbackSchemaRequest) -> google.pubsub.v1.Schema
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    if req.revision_id.is_empty() { fail refuse(.InvalidArgument, "Missing revision ID") }
+    let (name, _) = split_revision(req.name)?
+    let .Some(set) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+    let s = set.revisions[revision_at(set, req.revision_id, "Revision not found")?].config.clone()
+    let avro = schema_avro(s)?
+    add_revision(mut b, name, s, move avro)?
+}
+
+pub fn Broker.get_schema(b: Broker, req: google.pubsub.v1.GetSchemaRequest) -> google.pubsub.v1.Schema fails { bloopsub.api.wire.Status } {
+    let (name, rev) = split_revision(req.name)?
+    let .Some(set) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+    let i = if rev.is_empty() { set.revisions.len() - 1 } else { revision_at(set, rev, "Schema revision not found")? }
+    viewed(set.revisions[i].config, req.r#view)
+}
+
+pub fn Broker.list_schemas(b: Broker, req: google.pubsub.v1.ListSchemasRequest) -> google.pubsub.v1.ListSchemasResponse
+    fails { bloopsub.api.wire.Status } {
+    project(req.parent)?
+    let (names, next) = page(b.schemas.keys_view().to_vec(), req.page_size, req.page_token, "schemas", "${req.parent}/schemas/")?
+    let out = google.pubsub.v1.ListSchemasResponse { next_page_token: next }
+    for name in names {
+        if b.schemas.get_view(name) is .Some(set) { out.schemas.push(viewed(set.revisions[set.revisions.len() - 1].config, req.r#view)) }
+    }
+    out
+}
+
+/// Oldest first. The token is the creation time of the last revision returned, as on Java.
+pub fn Broker.list_schema_revisions(b: Broker, req: google.pubsub.v1.ListSchemaRevisionsRequest)
+    -> google.pubsub.v1.ListSchemaRevisionsResponse fails { bloopsub.api.wire.Status } {
+    let (name, _) = split_revision(req.name)?
+    let .Some(set) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+    if req.page_size < 0 { fail refuse(.InvalidArgument, "negative page size") }
+    let after = google.protobuf.Timestamp {}
+    if !req.page_token.is_empty() {
+        let (seconds, nanos) = bloopsub.api.wire.parse_timestamp(req.page_token) ?? fail refuse(.InvalidArgument, "Invalid page token")
+        after = google.protobuf.Timestamp { seconds, nanos }
+    }
+    let out = google.pubsub.v1.ListSchemaRevisionsResponse {}
+    let last = google.protobuf.Timestamp {}
+    for r in set.revisions {
+        let made = r.config.revision_create_time.clone() ?? google.protobuf.Timestamp {}
+        if !stamp_before(after, made) { continue }
+        if req.page_size > 0 && out.schemas.len() == req.page_size.to_u64() {
+            out.next_page_token = bloopsub.api.wire.timestamp_text(last.seconds, last.nanos) ?? ""
+            break
+        }
+        out.schemas.push(viewed(r.config, req.r#view))
+        last = made
+    }
+    out
+}
+
+pub fn Broker.delete_schema(mut b: Broker, name: str) fails { bloopsub.api.wire.Status } {
+    validate(name, "schemas")?
+    let .Some(set) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+    let freed = GONE_BYTES * set.gone.len()
+    for r in set.revisions { freed += r.cost }
+    mark_deleted(mut b, name, "", freed)?
+    let _ = b.schemas.remove(name)
+}
+
+pub fn Broker.delete_schema_revision(mut b: Broker, full: str) -> google.pubsub.v1.Schema fails { bloopsub.api.wire.Status } {
+    let (name, rev) = split_revision(full)?
+    let .Some(found) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+    if found.revisions.len() == 1 { fail refuse(.InvalidArgument, "Cannot delete last revision. Please use DeleteSchema.") }
+    let i = revision_at(found, rev, "Schema revision not found")?
+    let freed = found.revisions[i].cost - GONE_BYTES
+    mark_deleted(mut b, name, rev, freed)?
+    let set = b.schemas.remove(name) ?? SchemaSet {}
+    let r = set.revisions.remove(i) ?? fail refuse(.NotFound, "Schema revision not found")
+    set.gone.insert(rev.clone(), r.seq)
+    b.schemas.insert(name, move set)
+    r.config
+}
+
+pub fn Broker.validate_schema(b: Broker, req: google.pubsub.v1.ValidateSchemaRequest) fails { bloopsub.api.wire.Status } {
+    project(req.parent)?
+    let _ = schema_avro(req.schema.clone() ?? google.pubsub.v1.Schema {})?
+}
+
+priv fn check_message(avro: Avro, data: [u8], enc: google.pubsub.v1.Encoding) fails { bloopsub.api.wire.Status } {
+    let binary = match enc {
+        .Json => false,
+        .Binary => true,
+        _ => fail refuse(.InvalidArgument, "No encoding provided."),
+    }
+    if !avro.accepts(data, binary) {
+        fail refuse(.InvalidArgument, if binary { "Could not parse binary Avro message" } else { "Could not parse JSON Avro message" })
+    }
+}
+
+pub fn Broker.validate_message(b: Broker, req: google.pubsub.v1.ValidateMessageRequest) fails { bloopsub.api.wire.Status } {
+    if req.schema_spec is .Some(.Name(full)) {
+        let (name, rev) = split_revision(full)?
+        let .Some(set) = b.schemas.get_view(name) else { fail refuse(.NotFound, "Schema not found") }
+        let i = if rev.is_empty() { set.revisions.len() - 1 } else { revision_at(set, rev, "Revision not found")? }
+        return check_message(set.revisions[i].avro, req.message, req.encoding)?
+    }
+    project(req.parent)?
+    let s = if req.schema_spec is .Some(.Schema(given)) { given.clone() } else { google.pubsub.v1.Schema {} }
+    check_message(schema_avro(s)?, req.message, req.encoding)?
+}
+
+priv const GONE_SCHEMA: str = "_deleted-schema_"
+priv const GONE_REVISION: str = "_deleted-schema-revision_"
+priv const ATTR_NAME: str = "googclient_schemaname"
+priv const ATTR_ENCODING: str = "googclient_schemaencoding"
+priv const ATTR_REVISION: str = "googclient_schemarevisionid"
+
+/// The inclusive span of revision sequence numbers a topic accepts.
+@derive(Copy)
+priv struct Span {
+    first: u64 = 0
+    last: u64 = std.u64.MAX
+}
+
+priv fn revision_seq(set: SchemaSet, rev: str, missing: str) -> u64 fails { bloopsub.api.wire.Status } {
+    if set.gone.lookup(rev) is .Some(seq) { return seq }
+    set.revisions[revision_at(set, rev, missing)?].seq
+}
+
+priv fn schema_span(b: Broker, s: google.pubsub.v1.SchemaSettings) -> Span fails { bloopsub.api.wire.Status } {
+    if s.schema.is_empty() { fail refuse(.InvalidArgument, "No schema name provided") }
+    match s.encoding {
+        .Json | .Binary => (),
+        _ => fail refuse(.InvalidArgument, "Invalid schema encoding provided"),
+    }
+    let .Some(set) = b.schemas.get_view(s.schema) else { fail refuse(.NotFound, "Schema could not be found") }
+    let span = Span {}
+    if !s.last_revision_id.is_empty() { span.last = revision_seq(set, s.last_revision_id, "Last revision could not be found")? }
+    if !s.first_revision_id.is_empty() { span.first = revision_seq(set, s.first_revision_id, "First revision could not be found")? }
+    if span.first > span.last { fail refuse(.InvalidArgument, "First revision creation time is after last revision creation time") }
+    span
+}
+
+priv fn set_span(mut b: Broker, topic: str, span: Option<Span>) {
+    if span is .Some(s) { b.ranges.insert(topic.clone(), s) } else { let _ = b.ranges.remove(topic) }
+}
+
+priv fn set_attr(mut m: google.pubsub.v1.PubsubMessage, key: str, value: str) {
+    let kept: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> = []
+    for a in m.attributes {
+        if a.key != key { kept.push(a.clone()) }
+    }
+    kept.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: key.clone(), value: value.clone() })
+    m.attributes = kept
+}
+
+/// A copy of the batch stamped with the newest revision in range that accepts each message.
+priv fn stamp_schema(b: Broker, topic: str, s: google.pubsub.v1.SchemaSettings, req: google.pubsub.v1.PublishRequest)
+    -> google.pubsub.v1.PublishRequest fails { bloopsub.api.wire.Status } {
+    let .Some(set) = b.schemas.get_view(s.schema) else { fail refuse(.NotFound, "Schema associated with topic deleted.") }
+    let span = b.ranges.lookup(topic) ?? Span {}
+    let binary = s.encoding is .Binary
+    let out = google.pubsub.v1.PublishRequest { topic: topic.clone() }
+    for m in req.messages {
+        if m.data.is_empty() && m.attributes.is_empty() { fail refuse(.InvalidArgument, "Some messages are empty") }
+        let i = set.revisions.len()
+        let rev = loop {
+            if i == 0 { fail refuse(.InvalidArgument, "Could not parse message") }
+            i -= 1
+            let r = set.revisions[i]
+            if r.seq >= span.first && r.seq <= span.last && r.avro.accepts(m.data, binary) { break r.config.revision_id.clone() }
+        }
+        let stamped = m.clone()
+        set_attr(mut stamped, ATTR_ENCODING, if binary { "BINARY" } else { "JSON" })
+        set_attr(mut stamped, ATTR_NAME, s.schema)
+        set_attr(mut stamped, ATTR_REVISION, rev)
+        out.messages.push(move stamped)
+    }
+    out
+}
+
+priv fn mark_revision(rev: str, gone: str) -> str {
+    if !rev.is_empty() && (gone.is_empty() || rev == gone) { GONE_REVISION } else { rev.clone() }
+}
+
+/// Marks topics and stored messages that used schema `name`, or only its revision `gone`.
+/// `freed` bytes are released by the same deletion. Nothing changes if the growth does not fit.
+priv fn mark_deleted(mut b: Broker, name: str, gone: str, freed: u64) fails { bloopsub.api.wire.Status } {
+    let topics: Vec<google.pubsub.v1.Topic> = []
+    let ids: Vec<u64> = []
+    let msgs: Vec<google.pubsub.v1.PubsubMessage> = []
+    let before = freed
+    let after: u64 = 0
+    for key in b.topics.keys_view() {
+        let .Some(t) = b.topics.get_view(key) else { continue }
+        let .Some(s) = t.schema_settings.clone() else { continue }
+        if s.schema != name { continue }
+        s.first_revision_id = mark_revision(s.first_revision_id, gone)
+        s.last_revision_id = mark_revision(s.last_revision_id, gone)
+        if gone.is_empty() { s.schema = GONE_SCHEMA }
+        let next = t.to_owned()
+        before += next.encoded_len()
+        next.schema_settings = .Some(s)
+        after += next.encoded_len()
+        topics.push(move next)
+    }
+    for id in b.messages.keys_view() {
+        let .Some(item) = b.messages.get_view(id) else { continue }
+        if attr_lookup(item.message.attributes, ATTR_NAME) != .Some(name.clone()) { continue }
+        if !gone.is_empty() && attr_lookup(item.message.attributes, ATTR_REVISION) != .Some(gone.clone()) { continue }
+        let m = item.message.clone()
+        before += m.encoded_len()
+        if gone.is_empty() { set_attr(mut m, ATTR_NAME, GONE_SCHEMA) }
+        set_attr(mut m, ATTR_REVISION, GONE_REVISION)
+        after += m.encoded_len()
+        ids.push(id)
+        msgs.push(move m)
+    }
+    if after > before { reserve(mut b, after - before)? } else { release(mut b, before - after) }
+    for t in move topics { b.topics.insert(t.name.clone(), move t) }
+    let i: u64 = 0
+    for m in move msgs {
+        if b.messages.remove(ids[i]) is .Some(item) {
+            item.bytes = item.bytes - item.message.encoded_len() + m.encoded_len()
+            item.message = move m
+            b.messages.insert(ids[i], move item)
+        }
+        i += 1
+    }
+}

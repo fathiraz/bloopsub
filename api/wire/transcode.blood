@@ -1,0 +1,581 @@
+namespace bloopsub.api.wire
+
+/// The protobuf type of one field (a map field's value), as the JSON mapping needs it.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Double,
+    Float,
+    Int32,
+    Int64,
+    Uint32,
+    Uint64,
+    Sint32,
+    Sint64,
+    Fixed32,
+    Fixed64,
+    Sfixed32,
+    Sfixed64,
+    Bool,
+    String,
+    Bytes,
+    Message,
+    Enum,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldLabel {
+    Singular,
+    Optional,
+    Repeated,
+    Map,
+}
+
+/// One field of one message, in declaration order (the order Java prints).
+/// A map field's value is `kind`/`type_name` and its key is `key`.
+@derive(Eq, Show)
+pub struct FieldDesc {
+    pub message: str
+    pub name: str
+    pub json: str
+    pub number: proto.FieldNumber
+    pub kind: Kind
+    pub type_name: str
+    pub label: FieldLabel
+    pub key: Kind
+    pub oneof: str
+}
+
+@derive(Eq, Show)
+pub struct EnumDesc {
+    pub enum_name: str
+    pub name: str
+    pub number: i32
+}
+
+/// Converts between protobuf binary and Java-layout proto3 JSON for the described messages.
+pub struct Registry {
+    priv fields: Map<str, Vec<FieldDesc>>
+    priv enums: Map<str, Vec<EnumDesc>>
+}
+
+pub fn Registry.new(fields: [FieldDesc], enums: [EnumDesc]) -> Registry {
+    let f: Map<str, Vec<FieldDesc>> = Map.new()
+    for name in bloopsub.api.gen.EMPTY_MESSAGES { f.insert(name.clone(), []) }
+    for d in fields {
+        let list = f.remove(d.message) ?? []
+        // Java prints fields by number, whatever their order in the .proto.
+        let at = list.len()
+        while at > 0 && list[at - 1].number > d.number { at -= 1 }
+        list.insert(at, d.clone()) ?? ()
+        f.insert(d.message.clone(), move list)
+    }
+    let e: Map<str, Vec<EnumDesc>> = Map.new()
+    for d in enums {
+        let list = e.remove(d.enum_name) ?? []
+        list.push(d.clone())
+        e.insert(d.enum_name.clone(), move list)
+    }
+    Registry { fields: f, enums: e }
+}
+
+priv const DURATION: str = "google.protobuf.Duration"
+priv const TIMESTAMP: str = "google.protobuf.Timestamp"
+priv const FIELD_MASK: str = "google.protobuf.FieldMask"
+priv const STRUCT: str = "google.protobuf.Struct"
+priv const VALUE: str = "google.protobuf.Value"
+priv const LIST_VALUE: str = "google.protobuf.ListValue"
+
+// ---------------------------------------------------------------------------
+// Binary to JSON
+// ---------------------------------------------------------------------------
+
+/// The REST body Java sends for the binary message `bin` of type `type_name`: its JSON
+/// layout plus a trailing newline.
+pub fn Registry.to_json(r: Registry, type_name: str, bin: [u8]) -> str fails { proto.Error, JsonError } {
+    let j = JavaJson.new()
+    let rd = proto.Reader.new(bin, bloopsub.api.wire.options())?
+    r.write_message(type_name, rd, bin, mut j)?
+    "${JavaJson.finish(move j)}\n"
+}
+
+/// Every field the reader yields, in wire order.
+priv fn fields_of(rd: proto.Reader, data: [u8]) -> Vec<proto.Field> fails { proto.Error } {
+    let it = rd
+    let out: Vec<proto.Field> = []
+    loop {
+        let .Some(f) = it.next(data)? else { break }
+        out.push(f)
+    }
+    out
+}
+
+priv fn double_text(x: f64) -> str {
+    if x != x {
+        return "\"NaN\""
+    }
+    if x > std.f64.MAX {
+        return "\"Infinity\""
+    }
+    if x < -std.f64.MAX {
+        return "\"-Infinity\""
+    }
+    "$x"
+}
+
+priv fn Registry.write_message(r: Registry, type_name: str, rd: proto.Reader, data: [u8], mut j: JavaJson) fails { proto.Error, JsonError } {
+    let seen = fields_of(rd, data)?
+    if type_name == DURATION || type_name == TIMESTAMP {
+        let secs: i64 = 0
+        let nanos: i32 = 0
+        for f in seen {
+            if f.number() == 1 { secs = rd.int64(data, f)? }
+            if f.number() == 2 { nanos = rd.int32(data, f)? }
+        }
+        j.string(if type_name == DURATION { duration_text(secs, nanos)? } else { timestamp_text(secs, nanos)? })
+        return
+    }
+    if type_name == FIELD_MASK {
+        let paths: Vec<str> = []
+        for f in seen {
+            if f.number() == 1 { paths.push(rd.string(data, f)?) }
+        }
+        j.string(field_mask_text(paths))
+        return
+    }
+    if type_name == STRUCT {
+        j.begin_object()
+        for f in seen {
+            if f.number() == 1 {
+                let entry = rd.child(data, f)?
+                let key = ""
+                let value: Option<proto.Field> = .None
+                for e in fields_of(entry, data)? {
+                    if e.number() == 1 { key = entry.string(data, e)? }
+                    if e.number() == 2 { value = .Some(e) }
+                }
+                j.key(key)
+                if value is .Some(v) {
+                    r.write_message(VALUE, entry.child(data, v)?, data, mut j)?
+                } else {
+                    j.raw("null")
+                }
+            }
+        }
+        j.end_object()
+        return
+    }
+    if type_name == LIST_VALUE {
+        j.begin_array()
+        for f in seen {
+            if f.number() == 1 { r.write_message(VALUE, rd.child(data, f)?, data, mut j)? }
+        }
+        j.end_array()
+        return
+    }
+    if type_name == VALUE {
+        if seen.is_empty() {
+            j.raw("null")
+        }
+        for f in seen {
+            match f.number() {
+                1 => j.raw("null"),
+                2 => j.raw(double_text(rd.double(data, f)?)),
+                3 => j.string(rd.string(data, f)?),
+                4 => j.boolean(rd.bool(data, f)?),
+                5 => r.write_message(STRUCT, rd.child(data, f)?, data, mut j)?,
+                6 => r.write_message(LIST_VALUE, rd.child(data, f)?, data, mut j)?,
+                _ => {},
+            }
+        }
+        return
+    }
+    j.begin_object()
+    if r.fields.get_view(type_name) is .Some(descs) {
+        for d in descs {
+            let hits: Vec<proto.Field> = []
+            for f in seen {
+                if f.number() == d.number { hits.push(f) }
+            }
+            if !hits.is_empty() {
+                r.write_field(d, rd, data, hits, mut j)?
+            }
+        }
+    }
+    j.end_object()
+}
+
+priv fn is_default(d: FieldDesc, rd: proto.Reader, data: [u8], f: proto.Field) -> bool fails { proto.Error } {
+    match d.kind {
+        .Message => false,
+        .String | .Bytes => f.payload(data).is_empty(),
+        .Fixed32 | .Sfixed32 | .Float => rd.fixed32(data, f)? == 0,
+        .Fixed64 | .Sfixed64 | .Double => rd.fixed64(data, f)? == 0,
+        .Bool => !rd.bool(data, f)?,
+        _ => rd.uint64(data, f)? == 0,
+    }
+}
+
+priv fn packable(k: Kind) -> bool {
+    k != .String && k != .Bytes && k != .Message
+}
+
+priv fn Registry.write_field(r: Registry, d: FieldDesc, rd: proto.Reader, data: [u8], hits: Vec<proto.Field>, mut j: JavaJson) fails { proto.Error, JsonError } {
+    if d.label == .Map {
+        j.key(d.json)
+        j.begin_object()
+        for f in hits {
+            let entry = rd.child(data, f)?
+            let key = ""
+            let value: Option<proto.Field> = .None
+            for e in fields_of(entry, data)? {
+                if e.number() == 1 {
+                    key = match d.key {
+                        .String => entry.string(data, e)?,
+                        .Bool => if entry.bool(data, e)? { "true" } else { "false" },
+                        .Uint32 | .Uint64 | .Fixed32 | .Fixed64 => "${entry.uint64(data, e)?}",
+                        .Sint32 | .Sint64 => "${entry.sint64(data, e)?}",
+                        .Sfixed32 => "${entry.sfixed32(data, e)?}",
+                        .Sfixed64 => "${entry.sfixed64(data, e)?}",
+                        _ => "${entry.int64(data, e)?}",
+                    }
+                }
+                if e.number() == 2 { value = .Some(e) }
+            }
+            j.key(key)
+            if value is .Some(v) {
+                r.write_value(d.kind, d.type_name, entry, data, v, mut j)?
+            } else if d.kind == .Message {
+                j.begin_object()
+                j.end_object()
+            } else {
+                j.raw(if d.kind == .String || d.kind == .Bytes { "\"\"" } else { "0" })
+            }
+        }
+        j.end_object()
+        return
+    }
+    if d.label == .Repeated {
+        j.key(d.json)
+        j.begin_array()
+        for f in hits {
+            if packable(d.kind) && f.wire() == .LengthDelimited {
+                r.write_packed(d, rd, data, f, mut j)?
+            } else {
+                r.write_value(d.kind, d.type_name, rd, data, f, mut j)?
+            }
+        }
+        j.end_array()
+        return
+    }
+    let f = hits[hits.len() - 1]
+    let presence = d.label == .Optional || !d.oneof.is_empty()
+    if !presence && is_default(d, rd, data, f)? {
+        return
+    }
+    j.key(d.json)
+    r.write_value(d.kind, d.type_name, rd, data, f, mut j)?
+}
+
+priv fn Registry.write_packed(r: Registry, d: FieldDesc, rd: proto.Reader, data: [u8], f: proto.Field, mut j: JavaJson) fails { proto.Error } {
+    match d.kind {
+        .Double => { let xs: Vec<f64> = []; rd.read_repeated_double(data, f, mut xs)?; for x in xs { j.raw(double_text(x)) } },
+        .Float => { let xs: Vec<f32> = []; rd.read_repeated_float(data, f, mut xs)?; for x in xs { j.raw(double_text(x.to_f64())) } },
+        .Int32 => { let xs: Vec<i32> = []; rd.read_repeated_int32(data, f, mut xs)?; for x in xs { j.int32(x) } },
+        .Sint32 => { let xs: Vec<i32> = []; rd.read_repeated_sint32(data, f, mut xs)?; for x in xs { j.int32(x) } },
+        .Sfixed32 => { let xs: Vec<i32> = []; rd.read_repeated_sfixed32(data, f, mut xs)?; for x in xs { j.int32(x) } },
+        .Uint32 => { let xs: Vec<u32> = []; rd.read_repeated_uint32(data, f, mut xs)?; for x in xs { j.uint32(x) } },
+        .Fixed32 => { let xs: Vec<u32> = []; rd.read_repeated_fixed32(data, f, mut xs)?; for x in xs { j.uint32(x) } },
+        .Int64 => { let xs: Vec<i64> = []; rd.read_repeated_int64(data, f, mut xs)?; for x in xs { j.int64(x) } },
+        .Sint64 => { let xs: Vec<i64> = []; rd.read_repeated_sint64(data, f, mut xs)?; for x in xs { j.int64(x) } },
+        .Sfixed64 => { let xs: Vec<i64> = []; rd.read_repeated_sfixed64(data, f, mut xs)?; for x in xs { j.int64(x) } },
+        .Uint64 => { let xs: Vec<u64> = []; rd.read_repeated_uint64(data, f, mut xs)?; for x in xs { j.uint64(x) } },
+        .Fixed64 => { let xs: Vec<u64> = []; rd.read_repeated_fixed64(data, f, mut xs)?; for x in xs { j.uint64(x) } },
+        .Bool => { let xs: Vec<bool> = []; rd.read_repeated_bool(data, f, mut xs)?; for x in xs { j.boolean(x) } },
+        .Enum => { let xs: Vec<i32> = []; rd.read_repeated_enum_i32(data, f, mut xs)?; for x in xs { r.write_enum(d.type_name, x, mut j) } },
+        _ => {},
+    }
+}
+
+priv fn Registry.write_enum(r: Registry, type_name: str, n: i32, mut j: JavaJson) {
+    if r.enums.get_view(type_name) is .Some(values) {
+        for v in values {
+            if v.number == n {
+                j.string(v.name)
+                return
+            }
+        }
+    }
+    j.int32(n)
+}
+
+priv fn Registry.write_value(r: Registry, kind: Kind, type_name: str, rd: proto.Reader, data: [u8], f: proto.Field, mut j: JavaJson) fails { proto.Error, JsonError } {
+    match kind {
+        .Double => j.raw(double_text(rd.double(data, f)?)),
+        .Float => j.raw(double_text(rd.float(data, f)?.to_f64())),
+        .Int32 => j.int32(rd.int32(data, f)?),
+        .Sint32 => j.int32(rd.sint32(data, f)?),
+        .Sfixed32 => j.int32(rd.sfixed32(data, f)?),
+        .Int64 => j.int64(rd.int64(data, f)?),
+        .Sint64 => j.int64(rd.sint64(data, f)?),
+        .Sfixed64 => j.int64(rd.sfixed64(data, f)?),
+        .Uint32 => j.uint32(rd.uint32(data, f)?),
+        .Fixed32 => j.uint32(rd.fixed32(data, f)?),
+        .Uint64 => j.uint64(rd.uint64(data, f)?),
+        .Fixed64 => j.uint64(rd.fixed64(data, f)?),
+        .Bool => j.boolean(rd.bool(data, f)?),
+        .String => j.string(rd.string(data, f)?),
+        .Bytes => j.string(std.enc.base64_str(f.payload(data), .Standard)),
+        .Enum => r.write_enum(type_name, rd.enum_i32(data, f)?, mut j),
+        .Message => r.write_message(type_name, rd.child(data, f)?, data, mut j)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON to binary
+// ---------------------------------------------------------------------------
+
+/// Whether `type_name` has a field called `key`, by its JSON or proto name.
+pub fn Registry.has_field(r: Registry, type_name: str, key: str) -> bool {
+    let .Some(descs) = r.fields.get_view(type_name) else { return false }
+    for d in descs {
+        if d.json == key || d.name == key { return true }
+    }
+    false
+}
+
+/// Java parses requests with Gson, which also takes single-quoted strings and `\'` escapes.
+/// Rewrites those as standard JSON strings; anything else is left to the strict parser.
+priv fn standard_quotes(text: str) -> str {
+    if !text.contains("'") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let n = text.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let c = text.byte(i)
+        if quote == 0 {
+            if c == '\'' || c == '"' {
+                quote = c
+                out.push_byte('"')
+            } else {
+                out.push_byte(c)
+            }
+        } else if c == '\\' && i + 1 < n {
+            let next = text.byte(i + 1)
+            if next != '\'' { out.push_byte(c) }
+            out.push_byte(next)
+            i += 1
+        } else if c == quote {
+            quote = 0
+            out.push_byte('"')
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Binary encoding of the proto3 JSON document `text` for type `type_name`. Accepts lowerCamel
+/// and original field names, int64 as string or number, enums by name or number, standard or
+/// URL-safe base64; rejects unknown fields and a second member of one oneof.
+pub fn Registry.from_json(r: Registry, type_name: str, text: str) -> Vec<u8> fails { JsonError } {
+    let parsed = try std.json.decode_value_bytes(std.bytes.of_str(standard_quotes(text)), 64)
+    let v = match move parsed {
+        .Ok(v) => v,
+        .Err(b) => fail JsonError.Malformed { at: b.offset() },
+    }
+    let w = proto.Writer.new()
+    r.encode_message(type_name, v, mut w)?
+    proto.Writer.finish(move w)
+}
+
+priv fn int_text(v: std.json.Value, key: str) -> str fails { JsonError } {
+    match v {
+        .Number { value: n } => n.text.clone(),
+        .Str { value: s } => s.clone(),
+        _ => fail JsonError.BadValue { field: key.clone() },
+    }
+}
+
+priv fn signed(v: std.json.Value, key: str, min: i64, max: i64) -> i64 fails { JsonError } {
+    let n = std.num.parse_i64(int_text(v, key)?) ?? fail JsonError.BadValue { field: key.clone() }
+    if n < min || n > max {
+        fail JsonError.BadValue { field: key.clone() }
+    }
+    n
+}
+
+priv fn unsigned(v: std.json.Value, key: str, max: u64) -> u64 fails { JsonError } {
+    let n = std.num.parse_u64(int_text(v, key)?) ?? fail JsonError.BadValue { field: key.clone() }
+    if n > max {
+        fail JsonError.BadValue { field: key.clone() }
+    }
+    n
+}
+
+priv fn float_of(v: std.json.Value, key: str) -> f64 fails { JsonError } {
+    match v {
+        .Number { value: n } => std.num.parse_f64(n.text) ?? fail JsonError.BadValue { field: key.clone() },
+        .Str { value: s } => match s {
+            "NaN" => 0.0 / 0.0,
+            "Infinity" => 1.0 / 0.0,
+            "-Infinity" => -1.0 / 0.0,
+            _ => std.num.parse_f64(s) ?? fail JsonError.BadValue { field: key.clone() },
+        },
+        _ => fail JsonError.BadValue { field: key.clone() },
+    }
+}
+
+priv fn bytes_of(v: std.json.Value, key: str) -> Vec<u8> fails { JsonError } {
+    let .Str { value: s } = v else { fail JsonError.BadValue { field: key.clone() } }
+    let url = s.contains("-") || s.contains("_")
+    let padded = s.len() % 4 == 0
+    let alphabet: std.enc.Base64 = if url { if padded { .Url } else { .UrlNoPad } } else { if padded { .Standard } else { .StandardNoPad } }
+    std.enc.base64_decode_vec(std.bytes.of_str(s), alphabet) ?? fail JsonError.BadValue { field: key.clone() }
+}
+
+priv fn Registry.enum_number(r: Registry, type_name: str, v: std.json.Value, key: str) -> i32 fails { JsonError } {
+    if v is .Str { value: s } {
+        if r.enums.get_view(type_name) is .Some(values) {
+            for e in values {
+                if e.name == s { return e.number }
+            }
+        }
+        fail JsonError.BadValue { field: key.clone() }
+    }
+    signed(v, key, -2147483648, 2147483647)?.to_i32()
+}
+
+priv fn Registry.encode_single(r: Registry, kind: Kind, type_name: str, field: proto.FieldNumber, key: str, v: std.json.Value, present: bool, mut w: proto.Writer) fails { JsonError } {
+    match kind {
+        .Int32 => { let n = signed(v, key, -2147483648, 2147483647)?.to_i32(); if present { w.present_int32(field, n) } else { w.int32(field, n) } },
+        .Sint32 => { let n = signed(v, key, -2147483648, 2147483647)?.to_i32(); if present { w.present_sint32(field, n) } else { w.sint32(field, n) } },
+        .Sfixed32 => { let n = signed(v, key, -2147483648, 2147483647)?.to_i32(); if present { w.present_sfixed32(field, n) } else { w.sfixed32(field, n) } },
+        .Int64 => { let n = signed(v, key, std.i64.MIN, std.i64.MAX)?; if present { w.present_int64(field, n) } else { w.int64(field, n) } },
+        .Sint64 => { let n = signed(v, key, std.i64.MIN, std.i64.MAX)?; if present { w.present_sint64(field, n) } else { w.sint64(field, n) } },
+        .Sfixed64 => { let n = signed(v, key, std.i64.MIN, std.i64.MAX)?; if present { w.present_sfixed64(field, n) } else { w.sfixed64(field, n) } },
+        .Uint32 => { let n = unsigned(v, key, 4294967295)?.to_u32(); if present { w.present_uint32(field, n) } else { w.uint32(field, n) } },
+        .Fixed32 => { let n = unsigned(v, key, 4294967295)?.to_u32(); if present { w.present_fixed32(field, n) } else { w.fixed32(field, n) } },
+        .Uint64 => { let n = unsigned(v, key, std.u64.MAX)?; if present { w.present_uint64(field, n) } else { w.uint64(field, n) } },
+        .Fixed64 => { let n = unsigned(v, key, std.u64.MAX)?; if present { w.present_fixed64(field, n) } else { w.fixed64(field, n) } },
+        .Double => { let x = float_of(v, key)?; if present { w.present_double(field, x) } else { w.double(field, x) } },
+        .Float => { let x = float_of(v, key)?.to_f32(); if present { w.present_float(field, x) } else { w.float(field, x) } },
+        .Bool => {
+            let .Bool { value: b } = v else { fail JsonError.BadValue { field: key.clone() } }
+            if present { w.present_bool(field, b) } else { w.bool(field, b) }
+        },
+        .String => {
+            let .Str { value: s } = v else { fail JsonError.BadValue { field: key.clone() } }
+            if present { w.present_string(field, s) } else { w.string(field, s) }
+        },
+        .Bytes => { let b = bytes_of(v, key)?; if present { w.present_bytes(field, b) } else { w.bytes(field, b) } },
+        .Enum => {
+            let n = if type_name == "google.protobuf.NullValue" { 0 } else { r.enum_number(type_name, v, key)? }
+            if present { w.present_enum_i32(field, n) } else { w.enum_i32(field, n) }
+        },
+        .Message => {
+            let pos = w.begin_message(field)
+            r.encode_message(type_name, v, mut w)?
+            w.end_message(field, pos)
+        },
+    }
+}
+
+/// google.protobuf.Value from any JSON value.
+priv fn Registry.encode_value(r: Registry, v: std.json.Value, mut w: proto.Writer) fails { JsonError } {
+    match v {
+        .Null => w.present_enum_i32(1, 0),
+        .Number { value: _ } => w.present_double(2, float_of(v, "numberValue")?),
+        .Str { value: s } => w.present_string(3, s),
+        .Bool { value: b } => w.present_bool(4, b),
+        .Object { keys: _, values: _ } => { let pos = w.begin_message(5); r.encode_message(STRUCT, v, mut w)?; w.end_message(5, pos) },
+        .List { items: _ } => { let pos = w.begin_message(6); r.encode_message(LIST_VALUE, v, mut w)?; w.end_message(6, pos) },
+    }
+}
+
+priv fn Registry.encode_message(r: Registry, type_name: str, v: std.json.Value, mut w: proto.Writer) fails { JsonError } {
+    if type_name == DURATION || type_name == TIMESTAMP {
+        let .Str { value: s } = v else { fail JsonError.BadValue { field: type_name.clone() } }
+        let (secs, nanos) = if type_name == DURATION { parse_duration(s)? } else { parse_timestamp(s)? }
+        w.int64(1, secs)
+        w.int32(2, nanos)
+        return
+    }
+    if type_name == FIELD_MASK {
+        let .Str { value: s } = v else { fail JsonError.BadValue { field: type_name.clone() } }
+        for p in parse_field_mask(s)? {
+            w.present_string(1, p)
+        }
+        return
+    }
+    if type_name == VALUE {
+        r.encode_value(v, mut w)?
+        return
+    }
+    if type_name == LIST_VALUE {
+        let .List { items } = v else { fail JsonError.BadValue { field: type_name.clone() } }
+        for i in 0..items.len() {
+            let pos = w.begin_message(1)
+            r.encode_value(items[i], mut w)?
+            w.end_message(1, pos)
+        }
+        return
+    }
+    let .Object { keys, values } = v else { fail JsonError.BadValue { field: type_name.clone() } }
+    if type_name == STRUCT {
+        for i in 0..keys.len() {
+            let pos = w.begin_message(1)
+            w.present_string(1, keys[i])
+            let vpos = w.begin_message(2)
+            r.encode_value(values[i], mut w)?
+            w.end_message(2, vpos)
+            w.end_message(1, pos)
+        }
+        return
+    }
+    let .Some(descs) = r.fields.get_view(type_name) else { fail JsonError.BadValue { field: type_name.clone() } }
+    let oneofs: Set<str> = Set.new()
+    let aliases: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let found: Option<FieldDesc> = .None
+        for d in descs {
+            if d.json == key || d.name == key { found = .Some(d.clone()) }
+        }
+        let .Some(d) = found else { fail JsonError.UnknownField { name: key } }
+        if aliases.contains(key) { fail JsonError.BadValue { field: key } }
+        let val = values[i].clone()
+        if val == .Null && d.type_name != VALUE {
+        } else {
+            if !d.oneof.is_empty() && !oneofs.insert(d.oneof.clone()) {
+                fail JsonError.BadValue { field: key.clone() }
+            }
+            let before = w.len()
+            match d.label {
+                .Map => {
+                    let .Object { keys: mkeys, values: mvalues } = val else { fail JsonError.BadValue { field: key.clone() } }
+                    for m in 0..mkeys.len() {
+                        let pos = w.begin_message(d.number)
+                        r.encode_single(d.key, "", 1, key, .Str { value: mkeys[m].clone() }, true, mut w)?
+                        r.encode_single(d.kind, d.type_name, 2, key, mvalues[m], true, mut w)?
+                        w.end_message(d.number, pos)
+                    }
+                },
+                .Repeated => {
+                    let .List { items } = val else { fail JsonError.BadValue { field: key.clone() } }
+                    for n in 0..items.len() {
+                        r.encode_single(d.kind, d.type_name, d.number, key, items[n], true, mut w)?
+                    }
+                },
+                _ => r.encode_single(d.kind, d.type_name, d.number, key, val, d.label == .Optional || !d.oneof.is_empty(), mut w)?,
+            }
+            // Java rejects a second spelling only if the first set a protobuf value.
+            if d.json != d.name && w.len() > before {
+                let _ = aliases.insert(if key == d.json { d.name.clone() } else { d.json.clone() })
+            }
+        }
+    }
+}

@@ -1,0 +1,275 @@
+namespace bloopsub.tests.compat
+
+priv fn del_project() -> str needs { std.sys.Clock } {
+    "projects/demo-del-${std.sys.Clock.now()}"
+}
+
+priv fn del_create_topic(mut ch: grpc.Channel, topic: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = ch.unary(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, google.pubsub.v1.Topic { name: topic.clone() }.encode(), grpc.CallOptions.default())?
+}
+
+priv fn del_create_sub(mut ch: grpc.Channel, sub: str, topic: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone() }.encode(), grpc.CallOptions.default())?
+}
+
+priv fn del_publish(mut ch: grpc.Channel, topic: str, messages: Vec<google.pubsub.v1.PubsubMessage>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: messages.clone() }
+    let reply = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, req.encode(), grpc.CallOptions.default())?
+    let ids = google.pubsub.v1.PublishResponse.decode(reply.payload, proto.Options {})?.message_ids
+    assert ids.len() == messages.len()
+    let seen: std.Set<str> = std.Set.new()
+    for id in ids {
+        assert !id.is_empty() && seen.insert(id.clone())
+    }
+    ids.clone()
+}
+
+priv fn del_immediate(mut ch: grpc.Channel, sub: str, max: i32, want: u64) -> Vec<google.pubsub.v1.ReceivedMessage>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max, return_immediately: true }
+    let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_PULL.path, req.encode(), grpc.CallOptions.default())?
+    let msgs = google.pubsub.v1.PullResponse.decode(reply.payload, proto.Options {})?.received_messages
+    assert msgs.len() == want
+    msgs.clone()
+}
+
+priv fn del_ack(mut ch: grpc.Channel, sub: str, ids: Vec<str>) -> Option<grpc.Code>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids.clone() }
+    let r = try ch.unary(google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE.path, req.encode(), grpc.CallOptions.default())
+    if r is .Err(e) { .Some(e.code) } else { .None }
+}
+
+priv fn del_modack(mut ch: grpc.Channel, sub: str, ids: Vec<str>, seconds: i32) -> Option<grpc.Code>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = google.pubsub.v1.ModifyAckDeadlineRequest { subscription: sub.clone(), ack_ids: ids.clone(), ack_deadline_seconds: seconds }
+    let r = try ch.unary(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, req.encode(), grpc.CallOptions.default())
+    if r is .Err(e) { .Some(e.code) } else { .None }
+}
+
+test "compat delivery publish batch round trips fields" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let attrs: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> = [
+                google.pubsub.v1.PubsubMessage_AttributesEntry { key: "k", value: "v" },
+            ]
+            let ids = del_publish(mut ch, topic, [
+                google.pubsub.v1.PubsubMessage {
+                    data: [0, 1, 255],
+                    ordering_key: "sample",
+                    message_id: "caller",
+                    publish_time: .Some(google.protobuf.Timestamp { seconds: 1 }),
+                },
+                google.pubsub.v1.PubsubMessage { attributes: attrs },
+            ])?
+            assert ids[0] != "caller"
+            let got = del_immediate(mut ch, sub, 20, 2)?
+            let saw_first = false
+            let saw_second = false
+            for entry in got {
+                assert !entry.ack_id.is_empty()
+                let m = entry.message ?? fail NotFound {}
+                let ts = m.publish_time ?? fail NotFound {}
+                assert ts.seconds > 1
+                if m.message_id == ids[0] {
+                    assert std.bytes.eq(m.data, [0, 1, 255]) && m.ordering_key == "sample"
+                    saw_first = true
+                } else if m.message_id == ids[1] {
+                    assert m.attributes.len() == 1 && m.attributes[0].key == "k" && m.attributes[0].value == "v"
+                    saw_second = true
+                } else {
+                    assert false
+                }
+                assert del_ack(mut ch, sub, [entry.ack_id.clone()]).is_none()
+            }
+            assert saw_first && saw_second
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+        }
+    }
+}
+
+priv fn check_pull_cancel(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, NotFound } {
+    let project = del_project()
+    let topic = "$project/topics/delivery"
+    let sub = "$project/subscriptions/sub-0"
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    del_create_topic(mut ch, topic)?
+    del_create_sub(mut ch, sub, topic)?
+    let _ = del_immediate(mut ch, sub, 1, 0)?
+    let bad = (try ch.unary(
+        google.pubsub.v1.SUBSCRIBER_PULL.path,
+        google.pubsub.v1.PullRequest { subscription: sub.clone(), return_immediately: true }.encode(),
+        grpc.CallOptions.default(),
+    )).err() ?? fail NotFound {}
+    assert bad.code == .InvalidArgument
+    let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_PULL.path, grpc.CallOptions.default().with_timeout_ms(5000), .Open)?
+    ch.send_last(tx, google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 10 }.encode())?
+    // Wait briefly for the live server to park the Pull before canceling/publishing.
+    std.sys.Clock.sleep(std.time.nanos(150_000_000))
+    ch.cancel(rx)
+    let (tx2, rx2) = ch.open_call(google.pubsub.v1.SUBSCRIBER_PULL.path, grpc.CallOptions.default().with_timeout_ms(5000), .Open)?
+    defer ch.release(rx2)
+    ch.send_last(tx2, google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 10 }.encode())?
+    std.sys.Clock.sleep(std.time.nanos(100_000_000))
+    let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("wake up") }])?[0]
+    let data = ch.recv(rx2)? ?? fail NotFound {}
+    let msgs = google.pubsub.v1.PullResponse.decode(data, proto.Options {})?.received_messages
+    assert msgs.len() == 1 && (msgs[0].message ?? fail NotFound {}).message_id == id
+    assert del_ack(mut ch, sub, [msgs[0].ack_id.clone()]).is_none()
+}
+
+test "compat delivery empty pull cancel releases waiter" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_pull_cancel(addr)? }
+    }
+}
+
+test "compat delivery deletion lifecycle" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let replacement = "$sub-replacement"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let _ = del_publish(mut ch, topic, [
+                google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("first") },
+                google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("second") },
+            ])?
+            let old = del_immediate(mut ch, sub, 1, 1)?[0].ack_id.clone()
+            let _ = ch.unary(google.pubsub.v1.PUBLISHER_DELETE_TOPIC.path, google.pubsub.v1.DeleteTopicRequest { topic: topic.clone() }.encode(), grpc.CallOptions.default())?
+            assert del_modack(mut ch, sub, [old], 0).is_none()
+            let detached = del_immediate(mut ch, sub, 2, 2)?
+            for msg in detached { assert del_ack(mut ch, sub, [msg.ack_id.clone()]).is_none() }
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, replacement, topic)?
+            let new_id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("new") }])?[0]
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            let current = del_immediate(mut ch, replacement, 1, 1)?[0].clone()
+            assert (current.message ?? fail NotFound {}).message_id == new_id
+            let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION.path, google.pubsub.v1.DeleteSubscriptionRequest { subscription: replacement.clone() }.encode(), grpc.CallOptions.default())?
+            assert del_ack(mut ch, replacement, [current.ack_id.clone()]) == .Some(.NotFound)
+            del_create_sub(mut ch, replacement, topic)?
+            let _ = del_immediate(mut ch, replacement, 1, 0)?
+        }
+    }
+}
+
+test "compat delivery ack redelivery" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("redeliver") }])?[0]
+            let first = del_immediate(mut ch, sub, 1, 1)?[0].ack_id.clone()
+            assert del_modack(mut ch, sub, [first.clone()], 0).is_none()
+            let second = del_immediate(mut ch, sub, 1, 1)?[0].clone()
+            assert second.ack_id != first && (second.message ?? fail NotFound {}).message_id == id
+            assert del_ack(mut ch, sub, [first.clone()]).is_none()
+            assert del_modack(mut ch, sub, [first], 0).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            assert del_modack(mut ch, sub, [second.ack_id.clone()], 0).is_none()
+            let third = del_immediate(mut ch, sub, 1, 1)?[0].clone()
+            assert (third.message ?? fail NotFound {}).message_id == id
+            assert del_ack(mut ch, sub, [third.ack_id.clone()]).is_none()
+            assert del_ack(mut ch, sub, [third.ack_id.clone()]).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+        }
+    }
+}
+
+test "compat delivery ack isolation" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let a = "$project/subscriptions/sub-0"
+            let b = "$project/subscriptions/sub-1"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, a, topic)?
+            del_create_sub(mut ch, b, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("fanout") }])?[0]
+            let lease_a = del_immediate(mut ch, a, 1, 1)?[0].ack_id.clone()
+            let lease_b = del_immediate(mut ch, b, 1, 1)?[0].ack_id.clone()
+            assert lease_a != lease_b
+            let cases: Vec<Vec<str>> = [[lease_b.clone()], [lease_a.clone(), ""]]
+            for ids in cases {
+                assert del_ack(mut ch, a, ids) == .Some(.InvalidArgument)
+                assert del_modack(mut ch, a, ids, 0) == .Some(.InvalidArgument)
+                let _ = del_immediate(mut ch, a, 1, 0)?
+                let _ = del_immediate(mut ch, b, 1, 0)?
+            }
+            assert del_modack(mut ch, a, [lease_a], 0).is_none()
+            let got_a = del_immediate(mut ch, a, 1, 1)?[0].clone()
+            assert (got_a.message ?? fail NotFound {}).message_id == id
+            assert del_modack(mut ch, b, [lease_b], 0).is_none()
+            let got_b = del_immediate(mut ch, b, 1, 1)?[0].clone()
+            assert (got_b.message ?? fail NotFound {}).message_id == id
+            assert del_ack(mut ch, a, [got_a.ack_id.clone()]).is_none()
+            assert del_ack(mut ch, b, [got_b.ack_id.clone()]).is_none()
+        }
+    }
+}
+
+test "compat delivery large message ack flow" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let other = "$project/subscriptions/sub-1"
+            let ch = tuned(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            del_create_sub(mut ch, other, topic)?
+            let payload = publish_of_size(topic, 11_000_000)
+            let (code, body) = wire_call(addr, .Some(move payload))?
+            assert code == "0" && body.len() > 5
+            let id = google.pubsub.v1.PublishResponse.decode(body[5..], proto.Options {})?.message_ids[0].clone()
+            let small = connect(addr)?
+            defer grpc.Channel.close(move small)
+            let too_big = (try small.unary(
+                google.pubsub.v1.SUBSCRIBER_PULL.path,
+                google.pubsub.v1.PullRequest { subscription: other.clone(), max_messages: 1, return_immediately: true }.encode(),
+                grpc.CallOptions.default(),
+            )).err() ?? fail NotFound {}
+            assert too_big.code == .ResourceExhausted
+            let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION.path, google.pubsub.v1.DeleteSubscriptionRequest { subscription: other }.encode(), grpc.CallOptions.default())?
+            let raw = ch.unary(
+                google.pubsub.v1.SUBSCRIBER_PULL.path,
+                google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 1, return_immediately: true }.encode(),
+                grpc.CallOptions.default(),
+            )?.payload
+            let got = google.pubsub.v1.PullResponse.decode(raw, proto.Options { max_message_bytes: LIMIT })?.received_messages
+            assert got.len() == 1
+            let m = got[0].message ?? fail NotFound {}
+            assert m.message_id == id && m.data.len() > 10_999_000
+            assert del_ack(mut ch, sub, [got[0].ack_id.clone()]).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+        }
+    }
+}

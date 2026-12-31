@@ -1,0 +1,515 @@
+namespace bloopsub.broker
+
+priv const P_TOPIC: str = "projects/demo-pol/topics/events"
+priv const P_SUB_A: str = "projects/demo-pol/subscriptions/alpha"
+priv const P_SUB_B: str = "projects/demo-pol/subscriptions/beta"
+
+priv fn pol_attrs(pairs: [(str, str)]) -> Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> {
+    let out: Vec<google.pubsub.v1.PubsubMessage_AttributesEntry> = []
+    for pair in pairs {
+        out.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: pair.0.clone(), value: pair.1.clone() })
+    }
+    out
+}
+
+priv fn pol_match(filter: str, pairs: [(str, str)]) -> bool fails { bloopsub.api.wire.Status } {
+    compile_filter(filter)?.matches(pol_attrs(pairs))
+}
+
+priv fn pol_reject(filter: str) fails { NotFound } {
+    let r = try compile_filter(filter)
+    if r is .Err(e) {
+        if e.code == .InvalidArgument && e.message == "unsupported subscription filter" { return }
+    }
+    fail NotFound {}
+}
+
+test "broker filter grammar and quoting" {
+    // Equality, inequality, presence, negation, prefix.
+    let missing: Vec<(str, str)> = [("other", "value")]
+    let empty: Vec<(str, str)> = [("kind", "")]
+    let exact: Vec<(str, str)> = [("kind", "keep")]
+    let longer: Vec<(str, str)> = [("kind", "keeper"), ("event-type", r"\u006beep")]
+    let cased: Vec<(str, str)> = [("kind", "Keep"), ("event-type", "keep")]
+
+    assert !pol_match("attributes.kind = \"keep\"", missing)?
+    assert !pol_match("attributes.kind = \"keep\"", empty)?
+    assert pol_match("attributes.kind = \"keep\"", exact)?
+    assert !pol_match("attributes.kind = \"keep\"", cased)?
+
+    assert pol_match("attributes.kind != \"keep\"", missing)?
+    assert pol_match("attributes.kind != \"keep\"", empty)?
+    assert !pol_match("attributes.kind != \"keep\"", exact)?
+    assert pol_match("attributes.kind != \"\"", missing)?
+    assert !pol_match("attributes.kind != \"\"", empty)?
+
+    assert !pol_match("attributes:kind", missing)?
+    assert pol_match("attributes:kind", empty)?
+    assert pol_match("attributes:kind", exact)?
+    assert pol_match("NOT attributes:kind", missing)?
+    assert !pol_match("NOT attributes:kind", empty)?
+    assert pol_match("-attributes:\"kind\"", missing)?
+    assert !pol_match("-attributes:\"kind\"", exact)?
+
+    assert pol_match("hasPrefix(attributes.kind, \"keep\")", exact)?
+    assert pol_match("hasPrefix(attributes.kind, \"keep\")", longer)?
+    assert !pol_match("hasPrefix(attributes.kind, \"keep\")", cased)?
+    assert pol_match("hasPrefix(attributes.\"event-type\", \"\\u006b\")", longer)?
+    assert !pol_match("hasPrefix(attributes.\"event-type\", \"\\u006b\")", cased)?
+
+    // Quoted keys & literal backslash escapes (no decoding).
+    assert pol_match("attributes.\"event-type\" = \"keep\"", cased)?
+    assert !pol_match("attributes.\"event-type\" = \"keep\"", [("event_type", "keep")])?
+    assert pol_match("attributes:\"event\\\"type\"", [(r#"event\"type"#, "")])?
+    assert !pol_match("attributes:\"event\\\"type\"", [(r#"event"type"#, "")])?
+    assert pol_match("attributes.kind = \"a\\\"b\\\\c\"", [("kind", r#"a\"b\\c"#)])?
+    assert !pol_match("attributes.kind = \"a\\\"b\\\\c\"", [("kind", r#"a"b\c"#)])?
+    assert pol_match("attributes.kind = \"\\u00e9\"", [("kind", r"\u00e9")])?
+    assert !pol_match("attributes.kind = \"\\u00e9\"", [("kind", "é")])?
+
+    // Compounds, grouping, double negation, quoted operators.
+    let a = "attributes.a = \"on\""
+    let b = "attributes:b"
+    let c = "hasPrefix(attributes.c, \"pre\")"
+    let m100: Vec<(str, str)> = [("a", "on"), ("c", "xprelude"), ("note", "AND OR (NOT)")]
+    let m011: Vec<(str, str)> = [("a", "off"), ("b", ""), ("c", "prelude")]
+    let m000: Vec<(str, str)> = [("a", "off"), ("c", "xprelude")]
+    assert pol_match("($a OR $b) AND $c", m011)?
+    assert !pol_match("($a OR $b) AND $c", m100)?
+    assert pol_match("$a OR ($b AND $c)", m100)?
+    assert pol_match("NOT $b AND $a", m100)?
+    assert !pol_match("NOT ($b AND $a)", [("a", "on"), ("b", "")])?
+    assert pol_match("-($b OR $c)", m000)?
+    assert pol_match("NOT NOT $b", m011)?
+    assert !pol_match("NOT NOT $b", m000)?
+    assert pol_match("attributes.note = \"AND OR (NOT)\" OR $c", m100)?
+
+    // Length boundary: 256 bytes accepted, 257 bytes rejected.
+    let pad256 = "attributes.k = \""
+    for _ in 0..239 { pad256.push("a") }
+    pad256.push("\"")
+    assert pad256.len() == 256
+    assert !pol_match(pad256, [("k", "x")])?
+    let pad257 = "attributes.k = \""
+    for _ in 0..240 { pad257.push("a") }
+    pad257.push("\"")
+    assert pad257.len() == 257
+    pol_reject(pad257)?
+
+    // Invalid grammar and control characters.
+    let invalids: Vec<str> = [
+        "hasPrefix(attributes.k, \"\")",
+        "$a OR $b AND $c",
+        "$a AND $b OR $c",
+        "$a and $b",
+        "$a $b",
+        "$a AND",
+        "($a OR $b",
+        "attributes.\"\" = \"x\"",
+        "attributes.1a = \"x\"",
+        "attributes.k = \"\n\"",
+        "attributes.k = \"a\x7fb\"",
+    ]
+    for expr in invalids {
+        pol_reject(expr)?
+    }
+}
+
+test "broker filter skips charge for nonmatching messages" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let base = b.used
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let filter_text = "attributes.kind = \"keep\""
+        let sub_a = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, filter: filter_text.clone(),
+        })?
+        let compiled = compile_filter(filter_text)?
+        assert b.used > base + sub_a.encoded_len()
+        let after_sub_a = b.used
+        assert after_sub_a - base >= sub_a.encoded_len() + compiled.charge()
+
+        // Publish nonmatching message: must return an ID without storing or charging.
+        let r0 = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("drop"), attributes: pol_attrs([("kind", "drop")]) }],
+        })?
+        assert r0.message_ids.len() == 1
+        assert b.used == after_sub_a
+        assert b.messages.is_empty()
+
+        // Add unfiltered sibling: nonmatching message charges only sibling (remaining == 1).
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_B, topic: P_TOPIC })?
+        let after_sub_b = b.used
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("drop"), attributes: pol_attrs([("kind", "drop")]) }],
+        })?
+        let drop_id = b.last_message
+        assert (b.messages.get_view(drop_id) ?? fail NotFound {}).remaining == 1
+        let drop_bytes = (b.messages.get_view(drop_id) ?? fail NotFound {}).bytes
+        assert b.used == after_sub_b + drop_bytes
+
+        // Matching message goes to both subscriptions (remaining == 2).
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("keep"), attributes: pol_attrs([("kind", "keep")]) }],
+        })?
+        let keep_id = b.last_message
+        assert (b.messages.get_view(keep_id) ?? fail NotFound {}).remaining == 2
+
+        let got_a = lease_pull_pol(mut b, P_SUB_A, 10)?
+        assert got_a.len() == 1
+        assert (got_a[0].message ?? fail NotFound {}).data == std.bytes.of_str("keep")
+        let got_b = lease_pull_pol(mut b, P_SUB_B, 10)?
+        assert got_b.len() == 2
+
+        b.delete_subscription(P_SUB_A)?
+        b.delete_subscription(P_SUB_B)?
+        b.delete_topic(P_TOPIC)?
+        assert b.used == base
+    }
+}
+
+priv fn lease_pull_pol(mut b: Broker, sub: str, max: i32) -> Vec<google.pubsub.v1.ReceivedMessage>
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let .Ready(resp) = b.pull(google.pubsub.v1.PullRequest {
+        subscription: sub.clone(), max_messages: max, return_immediately: true,
+    })? else { fail NotFound {} }
+    resp.received_messages.clone()
+}
+
+test "broker filter update mask rejected" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription {
+        name: P_SUB_A, topic: P_TOPIC, filter: "attributes:a",
+    })?
+    let before = b.used
+    let r = try b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A, filter: "attributes:b" }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["filter"] }),
+    })
+    if r is .Err(e) {
+        assert e.code == .InvalidArgument
+        assert e.message == "Updating the filter field is currently unsupported in the Pub/Sub Emulator."
+    } else {
+        assert false
+    }
+    assert b.get_subscription(P_SUB_A)?.filter == "attributes:a"
+    assert b.used == before
+}
+
+priv fn ord_msg(label: str, key: str) -> google.pubsub.v1.PubsubMessage {
+    google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(label), ordering_key: key.clone() }
+}
+
+priv fn msg_text(m: google.pubsub.v1.ReceivedMessage) -> str fails { NotFound } {
+    std.text.from_utf8((m.message ?? fail NotFound {}).data) ?? ""
+}
+
+test "broker ordering blocks leased key and allows other keys" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [ord_msg("A1", "A"), ord_msg("A2", "A"), ord_msg("A3", "A"), ord_msg("B1", "B")],
+        })?
+        let r1 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r1.len() == 1 && msg_text(r1[0])? == "A1"
+        let r2 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r2.len() == 1 && msg_text(r2[0])? == "B1"
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        // Nacking A1 requeues it behind A2 and A3 (matching Java 0.8.38).
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: [r1[0].ack_id.clone()], ack_deadline_seconds: 0,
+        })?
+        let r3 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r3.len() == 1 && msg_text(r3[0])? == "A2"
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest {
+            subscription: P_SUB_A, ack_ids: [r3[0].ack_id.clone()],
+        })?
+        let r4 = lease_pull_pol(mut b, P_SUB_A, 5)?
+        assert r4.len() == 2 && msg_text(r4[0])? == "A3" && msg_text(r4[1])? == "A1"
+    }
+}
+
+test "broker ordering single batch and unordered control" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_B, topic: P_TOPIC, enable_message_ordering: false,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [ord_msg("A1", "A"), ord_msg("A2", "A"), ord_msg("B1", "B"), ord_msg("A3", "A"), ord_msg("B2", "B")],
+        })?
+        let batch = lease_pull_pol(mut b, P_SUB_A, 5)?
+        assert batch.len() == 5
+        let seen_a: Vec<str> = []
+        let seen_b: Vec<str> = []
+        for m in batch {
+            let t = msg_text(m)?
+            if t.starts_with("A") { seen_a.push(t) } else { seen_b.push(t) }
+        }
+        assert seen_a == ["A1", "A2", "A3"]
+        assert seen_b == ["B1", "B2"]
+        let u1 = lease_pull_pol(mut b, P_SUB_B, 1)?
+        let u2 = lease_pull_pol(mut b, P_SUB_B, 1)?
+        assert msg_text(u1[0])? == "A1" && msg_text(u2[0])? == "A2"
+    }
+}
+
+test "broker ordering blocks leased key and clears on delete" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let base = b.used
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("A2", "A")],
+        })?
+        let _ = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        b.delete_subscription(P_SUB_A)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A_new", "A")],
+        })?
+        let got = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert got.len() == 1 && msg_text(got[0])? == "A_new"
+        b.delete_subscription(P_SUB_A)?
+        b.delete_topic(P_TOPIC)?
+        assert b.used == base
+    }
+}
+
+test "broker ordering update mask rejected" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription {
+        name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+    })?
+    let r = try b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A, enable_message_ordering: false }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["enable_message_ordering"] }),
+    })
+    if r is .Err(e) {
+        assert e.code == .InvalidArgument
+        assert e.message == "Invalid update_mask provided in the UpdateSubscriptionRequest: the enable_message_ordering field in the Subscription is not mutable."
+    } else {
+        assert false
+    }
+    assert b.get_subscription(P_SUB_A)?.enable_message_ordering
+}
+
+test "broker ordering blocks leased key on streaming pull" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A1", "A")],
+        })?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: P_SUB_A, stream_ack_deadline_seconds: 10,
+        })?
+        let first = (b.next_stream(sid)? ?? fail NotFound {}).received_messages
+        assert first.len() == 1 && msg_text(first[0])? == "A1"
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A2", "A"), ord_msg("B1", "B")],
+        })?
+        let second = (b.next_stream(sid)? ?? fail NotFound {}).received_messages
+        assert second.len() == 1 && msg_text(second[0])? == "B1"
+        assert b.next_stream(sid)?.is_none()
+        b.stream_control(sid, google.pubsub.v1.StreamingPullRequest { ack_ids: [first[0].ack_id.clone()] })?
+        let third = (b.next_stream(sid)? ?? fail NotFound {}).received_messages
+        assert third.len() == 1 && msg_text(third[0])? == "A2"
+        b.close_waiter(sid)
+    }
+}
+
+priv fn rdur(secs: i64, nanos: i32) -> Option<google.protobuf.Duration> {
+    .Some(google.protobuf.Duration { seconds: secs, nanos })
+}
+
+priv fn rpol(min_d: Option<google.protobuf.Duration>, max_d: Option<google.protobuf.Duration>) -> Option<google.pubsub.v1.RetryPolicy> {
+    .Some(google.pubsub.v1.RetryPolicy { minimum_backoff: min_d.clone(), maximum_backoff: max_d.clone() })
+}
+
+priv fn assert_dur(got: Option<google.protobuf.Duration>, secs: i64, nanos: i32) fails { NotFound } {
+    let .Some(d) = got else { fail NotFound {} }
+    assert d.seconds == secs && d.nanos == nanos
+}
+
+test "broker retry policy validation and atomic update" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+    // Default omitted policy stays None.
+    let s0 = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_A, topic: P_TOPIC })?
+    assert s0.retry_policy.is_none()
+
+    // Empty object and min-only default to 10s / 600s.
+    let empty_n = normalize_retry_policy(google.pubsub.v1.RetryPolicy {})?
+    assert_dur(empty_n.minimum_backoff, 10, 0)?
+    assert_dur(empty_n.maximum_backoff, 600, 0)?
+    let min_only = normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(15, 0) })?
+    assert_dur(min_only.minimum_backoff, 15, 0)?
+    assert_dur(min_only.maximum_backoff, 600, 0)?
+    let zero = normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(0, 0), maximum_backoff: rdur(0, 0) })?
+    assert_dur(zero.minimum_backoff, 0, 0)?
+    assert_dur(zero.maximum_backoff, 0, 0)?
+    let frac = normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(0, 250_000_000), maximum_backoff: rdur(0, 500_000_000) })?
+    assert_dur(frac.minimum_backoff, 0, 250_000_000)?
+    assert_dur(frac.maximum_backoff, 0, 500_000_000)?
+    let edge = normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(600, 0), maximum_backoff: rdur(600, 0) })?
+    assert_dur(edge.minimum_backoff, 600, 0)?
+    assert_dur(edge.maximum_backoff, 600, 0)?
+
+    // Invalid bounds.
+    let max_only = try normalize_retry_policy(google.pubsub.v1.RetryPolicy { maximum_backoff: rdur(4, 0) })
+    if max_only is .Err(e) {
+        assert e.code == .InvalidArgument && e.message == "The value for maximum_backoff is too small. You passed 4s in the request, but the minimum value is 10s."
+    } else { assert false }
+    let rev = try normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(11, 0), maximum_backoff: rdur(10, 0) })
+    if rev is .Err(e) {
+        assert e.code == .InvalidArgument && e.message == "The value for maximum_backoff is too small. You passed 10s in the request, but the minimum value is 11s."
+    } else { assert false }
+    let neg = try normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(-1, 0), maximum_backoff: rdur(10, 0) })
+    if neg is .Err(e) {
+        assert e.code == .InvalidArgument && e.message == "The value for minimum_backoff is out of bounds. You passed -1s in the request, but the value must be between 0s and 600s."
+    } else { assert false }
+    let over = try normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(1, 0), maximum_backoff: rdur(601, 0) })
+    if over is .Err(e) {
+        assert e.code == .InvalidArgument && e.message == "The value for maximum_backoff is out of bounds. You passed 601s in the request, but the value must be between 0s and 600s."
+    } else { assert false }
+    let bad_nanos = try normalize_retry_policy(google.pubsub.v1.RetryPolicy { minimum_backoff: rdur(1, -1), maximum_backoff: rdur(10, 0) })
+    if bad_nanos is .Err(e) {
+        assert e.code == .InvalidArgument && e.message == "The value for minimum_backoff is invalid."
+    } else { assert false }
+
+    // Atomic UpdateSubscription: set, invalid leaves unchanged, ack_deadline preserves, clear.
+    let set = b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A, retry_policy: rpol(rdur(10, 0), rdur(10, 0)) }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["retry_policy"] }),
+    })?
+    let .Some(p1) = set.retry_policy else { fail NotFound {} }
+    assert_dur(p1.minimum_backoff, 10, 0)?
+    assert_dur(p1.maximum_backoff, 10, 0)?
+    let used_before = b.used
+    let bad_upd = try b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A, ack_deadline_seconds: 60, retry_policy: rpol(rdur(11, 0), rdur(10, 0)) }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds", "retry_policy"] }),
+    })
+    if bad_upd is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+    assert b.used == used_before
+    let after_bad = b.get_subscription(P_SUB_A)?
+    assert after_bad.ack_deadline_seconds == 10 && after_bad.retry_policy is .Some(_)
+
+    let ack_only = b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A, ack_deadline_seconds: 45 }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds"] }),
+    })?
+    assert ack_only.ack_deadline_seconds == 45 && ack_only.retry_policy is .Some(_)
+
+    let cleared = b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription { name: P_SUB_A }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["retry_policy"] }),
+    })?
+    assert cleared.ack_deadline_seconds == 45 && cleared.retry_policy.is_none()
+}
+
+test "broker retry backoff timers and delete cleanup" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let base = b.used
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, retry_policy: rpol(rdur(10, 0), rdur(25, 0)),
+        })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_B, topic: P_TOPIC, retry_policy: rpol(rdur(0, 0), rdur(0, 0)),
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("r") }],
+        })?
+        // 0s/0s stays immediate across 5 consecutive NACKs.
+        for _ in 0..5 {
+            let z = lease_pull_pol(mut b, P_SUB_B, 1)?
+            assert z.len() == 1
+            b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+                subscription: P_SUB_B, ack_ids: [z[0].ack_id.clone()], ack_deadline_seconds: 0,
+            })?
+        }
+        let z_final = lease_pull_pol(mut b, P_SUB_B, 1)?
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_B, ack_ids: [z_final[0].ack_id.clone()] })?
+
+        // 10s/25s: attempts 1 and 2 immediate; 2nd nack delays 10s, 3rd 20s, 4th caps at 25s.
+        let a1 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert a1.len() == 1
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: [a1[0].ack_id.clone()], ack_deadline_seconds: 0,
+        })?
+        let a2 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert a2.len() == 1
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: [a2[0].ack_id.clone()], ack_deadline_seconds: 0,
+        })?
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(9_000_000_000))
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
+        let a3 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert a3.len() == 1
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: [a3[0].ack_id.clone()], ack_deadline_seconds: 0,
+        })?
+        std.sys.Clock.Test.advance(std.time.nanos(19_000_000_000))
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
+        let a4 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert a4.len() == 1
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: [a4[0].ack_id.clone()], ack_deadline_seconds: 0,
+        })?
+        std.sys.Clock.Test.advance(std.time.nanos(24_000_000_000))
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
+        let a5 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert a5.len() == 1
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [a5[0].ack_id.clone()] })?
+
+        // Natural lease expiry triggers the same backoff, and delete during backoff cleans everything.
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("exp") }],
+        })?
+        let _ = lease_pull_pol(mut b, P_SUB_A, 1)?
+        std.sys.Clock.Test.advance(std.time.nanos(10_000_000_000))
+        let e2 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert e2.len() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(10_000_000_000))
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        assert b.next_deadline().is_some()
+        b.delete_subscription(P_SUB_A)?
+        b.delete_subscription(P_SUB_B)?
+        b.delete_topic(P_TOPIC)?
+        assert b.used == base
+        assert b.next_deadline().is_none()
+        assert b.attempts.is_empty()
+    }
+}

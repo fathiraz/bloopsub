@@ -1,0 +1,9 @@
+Package {
+    name: "bloopsub.broker"
+    caps: []
+    deps: [
+        Dep { name: "bloopsub.api" }
+        Dep { name: "google.pubsub" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

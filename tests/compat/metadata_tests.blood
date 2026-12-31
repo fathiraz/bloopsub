@@ -1,0 +1,308 @@
+namespace bloopsub.tests.compat
+
+priv fn send(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    ch.unary(method.path, body, grpc.CallOptions.default())?.payload
+}
+
+/// The status code `method` answers with: `.Ok` on success.
+priv fn code(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> grpc.Code
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = try ch.unary(method.path, body, grpc.CallOptions.default())
+    match move r {
+        .Ok(_) => .Ok,
+        .Err(e) => e.code,
+    }
+}
+
+priv fn fresh_project() -> str needs { std.sys.Clock } {
+    "projects/demo-${std.sys.Clock.now()}"
+}
+
+priv fn label(key: str, value: str) -> google.pubsub.v1.Topic_LabelsEntry {
+    google.pubsub.v1.Topic_LabelsEntry { key: key.clone(), value: value.clone() }
+}
+
+priv fn create_topic(mut ch: grpc.Channel, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = send(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: name.clone() }.encode())?
+}
+
+priv fn topic_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListTopicsRequest) -> (Vec<str>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let reply = google.pubsub.v1.ListTopicsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, req.encode())?, proto.Options {})?
+    let names: Vec<str> = []
+    for t in reply.topics { names.push(t.name.clone()) }
+    (names, reply.next_page_token.clone())
+}
+
+priv fn check_topic_duplicate(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let topic = google.pubsub.v1.Topic { name: "${fresh_project()}/topics/topic" }
+    let _ = send(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, topic.encode())?
+    assert code(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, topic.encode()) == .AlreadyExists
+}
+
+priv fn check_topic_malformed(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let topic = google.pubsub.v1.Topic { name: "demo-${std.sys.Clock.now()}-malformed" }
+    assert code(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, topic.encode()) == .InvalidArgument
+}
+
+priv fn check_topic_isolation(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let listed = fresh_project()
+    let empty = "$listed-empty"
+    let name = "$listed/topics/topic"
+    create_topic(mut ch, name)?
+    let (mine, _) = topic_names(mut ch, google.pubsub.v1.ListTopicsRequest { project: listed })?
+    assert mine.contains(name)
+    let (other, _) = topic_names(mut ch, google.pubsub.v1.ListTopicsRequest { project: empty })?
+    assert !other.contains(name)
+}
+
+priv fn check_topic_masks(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let name = "${fresh_project()}/topics/alpha"
+    let original = google.pubsub.v1.Topic { name: name.clone(), labels: [label("env", "old")] }
+    let _ = send(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, original.encode())?
+    let masks: Vec<Option<google.protobuf.FieldMask>> = [
+        .None,
+        .Some(google.protobuf.FieldMask {}),
+        .Some(google.protobuf.FieldMask { paths: ["labels"] }),
+        .Some(google.protobuf.FieldMask { paths: ["unknown_field"] }),
+    ]
+    for mask in masks {
+        let req = google.pubsub.v1.UpdateTopicRequest {
+            topic: .Some(google.pubsub.v1.Topic { name: name.clone(), labels: [label("env", "new")] }),
+            update_mask: mask.clone(),
+        }
+        assert code(mut ch, google.pubsub.v1.PUBLISHER_UPDATE_TOPIC, req.encode()) == .InvalidArgument
+    }
+    let got = google.pubsub.v1.Topic.decode(send(mut ch, google.pubsub.v1.PUBLISHER_GET_TOPIC, google.pubsub.v1.GetTopicRequest { topic: name.clone() }.encode())?, proto.Options {})?
+    assert got.labels.len() == 1 && got.labels[0].value == "old"
+}
+
+priv fn check_topic_delete(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh_project()
+    let topic = "$project/topics/alpha"
+    let name = "$project/subscriptions/alpha"
+    create_topic(mut ch, topic)?
+    let sub = google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone() }
+    let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode())?
+    let delete = google.pubsub.v1.DeleteTopicRequest { topic: topic.clone() }.encode()
+    assert code(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, delete) == .Ok
+    assert code(mut ch, google.pubsub.v1.PUBLISHER_GET_TOPIC, google.pubsub.v1.GetTopicRequest { topic: topic.clone() }.encode()) == .NotFound
+    assert code(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, delete) == .NotFound
+    for phase in 0..2 {
+        if phase == 1 { create_topic(mut ch, topic)? }
+        let req = google.pubsub.v1.ListTopicSubscriptionsRequest { topic: topic.clone() }
+        let list = google.pubsub.v1.ListTopicSubscriptionsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SUBSCRIPTIONS, req.encode())?, proto.Options {})?
+        assert list.subscriptions.is_empty() && list.next_page_token.is_empty()
+        let got = google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION, google.pubsub.v1.GetSubscriptionRequest { subscription: name.clone() }.encode())?, proto.Options {})?
+        assert got.name == name && got.topic == "_deleted-topic_"
+    }
+}
+
+priv fn sub_label(key: str, value: str) -> google.pubsub.v1.Subscription_LabelsEntry {
+    google.pubsub.v1.Subscription_LabelsEntry { key: key.clone(), value: value.clone() }
+}
+
+priv fn create_sub(mut ch: grpc.Channel, sub: google.pubsub.v1.Subscription) -> google.pubsub.v1.Subscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode())?, proto.Options {})?
+}
+
+priv fn get_sub(mut ch: grpc.Channel, name: str) -> google.pubsub.v1.Subscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.GetSubscriptionRequest { subscription: name.clone() }
+    google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION, req.encode())?, proto.Options {})?
+}
+
+priv fn sub_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListSubscriptionsRequest) -> (Vec<str>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let reply = google.pubsub.v1.ListSubscriptionsResponse.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS, req.encode())?, proto.Options {})?
+    let names: Vec<str> = []
+    for s in reply.subscriptions { names.push(s.name.clone()) }
+    (names, reply.next_page_token.clone())
+}
+
+priv fn attached_names(mut ch: grpc.Channel, req: google.pubsub.v1.ListTopicSubscriptionsRequest) -> (Vec<str>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let reply = google.pubsub.v1.ListTopicSubscriptionsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SUBSCRIPTIONS, req.encode())?, proto.Options {})?
+    (reply.subscriptions.clone(), reply.next_page_token.clone())
+}
+
+priv fn check_list_pages(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh_project()
+    let topics: Vec<str> = ["$project/topics/alpha", "$project/topics/beta"]
+    let subs: Vec<str> = ["$project/subscriptions/alpha", "$project/subscriptions/beta"]
+    for name in topics { create_topic(mut ch, name)? }
+    for name in subs { let _ = create_sub(mut ch, google.pubsub.v1.Subscription { name: name.clone(), topic: topics[0].clone() })? }
+    for leg in 0..3 {
+        let seen: Vec<str> = []
+        let token = ""
+        for page in 0..2 {
+            let (names, next) = if leg == 0 {
+                topic_names(mut ch, google.pubsub.v1.ListTopicsRequest { project: project.clone(), page_size: 1, page_token: token.clone() })?
+            } else if leg == 1 {
+                sub_names(mut ch, google.pubsub.v1.ListSubscriptionsRequest { project: project.clone(), page_size: 1, page_token: token.clone() })?
+            } else {
+                attached_names(mut ch, google.pubsub.v1.ListTopicSubscriptionsRequest { topic: topics[0].clone(), page_size: 1, page_token: token.clone() })?
+            }
+            let want = if leg == 0 { topics.contains(names[0]) } else { subs.contains(names[0]) }
+            assert names.len() == 1 && want && !seen.contains(names[0])
+            seen.push(names[0].clone())
+            assert next.is_empty() == (page == 1)
+            token = next
+        }
+    }
+}
+
+priv fn check_sub_missing_topic(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh_project()
+    let sub = google.pubsub.v1.Subscription { name: "$project/subscriptions/alpha", topic: "$project/topics/missing" }
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, sub.encode()) == .NotFound
+}
+
+priv fn check_sub_defaults(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh_project()
+    let topic = "$project/topics/alpha"
+    create_topic(mut ch, topic)?
+    let got = create_sub(mut ch, google.pubsub.v1.Subscription { topic: topic.clone() })?
+    let prefix = "$project/subscriptions/"
+    assert got.name.starts_with(prefix) && got.name.len() > prefix.len() && got.topic == topic
+    assert !got.name[prefix.len()..].contains("/")
+    assert got.ack_deadline_seconds == 10 && got.expiration_policy.is_none()
+    let retention = got.message_retention_duration.clone() ?? google.protobuf.Duration {}
+    assert retention.seconds == 604800 && retention.nanos == 0
+    let push = got.push_config.clone() ?? google.pubsub.v1.PushConfig { push_endpoint: "missing" }
+    assert push.push_endpoint.is_empty()
+    let stored = get_sub(mut ch, got.name)?
+    assert stored.name == got.name && stored.topic == topic
+}
+
+priv fn check_sub_lifecycle(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh_project()
+    let other = "$project-other"
+    let topic = "$project/topics/alpha"
+    let name = "$other/subscriptions/alpha"
+    create_topic(mut ch, topic)?
+    let original = google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone(), ack_deadline_seconds: 25, labels: [sub_label("env", "old")] }
+    let _ = create_sub(mut ch, original)?
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, original.encode()) == .AlreadyExists
+    let bad = google.pubsub.v1.Subscription { name: "bad", topic: topic.clone() }
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, bad.encode()) == .InvalidArgument
+    let update = google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(google.pubsub.v1.Subscription {
+            name: name.clone(), topic: "$project/topics/ignored", ack_deadline_seconds: 40, labels: [sub_label("env", "ignored")],
+        }),
+        update_mask: .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds"] }),
+    }
+    let updated = google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, update.encode())?, proto.Options {})?
+    let retention = updated.message_retention_duration.clone() ?? google.protobuf.Duration {}
+    assert updated.topic == topic && updated.labels == original.labels && updated.ack_deadline_seconds == 40 && retention.seconds == 604800
+    let masks: Vec<Option<google.protobuf.FieldMask>> = [
+        .None,
+        .Some(google.protobuf.FieldMask {}),
+        .Some(google.protobuf.FieldMask { paths: ["labels"] }),
+        .Some(google.protobuf.FieldMask { paths: ["topic"] }),
+        .Some(google.protobuf.FieldMask { paths: ["ack_deadline_seconds", "unknown_field"] }),
+    ]
+    for mask in masks {
+        let req = google.pubsub.v1.UpdateSubscriptionRequest {
+            subscription: .Some(google.pubsub.v1.Subscription { name: name.clone(), ack_deadline_seconds: 55 }),
+            update_mask: mask.clone(),
+        }
+        assert code(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, req.encode()) == .InvalidArgument
+    }
+    assert get_sub(mut ch, name)?.ack_deadline_seconds == 40
+    let (owned, _) = sub_names(mut ch, google.pubsub.v1.ListSubscriptionsRequest { project: other.clone() })?
+    let (foreign, _) = sub_names(mut ch, google.pubsub.v1.ListSubscriptionsRequest { project: project.clone() })?
+    let (attached, _) = attached_names(mut ch, google.pubsub.v1.ListTopicSubscriptionsRequest { topic: topic.clone() })?
+    assert owned.len() == 1 && owned[0] == name && foreign.is_empty() && attached.len() == 1 && attached[0] == name
+    let delete = google.pubsub.v1.DeleteSubscriptionRequest { subscription: name.clone() }.encode()
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, delete) == .Ok
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SUBSCRIPTION, google.pubsub.v1.GetSubscriptionRequest { subscription: name.clone() }.encode()) == .NotFound
+    assert code(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, delete) == .NotFound
+    let (after, _) = sub_names(mut ch, google.pubsub.v1.ListSubscriptionsRequest { project: other.clone() })?
+    let (detached, _) = attached_names(mut ch, google.pubsub.v1.ListTopicSubscriptionsRequest { topic: topic.clone() })?
+    assert after.is_empty() && detached.is_empty()
+}
+
+test "compat topic duplicate is already exists" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_topic_duplicate(addr)? }
+    }
+}
+
+test "compat topic malformed name is invalid" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_topic_malformed(addr)? }
+    }
+}
+
+test "compat topic list isolates projects" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_topic_isolation(addr)? }
+    }
+}
+
+test "compat topic update rejects every mask" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_topic_masks(addr)? }
+    }
+}
+
+test "compat topic delete keeps subscriptions detached" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_topic_delete(addr)? }
+    }
+}
+
+test "compat list pagination walks every list" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_list_pages(addr)? }
+    }
+}
+
+test "compat subscription missing topic is not found" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_sub_missing_topic(addr)? }
+    }
+}
+
+test "compat subscription defaults and generated name" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_sub_defaults(addr)? }
+    }
+}
+
+test "compat subscription lifecycle" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) { check_sub_lifecycle(addr)? }
+    }
+}

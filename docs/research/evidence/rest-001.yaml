@@ -1,0 +1,117 @@
+id: REST-001
+status: verified_in_part
+recorded_on: '2026-11-27'
+reference:
+  manifest: manifest.yaml
+  image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  platform: linux/arm64
+  nano_cpus: 500000000
+  memory_limit_bytes: 268435456
+  endpoint: '127.0.0.1:18085'
+setup: >-
+  Exact image with --pull=never, numeric loopback port published only at
+  127.0.0.1:18085, no credentials. Successful native ListTopics in a synthetic
+  empty project preceded REST. Missing native GetTopic was NotFound. Both
+  controls gave the same result afterward. Each REST trial was a new curl
+  process with proxies disabled and 1 s connect / 3 s total timeouts.
+observations:
+  - fixture: empty_list_http1
+    input: &list_request
+      method: GET
+      path: /v1/projects/demo-rest-6a-readiness/topics
+      accept: application/json
+      content_type: null
+      body: null
+    request_http: '1.1'
+    response_http: '1.1'
+    http_status: 200
+    media_type: application/json
+    json_shape: 'empty object ({})'
+    state_effect: 'Read-only; native ListTopics confirmed an empty project before and after.'
+    repetitions: 3
+    curl_exit_codes: [0, 0, 0]
+    expectation: reference_observed_shared_candidate
+  - fixture: empty_list_http2_prior_knowledge
+    input: *list_request
+    request_http: '2 (cleartext prior knowledge)'
+    response_http: '2'
+    http_status: 415
+    media_type: 'text/plain; charset=utf-8'
+    json_shape: null
+    body_summary: 'Plain-text response reported missing request Content-Type.'
+    state_effect: 'No mutation requested; native ListTopics still returned an empty project.'
+    repetitions: 3
+    curl_exit_codes: [0, 0, 0]
+    expectation: candidate_only_http2_capability_resolved
+http1_characterization:
+  repetitions: 3
+  setup: >-
+    Fresh synthetic project P on each repetition. One independent HTTP/1.1
+    connection per request, no proxy, redirects disabled, 3 s total timeout.
+    Accept application/json, Content-Type application/json for requests with a
+    supplied body only. Native calls used 2 s deadlines. Fixture names below
+    are relative to /v1/projects/P/. All outcomes repeated three times.
+  response_shapes:
+    successful: 'HTTP 200 application/json; shapes noted per row.'
+    routed_error: 'application/json: {"error":{"code":<HTTP status integer>,"message":<string>,"status":<canonical gRPC status name>}}; no details field in the errors below.'
+    unmatched: '404 with a plain-text Not Found line and no Content-Type header; no JSON envelope.'
+    no_response: 'No HTTP headers or body received within a bounded 3-second request; no status, version or media type to record.'
+  cases:
+    # Tag, method, path suffix, input, response status/shape, state or cross-check
+    - [shared_candidate, PUT, topics/alpha, omitted body, '200 name only', native Get OK with matching name]
+    - [shared_candidate, PUT, topics/bravo, '{}', '200 name only', native Get OK with matching name]
+    - [shared_candidate, PUT, topics/labels, 'labels {synthetic: original}', '200 name and labels', REST Get returned matching labels]
+    - [shared_candidate, GET, topics/labels, none, '200 name and labels', original labels]
+    - [envelope_ruling, PUT, topics/labels, 'duplicate with {synthetic: duplicate}', '409 routed ALREADY_EXISTS', native Get original labels unchanged]
+    - [envelope_ruling, GET, topics/missing, none, '404 routed NOT_FOUND', missing resource]
+    - [envelope_ruling, DELETE, topics/missing, none, '404 routed NOT_FOUND', already absent]
+    - [shared_candidate, GET, topics, none, '200 topics array', 'alpha, bravo and labels present']
+    - [envelope_ruling, PATCH, topics/labels, labels mask with new labels, '400 routed INVALID_ARGUMENT', native Get original labels unchanged]
+    - [envelope_ruling, PATCH, topics/labels, 'absent mask; empty mask; unknownField mask; {} (independent requests)', '400 routed INVALID_ARGUMENT in each', native Get original labels unchanged after each]
+    - [envelope_ruling, PATCH, topics/missing, labels mask, '404 routed NOT_FOUND', native Get NotFound]
+    - [known_difference, PATCH, topics/labels, 'messageRetentionDuration mask and 3600s value', '200 name, unchanged labels and messageRetentionDuration', native Get retention 3600 seconds; unsupported update in the candidate]
+    - [envelope_ruling, PUT, topics/topic_malformed_json, 'incomplete labels JSON', '400 routed INVALID_ARGUMENT', native Get NotFound]
+    - [envelope_ruling, PUT, topics/topic_unknown_field, 'notAField=true', '400 routed INVALID_ARGUMENT', native Get NotFound]
+    - [path_ruling, PUT, topics/conflict-path, body name P-other/topics/conflict-body, no_response, native Get NotFound on both names immediately afterward]
+    - [shared_candidate, GET, 'topics/%61lpha', percent-encoded unreserved character, '200 name alpha', read-only]
+    - [path_ruling, GET, 'topics/alpha%2Fbravo', escaped slash in topic ID, '404 unmatched', read-only]
+    - [path_ruling, PUT, 'topics/alpha%2Fbravo', 'escaped slash in topic ID; {}', '404 unmatched', native Get matching alpha and bravo unchanged]
+    - [path_ruling, GET, not-a-resource, unknown URI, '404 unmatched', read-only]
+    - [path_ruling, POST, topics/alpha, 'wrong method; {}', '404 unmatched', native Get alpha unchanged]
+    - [shared_candidate, DELETE, topics/bravo, none, '200 {}', native Get NotFound]
+    - [envelope_ruling, DELETE, topics/bravo, repeated delete, '404 routed NOT_FOUND', resource already removed]
+    - [envelope_ruling, PUT, subscriptions/omitted, omitted body, '400 routed INVALID_ARGUMENT', native Get NotFound]
+    - [envelope_ruling, PUT, subscriptions/empty, '{}', '400 routed INVALID_ARGUMENT', native Get NotFound]
+    - [envelope_ruling, PUT, subscriptions/missing, topic P/topics/missing, '404 routed NOT_FOUND', native Get NotFound]
+    - [shared_candidate, PUT, subscriptions/alpha, 'topic alpha, ackDeadlineSeconds=25 and original label', '200 subscription object', native Get name/topic/labels and deadline 25]
+    - [shared_candidate, PUT, subscriptions/bravo, 'topic alpha and ack_deadline_seconds=35', '200 subscription object with camelCase deadline', native Get deadline 35]
+    - [shared_candidate, GET, subscriptions/alpha, none, '200 subscription object', 'name, topic, labels, pushConfig {}, messageRetentionDuration 604800s, ackDeadlineSeconds 25']
+    - [envelope_ruling, PUT, subscriptions/alpha, duplicate with deadline 60, '409 routed ALREADY_EXISTS', native Get deadline 25 unchanged]
+    - [shared_candidate, PATCH, subscriptions/alpha, 'updateMask=ackDeadlineSeconds; deadline 40 and unmasked labels', '200 subscription object', native Get deadline 40 and original labels]
+    - [shared_candidate, PATCH, subscriptions/alpha, 'update_mask=ackDeadlineSeconds; ack_deadline_seconds=45', '200 subscription object with camelCase deadline', native Get deadline 45]
+    - [envelope_ruling, PATCH, subscriptions/alpha, 'absent, empty, mixed known/unknown, or labels masks (independent requests)', '400 routed INVALID_ARGUMENT in each', native Get original labels and deadline 45 after each]
+    - [path_ruling, PATCH, subscriptions/alpha, 'body subscription.name P-other/subscriptions/conflict, ackDeadlineSeconds=55 and updateMask=ackDeadlineSeconds', no_response, native Get URL deadline still 45 and body name NotFound immediately afterward]
+    - [shared_candidate, GET, subscriptions, none, '200 subscriptions array of objects', alpha and bravo present]
+    - [shared_candidate, GET, topics/alpha/subscriptions, none, '200 subscriptions array of full-name strings', alpha and bravo present]
+    - [shared_candidate, GET, 'topics; subscriptions; topics/alpha/subscriptions (separate routes)', 'pageSize=1; then pageSize=1 with returned pageToken', '200 one item each, first has nextPageToken, last omits token', all expected items exactly once on each route]
+    - [shared_candidate, GET, 'topics; subscriptions; topics/alpha/subscriptions (separate routes)', page_size=1, '200 one item and nextPageToken', same first membership as pageSize=1]
+    - [known_difference, GET, 'topics; subscriptions; topics/alpha/subscriptions (separate routes)', 'pageSize=1&pageToken=%21invalid%21', '200 first page as if token omitted', 'read-only; the candidate rejects malformed pagination tokens']
+    - [envelope_ruling, POST, 'topics/alpha:publish', 'messages[0].data=%%%', '400 routed INVALID_ARGUMENT', native immediate Pull empty]
+    - [envelope_ruling, POST, 'topics/missing:publish', 'messages[0].data=aGVsbG8=', '404 routed NOT_FOUND', native immediate Pull on alpha subscription empty]
+    - [shared_candidate, POST, 'topics/alpha:publish', 'messages[0].data=aGVsbG8=', '200 messageIds array of one nonempty ID', native Pull matched the REST publish ID and decoded hello; native ACK succeeded]
+    - [shared_candidate, POST, 'subscriptions/alpha:pull', 'maxMessages=1 and returnImmediately=true after native publish', '200 receivedMessages with ackId and message data/messageId/publishTime', message data bGVhc2U= with native publish identity]
+    - [shared_candidate, POST, 'subscriptions/alpha:modifyAckDeadline', 'ackIds=[first lease]; ackDeadlineSeconds=0', '200 {}', subsequent REST Pull redelivered]
+    - [shared_candidate, POST, 'subscriptions/alpha:pull', 'max_messages=1 and return_immediately=true after nack', '200 receivedMessages and camelCase field names', original message ID and data with distinct ackId]
+    - [shared_candidate, POST, 'subscriptions/alpha:acknowledge', 'ack_ids=[current lease]', '200 {}', native immediate Pull empty]
+    - [shared_candidate, POST, 'subscriptions/alpha:pull', 'maxMessages=1 and returnImmediately=true after ACK', '200 {}', no redelivery in observed window]
+    - [shared_candidate, DELETE, subscriptions/bravo, none, '200 {}', native Get NotFound and REST association list excludes bravo]
+    - [envelope_ruling, DELETE, subscriptions/bravo, repeated delete, '404 routed NOT_FOUND', resource already removed]
+    - [shared_candidate, GET, topics/alpha/subscriptions, after deleting bravo, '200 subscriptions array of full-name strings', alpha only]
+normalization: >-
+  Compared version, status, media, JSON keys and stable values. Checked opaque
+  IDs by presence/equality and lease rotation, page tokens by presence/use,
+  and timestamps by presence. Error prose is not an assertion. No claim about
+  other HTTP/2 variants or mutations after the bounded conflict observation.
+confidence: High for these exact requests and observation windows on the pinned image.

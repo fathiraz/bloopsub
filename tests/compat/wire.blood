@@ -1,0 +1,55 @@
+namespace bloopsub.tests.compat
+
+
+
+/// The normal Channel has a fixed outbound HTTP/2 queue. Drive h2 directly for
+/// large sends and for deadlines that must expire on the server first.
+pub fn wire_call(addr: std.sys.SocketAddr, payload: Option<Vec<u8>>) -> (str, Vec<u8>)
+    needs { std.sys.Net } fails { std.sys.IoError, http.H2Error, grpc.Status, http.BadUrl, NotFound } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let cfg = http.H2Config.streaming()
+    cfg.max_send_body = bloopsub.api.wire.MAX_MESSAGE_BYTES
+    cfg.max_send_buffered = bloopsub.api.wire.MAX_MESSAGE_BYTES
+    let client = http.H2Conn.open(.Client, cfg, mut tx)
+    let body: Vec<u8> = []
+    let path = if payload.is_some() { google.pubsub.v1.PUBLISHER_PUBLISH.path } else { google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path }
+    let req = http.H2Message.request(.Post, http.parse_url("http://${addr.text()}$path")?)?
+    req.headers.push(http.H2Field.new("content-type", "application/grpc"))
+    req.headers.push(http.H2Field.new("te", "trailers"))
+    if payload is .Some(data) {
+        req.body = grpc.frame_message(data, .Identity, grpc.EnvelopeLimits { max_send_message_bytes: bloopsub.api.wire.MAX_MESSAGE_BYTES })?
+        let id = client.open_stream(req.headers, false, mut tx)?
+        client.send_data(id, req.body, true, mut tx)?
+    } else {
+        req.headers.push(http.H2Field.new("grpc-timeout", "200m"))
+        let _ = client.open_stream(req.headers, false, mut tx)?
+    }
+    loop {
+        if !tx.is_empty() {
+            std.sys.Net.send(fd, tx)?
+            tx.clear()
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { fail NotFound {} }
+        let at: u64 = 0
+        while at < rx.len() {
+            let .Some(event) = client.receive_stream(rx, mut at, mut tx)? else { break }
+            let fields = match move event {
+                .Headers { headers, .. } => move headers,
+                .Trailers { trailers, .. } => move trailers,
+                .Data { bytes, .. } => {
+                    for byte in bytes { body.push(byte) }
+                    continue
+                },
+                .Reset { code, .. } => return ("reset-$code", []),
+                _ => continue,
+            }
+            for f in fields {
+                if f.named("grpc-status") { return (std.text.from_utf8(f.value) ?? "", move body) }
+            }
+        }
+        rx.consume(at)
+    }
+}

@@ -1,0 +1,327 @@
+namespace bloopsub.broker
+
+pub const MAX_SUBSCRIPTION_OUTSTANDING: u64 = 10_000
+pub const PULL_BATCH_BYTES: u64 = 4_194_304
+pub const PULL_SINGLE_BYTES: u64 = 11_534_336
+
+priv struct Lease {
+    msg_id: u64
+    sub: str
+    generation: u64
+    ordering_key: str
+    stream: Option<u64>
+    msg_bytes: u64
+    slot: u64
+}
+
+priv fn saturating_add_secs(now_ns: u64, seconds: u64) -> u64 {
+    let delta = if seconds > std.u64.MAX / 1_000_000_000 { std.u64.MAX } else { seconds * 1_000_000_000 }
+    if delta > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + delta }
+}
+
+priv fn sub_tag(name: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(name)))
+}
+
+priv fn make_ack_id(generation: u64, tag: str, seq: u64) -> str {
+    "$generation.$tag-$seq"
+}
+
+priv fn invalid_ack(ack_id: str) -> bloopsub.api.wire.Status {
+    bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid ack id (ack_id=$ack_id)" }
+}
+
+priv fn parse_canonical_u64(s: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if s.is_empty() || s.byte(0) < '1' || s.byte(0) > '9' {
+        fail std.Malformed { at: 0 }
+    }
+    std.num.parse_u64(s)?
+}
+
+/// Format is `"<generation>.<sha256_hex(sub_name)>-<lease_seq>"`.
+/// Foreign subscription tags fail `INVALID_ARGUMENT`; older generations of the
+/// same subscription pass validation and no-op because `lease_seq` is broker-wide.
+priv fn parse_ack_id(ack_id: str, expected_tag: str, max_generation: u64) -> u64 fails { bloopsub.api.wire.Status } {
+    let dot = ack_id.find(".") ?? fail invalid_ack(ack_id)
+    let dash = ack_id.find("-") ?? fail invalid_ack(ack_id)
+    if dash <= dot + 1 || dash + 1 >= ack_id.len() { fail invalid_ack(ack_id) }
+    let gen = parse_canonical_u64(ack_id[0..dot].clone()) ?? fail invalid_ack(ack_id)
+    let seq = parse_canonical_u64(ack_id[dash + 1..].clone()) ?? fail invalid_ack(ack_id)
+    if gen > max_generation { fail invalid_ack(ack_id) }
+    if ack_id[dot + 1..dash].clone() != expected_tag {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid ack id" }
+    }
+    seq
+}
+
+priv fn validate_ack_ids(ids: [str], sub_name: str, max_generation: u64) -> Vec<u64> fails { bloopsub.api.wire.Status } {
+    let tag = sub_tag(sub_name)
+    let seqs = Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        seqs.push(parse_ack_id(id, tag, max_generation)?)
+    }
+    seqs
+}
+
+priv fn mark_ready(mut b: Broker, sub: str) {
+    push_ready(mut b, sub)
+    if b.waiter_count() == 0 { return }
+    for id in b.waiters.keys_view() {
+        if b.waiters.get_view(id) is .Some(w) {
+            if w.request.subscription == sub { let _ = b.ready.insert(id) }
+        }
+    }
+}
+
+priv fn sub_lease_count(b: Broker, sub: str) -> u64 {
+    if b.sub_leases.get_view(sub) is .Some(set) { set.len() } else { 0 }
+}
+
+priv fn add_sub_lease(mut b: Broker, sub: str, seq: u64) {
+    let set = b.sub_leases.remove(sub) ?? std.Set.new()
+    let _ = set.insert(seq)
+    b.sub_leases.insert(sub.clone(), move set)
+}
+
+priv fn remove_sub_lease(mut b: Broker, sub: str, seq: u64) {
+    let .Some(set) = b.sub_leases.remove(sub) else { return }
+    let _ = set.remove(seq)
+    if set.len() > 0 {
+        b.sub_leases.insert(sub.clone(), move set)
+    }
+}
+
+priv fn detach_lease(mut b: Broker, seq: u64, cancel_timer: bool) -> Option<Lease> {
+    let .Some(lease) = b.leases.remove(seq) else { return .None }
+    if cancel_timer { deadline_cancel(mut b.deadlines, lease.slot) }
+    if lease.stream is .Some(sid) { release_stream_credit(mut b, sid, lease.msg_bytes) }
+    ordering_release(mut b, lease.generation, lease.ordering_key)
+    remove_sub_lease(mut b, lease.sub, seq)
+    .Some(move lease)
+}
+
+priv fn release_lease(mut b: Broker, seq: u64, settle: bool, cancel_timer: bool, wake: bool, now_ns: u64) {
+    let .Some(lease) = detach_lease(mut b, seq, cancel_timer) else { return }
+    let pushed = b.pushing.lookup(lease.sub) == .Some(seq)
+    if pushed { let _ = b.pushing.remove(lease.sub) }
+    if settle {
+        retry_settle(mut b, lease.generation, lease.msg_id)
+        settle_share(mut b, lease.sub, lease.msg_id)
+    } else {
+        retry_requeue_or_delay(mut b, lease.msg_id, lease.sub, lease.generation, now_ns, pushed)
+    }
+    if wake { mark_ready(mut b, lease.sub) }
+}
+
+pub fn Broker.next_deadline(b: Broker) -> Option<u64> {
+    deadline_next(b.deadlines)
+}
+
+/// Expires every active lease at or before `now_ns`, returning its message to
+/// its subscription queue and waking waiters on affected subscriptions.
+pub fn Broker.expire(mut b: Broker, now_ns: u64) -> u64 {
+    let expired: u64 = 0
+    loop {
+        let .Some(seq) = deadline_pop_due(mut b.deadlines, now_ns) else { break }
+        if seq >= RETRY_TAG {
+            retry_pop_due(mut b, seq)
+        } else {
+            release_lease(mut b, seq, false, false, true, now_ns)
+        }
+        expired += 1
+    }
+    expired
+}
+
+priv fn require_subscription(b: Broker, name: str) fails { bloopsub.api.wire.Status } {
+    validate(name, "subscriptions")?
+    if !b.subs.contains(name) {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    }
+}
+
+priv fn apply_ack(mut b: Broker, sub: str, seqs: [u64]) {
+    for seq in seqs {
+        let owned = if b.leases.get_view(seq) is .Some(l) { l.sub == sub } else { false }
+        if owned { release_lease(mut b, seq, true, true, true, 0) }
+    }
+}
+
+priv fn apply_modack(mut b: Broker, sub: str, seqs: [u64], seconds: i32, now_ns: u64) {
+    if seconds == 0 {
+        for seq in seqs {
+            let owned = if b.leases.get_view(seq) is .Some(l) { l.sub == sub } else { false }
+            if owned { release_lease(mut b, seq, false, true, true, now_ns) }
+        }
+        return
+    }
+    let due_ns = saturating_add_secs(now_ns, seconds.to_u64())
+    for seq in seqs {
+        if b.leases.get_view(seq) is .Some(l) {
+            if l.sub == sub { deadline_update(mut b.deadlines, l.slot, due_ns) }
+        }
+    }
+}
+
+pub fn Broker.acknowledge(mut b: Broker, req: google.pubsub.v1.AcknowledgeRequest)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    require_subscription(b, req.subscription)?
+    attached(b, req.subscription, "Subscription is detached.")?
+    if req.ack_ids.is_empty() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "No ack ids specified." }
+    }
+    let seqs = validate_ack_ids(req.ack_ids, req.subscription, b.generation)?
+    let _ = b.expire(std.sys.Clock.now())
+    if exactly_once(b, req.subscription) {
+        let v = judge(b, req.subscription, req.ack_ids, seqs, true, [])
+        apply_ack(mut b, req.subscription, v.live)
+        return check_verdict(v)?
+    }
+    apply_ack(mut b, req.subscription, seqs)
+}
+
+pub fn Broker.modify_ack_deadline(mut b: Broker, req: google.pubsub.v1.ModifyAckDeadlineRequest)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    require_subscription(b, req.subscription)?
+    attached(b, req.subscription, "Subscription is detached")?
+    if req.ack_ids.is_empty() {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "No ack ids specified" }
+    }
+    if req.ack_deadline_seconds < 0 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Ack deadline cannot be negative" }
+    }
+    if req.ack_deadline_seconds > 600 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "modified deadline must be between 0 and 600 seconds" }
+    }
+    let seqs = validate_ack_ids(req.ack_ids, req.subscription, b.generation)?
+    let now = std.sys.Clock.now()
+    let _ = b.expire(now)
+    if exactly_once(b, req.subscription) {
+        let v = judge(b, req.subscription, req.ack_ids, seqs, false, [])
+        apply_modack(mut b, req.subscription, v.live, req.ack_deadline_seconds, now)
+        return check_verdict(v)?
+    }
+    apply_modack(mut b, req.subscription, seqs, req.ack_deadline_seconds, now)
+}
+
+priv fn wire_entry_bytes(msg: google.pubsub.v1.ReceivedMessage) -> u64 {
+    let body = msg.encoded_len()
+    1 + proto.size_varint(body) + body
+}
+
+priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns: u64, stream_id: Option<u64>)
+    -> google.pubsub.v1.PullResponse fails { bloopsub.api.wire.Status } {
+    if request.max_messages == 0 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "No max_messages specified" }
+    }
+    if request.max_messages < 0 {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid maxMessages" }
+    }
+    let .Some(sub) = b.subs.get_view(request.subscription) else {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    }
+    let track_attempts = sub.dead_letter_policy.is_some()
+    let deadline_s = sub.ack_deadline_seconds
+    let ordered = sub.enable_message_ordering
+    let _ = b.expire(now_ns)
+    let active = sub_lease_count(b, request.subscription)
+    let result = google.pubsub.v1.PullResponse {}
+    if active >= MAX_SUBSCRIPTION_OUTSTANDING { return result }
+    let credit = MAX_SUBSCRIPTION_OUTSTANDING - active
+    let limit = std.num.min(request.max_messages.to_u64(), credit)
+    let stream_count: u64 = 0
+    let stream_bytes: u64 = 0
+    let stream_max_bytes: u64 = std.u64.MAX
+    if stream_id is .Some(sid) {
+        let .Some(s) = b.streams.get_view(sid) else { return result }
+        if s.count >= s.max_count { return result }
+        limit = std.num.min(s.max_count - s.count, credit)
+        deadline_s = s.deadline_seconds
+        stream_count = s.count
+        stream_bytes = s.bytes
+        stream_max_bytes = s.max_bytes
+    }
+    let q = b.queues.remove(request.subscription) ?? fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    let generation = b.generations.lookup(request.subscription) ?? 0
+    let tag = sub_tag(request.subscription)
+    let chosen_ids: Vec<u64> = []
+    let chosen_keys: Vec<str> = []
+    let chosen_weights: Vec<u64> = []
+    let chosen_msgs: Vec<google.pubsub.v1.ReceivedMessage> = []
+    let skipped: Vec<u64> = []
+    let wire_bytes: u64 = 0
+    let credit_bytes: u64 = 0
+    while chosen_msgs.len() < limit {
+        let .Some(id) = q.pop_front() else { break }
+        let .Some(item) = b.messages.get_view(id) else { continue }
+        if ordered && ordering_is_blocked(b, generation, item.message.ordering_key) {
+            skipped.push(id)
+            continue
+        }
+        let weight = if stream_id.is_some() { item.message.encoded_len() } else { 0 }
+        if stream_id.is_some() {
+            let singleton = chosen_msgs.is_empty() && stream_count == 0
+            let avail = if stream_bytes + credit_bytes >= stream_max_bytes { 0 } else { stream_max_bytes - stream_bytes - credit_bytes }
+            if !singleton && weight > avail {
+                q.push_front(id)
+                break
+            }
+        }
+        let seq = b.lease_seq + chosen_msgs.len() + 1
+        let delivery = google.pubsub.v1.ReceivedMessage {
+            delivery_attempt: if track_attempts { (b.attempts.lookup(attempt_key(generation, id)) ?? 0).to_i32() + 1 } else { 0 },
+            ack_id: make_ack_id(generation, tag, seq),
+            message: .Some(item.message.clone()),
+        }
+        let size = wire_entry_bytes(delivery)
+        if chosen_msgs.is_empty() && size > PULL_SINGLE_BYTES {
+            q.push_front(id)
+            for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
+            b.queues.insert(request.subscription.clone(), move q)
+            fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "message exceeds the Pull response limit" }
+        }
+        if wire_bytes + size > PULL_BATCH_BYTES && !chosen_msgs.is_empty() {
+            q.push_front(id)
+            break
+        }
+        wire_bytes += size
+        credit_bytes += weight
+        chosen_ids.push(id)
+        chosen_keys.push(if ordered { item.message.ordering_key.clone() } else { "" })
+        chosen_weights.push(weight)
+        chosen_msgs.push(move delivery)
+    }
+    if !deadline_has_capacity(b.deadlines, chosen_ids.len()) {
+        for i in 0..chosen_ids.len() {
+            q.push_front(chosen_ids[chosen_ids.len() - 1 - i])
+        }
+        for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
+        b.queues.insert(request.subscription.clone(), move q)
+        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Lease timer capacity exceeded" }
+    }
+    for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
+    b.queues.insert(request.subscription.clone(), move q)
+    let due_ns = saturating_add_secs(now_ns, deadline_s.to_u64())
+    for i in 0..chosen_ids.len() {
+        let seq = b.lease_seq + 1
+        let slot = deadline_push(mut b.deadlines, seq, due_ns)?
+        b.lease_seq = seq
+        let okey = chosen_keys[i].clone()
+        b.leases.insert(seq, Lease {
+            msg_id: chosen_ids[i],
+            sub: request.subscription.clone(),
+            generation,
+            ordering_key: okey.clone(),
+            stream: stream_id,
+            msg_bytes: chosen_weights[i],
+            slot,
+        })
+        ordering_acquire(mut b, generation, okey)
+        add_sub_lease(mut b, request.subscription, seq)
+    }
+    if stream_id is .Some(sid) {
+        if !chosen_ids.is_empty() { add_stream_credit(mut b, sid, chosen_ids.len(), credit_bytes) }
+    }
+    result.received_messages = move chosen_msgs
+    result
+}

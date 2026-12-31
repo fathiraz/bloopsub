@@ -1,0 +1,63 @@
+id: LOCAL-WORKFLOW-001
+status: reference_verified_in_part_gate_closed
+recorded_on: '2026-11-28'
+reference:
+  manifest: manifest.yaml
+  image_index_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  platform: linux/arm64
+  local_image_id: sha256:7c2ad26c69f33f415849d3828c6db1abb71901ad8362085949d26db186e3da37
+  arm64_child: 'Manifest pin recorded; local Docker graph did not expose that descriptor independently. The index digest, selected platform and actual config ID were checked.'
+  sdk: '594.0.1'
+  emulator: '0.8.38'
+  resources: '0.5 CPU; 268435456 bytes memory and equal memory+swap; disposable --rm container'
+  http: 'HTTP/1.1 on 127.0.0.1:18085; curl network connect cap 1s, total cap 3s; native RPC cap 1.5s'
+  callback: 'Owned Python HTTP server in the same container, on unexposed 127.0.0.1:28085'
+  native_readiness: 'ListTopics on projects/demo-workflow-readiness returned OK and {} before measured requests. Later independent control failures invalidated affected samples.'
+related: push-001.yaml
+body_fixture:
+  legacy_exact_shape: >-
+    {'topic':'projects/P/topics/source','ackDeadlineSeconds':60,'pushConfig':{'pushEndpoint':'http://127.0.0.1:28085/R/ack204'},'deadLetterPolicy':{'deadLetterTopic':'projects/P/topics/dead','maxDeliveryAttempts':5}}
+  strict_exact_shape: >-
+    {"topic":"projects/P/topics/source","ackDeadlineSeconds":60,"pushConfig":{"pushEndpoint":"http://127.0.0.1:28085/R/ack204"},"deadLetterPolicy":{"deadLetterTopic":"projects/P/topics/dead","maxDeliveryAttempts":5}}
+  normalization: P is the isolated synthetic project ID; R is the trial number. Create is PUT /v1/projects/P/subscriptions/replace with Content-Type application/json. Bodies differ only in their quote delimiters. Logs stay outside the repository.
+  independent_state: 'Native Get returned matching name, source, wrapped push endpoint, 60s ACK deadline, target and maxDeliveryAttempts=5; implicit retention read back as 604800s.'
+  comparison_contract: 'Statuses and canonical code names, not error messages, opaque IDs or curl exit alone. In this lab curl without --fail returned 0 on routed 4xx.'
+setup_cases:
+  # Complete pairs are the REST result plus the claimed native observation.
+  - {id: LW-TOPIC, input: 'Bodyless PUT topics/source, topics/dead, topics/self-topic', result: '200 name only; native Get matched. Source/dead each 2 immediate Get OK, 1 deadline; self-topic 3 immediate Get OK.', trials: 3, disposition: unobserved, note: 'Full three-pair evidence for source/dead incomplete.'}
+  - {id: LW-DUP-TOPIC, input: 'Second bodyless PUT topics/source', result: '409 ALREADY_EXISTS; native Get still OK with original name.', trials: 3, complete_pairs: 3, disposition: shared}
+  - {id: LW-DELETE-MISSING, input: 'DELETE subscriptions/replace before create', result: '404 NOT_FOUND; native Get NotFound.', trials: 3, complete_pairs: 3, disposition: shared}
+  - {id: LW-LEGACY, input: legacy_exact_shape, result: '200 and matching configured metadata on native Get.', trials: 3, complete_pairs: 2, disposition: unobserved, note: 'Observed twice; remaining sample timed out with no independently verified result.'}
+  - {id: LW-DELETE, input: 'DELETE subscriptions/replace after legacy create', result: '200 empty object; native Get NotFound.', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-STRICT, input: strict_exact_shape, result: '200 after deletion; native Get matched legacy metadata.', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-DUP-SUB, input: 'PUT same subscription with strict body and deadline 70', result: '409 ALREADY_EXISTS; native Get retained 60.', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-MISSING-CREATE, input: 'Strict body with deadLetterTopic naming an absent target (60s/5)', result: '404 NOT_FOUND, independently NotFound, two setup cases and one independently named edge case; one setup trial timed out.', trials: 4, complete_pairs: 3, disposition: shared}
+  - {id: LW-SELF-CREATE, input: 'Strict body with existing source=deadLetterTopic=topics/self-topic, 60s/5', result: '200 and native Get retained self-target in one setup and one edge case. The two incomplete setup calls timed out.', trials: 4, complete_pairs: 2, disposition: unobserved}
+syntax_base: 'Legacy exact shape unless indicated; each case gets a fresh subscription. Notes describe only the tested grammar, not a general JSON extension.'
+syntax_cases:
+  # Except where noted, each row had 3 attempts with 2 matching REST and native results; the third was not verified.
+  - {id: LW-MIXED, input: 'Strict body, only the top-level topic key is single quoted', result: '200; native metadata matches', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-APOSTROPHE, input: 'Strict body plus double-quoted labels.note with literal apostrophe (it''s)', result: '200; native labels.note is it''s', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-APOSTROPHE, input: 'Single-quoted labels.note: ''it\''s''', result: '200; native labels.note is it''s', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-DOUBLE-ESC, input: 'Single-quoted labels.note: ''say \"hi\"''', result: '200; native labels.note is say "hi"', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-DOUBLE-RAW, input: 'Single-quoted labels.note: ''say "hi"''', result: '200; native labels.note is say "hi"', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-BACKSLASH, input: 'Single-quoted labels.note: ''a\\b''', result: '200; native labels.note has one literal backslash', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-UNICODE, input: 'Single-quoted labels.note: ''a\u0062''', result: '200; native labels.note is ab', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-SLASH, input: 'Single-quoted labels.note: ''a\/b''', result: '200; native labels.note is a/b', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-SQ-NEWLINE, input: 'Single-quoted labels.note: ''a\nb''', result: '200; native label contains one newline between a and b', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-TRUNCATED, input: 'Remove last closing brace from legacy body', result: '400 INVALID_ARGUMENT; native Get NotFound', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-UNKNOWN, input: 'Append a top-level notAField=true within the legacy body', result: '400 INVALID_ARGUMENT; native Get NotFound', trials: 3, complete_pairs: 2, disposition: unobserved}
+  - {id: LW-TRAILING, input: 'Append a space and {} after the full legacy object', result: 'Reference 200 with actual creation confirmed by native Get. Approved design requires rejection/no mutation.', trials: 3, complete_pairs: 2, disposition: candidate-only}
+  - {id: LW-DUP-KEY, input: 'Append a second ackDeadlineSeconds=70 within the legacy body', result: 'Reference 200 once; native deadline was 70. Other samples did not prove state. Approved design requires rejection/no mutation.', trials: 3, complete_pairs: 1, disposition: candidate-only}
+syntax_not_extrapolated: 'No blanket grammar for bare keys, comments, trailing commas, other escapes, other routes or other settings.'
+sequenced_integrated_followup:
+  id: LW-LEGACY-TO-DLQ
+  input: 'Fresh project: bodyless source and target topic PUTs; PUT a new subscription named replace using the single-quoted shape with a synthetic retry500 endpoint, 60-second ACK deadline and max attempts 5; read back natively; publish once. No initial DELETE or source Pull before terminal observation. Delete/create behavior is recorded separately in setup_cases.'
+  reference: 'Same cached pinned index/config and Linux arm64 selection, loopback mapping and resource caps. Live SDK 594.0.1 and emulator 0.8.38 verified before emulator startup in completed trials; independent native readiness bracketed measurement. Standalone arm64 child descriptor was not independently verified.'
+  measured: 'Three matching complete trials accepted the legacy create and read back the configured name, topic, endpoint, deadline and policy; see PUSH-INTEGRATED-LEGACY in push-001.yaml for delivery observations.'
+  repeats:
+    original_batch: {planned: 3, complete: 2, prerequisite_timeout: 1}
+    authorized_replacement: {planned: 1, complete: 1}
+    matching_completed: 3
+  disposition: shared
+  note: 'Independent review verified the same predeclared inputs, controls, limits and callback/measurement code in the original two completed slots and one authorized replacement. The original third slot timed out at live version verification before emulator or callback launch and before any API calls; it remains recorded and is not a behavior sample. Earlier nonidentical trials do not count. Owned cleanup verified for each attempt.'

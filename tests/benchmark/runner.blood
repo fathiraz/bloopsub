@@ -1,0 +1,172 @@
+namespace bloopsub.tests.benchmark
+
+priv const SUITES: [str; 13] = ["net", "meta", "delivery", "policies", "push", "replay", "advanced", "finite", "sustained", "size", "concurrency", "startup", "process"]
+priv const SUITE_NS: u64 = 1_800_000_000_000
+
+priv fn select(args: Vec<str>) -> Vec<str> fails { Invalid } {
+    let known = SUITES.to_vec()
+    for a in args {
+        if !known.contains(a) { fail Invalid { reason: "unknown suite $a" } }
+    }
+    let out: Vec<str> = []
+    for s in known {
+        if args.is_empty() || args.contains(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn describe() -> Manifest needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let machine = if std.os.target() is .MacOs {
+        "${output("sysctl", ["-n", "hw.model"])?}, ${output("sysctl", ["-n", "hw.ncpu"])?} CPUs, ${number(output("sysctl", ["-n", "hw.memsize"])?)? / 1_073_741_824} GiB RAM"
+    } else {
+        "${output("nproc", [])?} CPUs"
+    }
+    let sdk: Vec<str> = []
+    for line in output("gcloud", ["version"])?.lines() {
+        if line.starts_with("Google Cloud SDK") || line.starts_with("pubsub-emulator") { sdk.push(line.clone()) }
+    }
+    Manifest {
+        host: "${output("uname", ["-sm"])?}, $machine, no resource limits",
+        versions: "${output("blood", ["--version"])?} / ${std.text.join(sdk, " / ")}",
+        binary_sha256: std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(BINARY)?)),
+        recorded: std.time.format_rfc3339(std.sys.Clock.wall()),
+        workload: "",
+    }
+}
+
+/// Runs one suite in its own process, so a failed assertion cannot strand the servers.
+priv fn run_suite(name: str, info: Manifest, callback: str, log: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let args: Vec<str> = [
+        "BLOOPSUB_BENCH=1", "BLOOD_NO_VERDICT_CACHE=1", "BENCH_JAVA=$JAVA_AT", "BENCH_BLOOD=$BLOOD_AT",
+        "BENCH_HOST=${info.host}", "BENCH_VERSIONS=${info.versions}", "BENCH_SHA256=${info.binary_sha256}", "BENCH_RECORDED=${info.recorded}",
+        "PUBSUB_TEST_CALLBACK_BASE_URL=$callback", "PUBSUB_TEST_CALLBACK_LOG=$log",
+        "blood", "--frozen", "test", "--release", "-k", "bench $name", "--timeout", "1700",
+    ]
+    let child = launch("env", args, false)?
+    defer std.sys.IoChild.abort(move child)
+    let deadline = std.sys.Clock.now() + SUITE_NS
+    loop {
+        uninterrupted(signals)?
+        in_time(deadline)?
+        if child.wait_within(200_000_000)? is .Some(exit) {
+            if exit is .Code(0) { return }
+            let seen = std.bytes.Bytes.new()
+            while (child.read_stdout_within(mut seen, 100_000_000) ?? 0) > 0 {}
+            while (child.read_stderr_within(mut seen, 100_000_000) ?? 0) > 0 {}
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(seen))
+            fail Invalid { reason: "suite failed" }
+        }
+    }
+}
+
+/// Replaces any earlier evidence for `id` with the failure.
+priv fn record_failure(id: str, info: Manifest, reason: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = info.clone()
+    m.failures = [reason.clone()]
+    let _ = save(id, m, [], [])?
+}
+
+priv const UNFINISHED: str = "run did not finish"
+
+/// Runs before any server starts, so a failed start or an interruption never
+/// leaves older figures for a suite that was asked for.
+priv fn invalidate(names: [str], info: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names { record_failure(std.text.ascii_upper_str(name), info, UNFINISHED)? }
+}
+
+priv fn one(name: str, info: Manifest, scratch: str, callback: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    match name {
+        "startup" => startup(scratch, signals, info.clone())?,
+        "process" => process(scratch, signals, info.clone())?,
+        _ => run_suite(name, info, callback, "$scratch/receipts.jsonl", signals)?,
+    }
+}
+
+/// Runs each suite and returns how many failed.
+priv fn each(names: [str], info: Manifest, scratch: str, callback: str, signals: std.sys.SignalWatcher) -> u64
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    let failed: u64 = 0
+    for name in names {
+        uninterrupted(signals)?
+        std.sys.Stdio.eprintln("bench: $name")
+        let id = std.text.ascii_upper_str(name)
+        one(name, info, scratch, callback, signals) catch {
+            Invalid { reason } => {
+                failed += 1
+                std.sys.Stdio.eprintln("bench: $name failed: $reason")
+                let left = std.sys.Fs.read_text("$EVIDENCE/$id/manifest.json") ?? ""
+                if left.contains(UNFINISHED) { record_failure(id, info, reason)? }
+            },
+            _ => ?,
+        }
+    }
+    failed
+}
+
+priv fn served(names: [str], info: Manifest, scratch: str, signals: std.sys.SignalWatcher) -> u64
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    if names.is_empty() { return 0 }
+    let log = "$scratch/receipts.jsonl"
+    std.sys.write_text(log, "")?
+    let receiver = launch("target/callback", [log], false)?
+    defer std.sys.IoChild.abort(move receiver)
+    let line = std.bytes.Bytes.new()
+    let _ = receiver.read_stderr_within(mut line, READY_NS)?
+    let callback = (line.to_str() ?? "").trim()
+    if !callback.starts_with("http://127.0.0.1:") { fail Invalid { reason: "callback receiver did not start" } }
+    let (java, _) = serve(true, scratch)?
+    defer stop(move java, true)
+    let (blood, _) = serve(false, scratch)?
+    defer stop(move blood, false)
+    std.sys.Stdio.eprintln("bench: warm-up")
+    warm_up(address(true)?, 3_000_000_000)?
+    warm_up(address(false)?, 3_000_000_000)?
+    each(names, info, scratch, callback, signals)?
+}
+
+priv fn run_all(names: [str]) -> u64 needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    invalidate(names, Manifest { host: "", versions: "", binary_sha256: "", workload: "" })?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let dir = std.r#test.TempDir.with_prefix("bench")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let scratch = dir.path()
+    let info = describe()?
+    let shared: Vec<str> = []
+    let owned: Vec<str> = []
+    for n in names {
+        if n == "startup" || n == "process" { owned.push(n.clone()) } else { shared.push(n.clone()) }
+    }
+    let failed = served(shared, info, scratch, signals)?
+    failed + each(owned, info, scratch, "", signals)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let names = select(std.os.args()) catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln("bench: $reason\nusage: bench [suite...]\nsuites: ${std.text.join(SUITES.to_vec(), " ")}")
+                return 2
+            }
+        }
+        let failed: u64 = run_all(names) catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln("bench: $reason")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bench: I/O error on $path")
+                1
+            },
+        }
+        refresh() catch {
+            _ => {
+                std.sys.Stdio.eprintln("bench: cannot update $PAGE")
+                return 1
+            }
+        }
+        if failed > 0 { 1 } else { 0 }
+    }
+}

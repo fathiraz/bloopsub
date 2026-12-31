@@ -1,0 +1,247 @@
+namespace bloopsub.tests.compat
+
+priv fn setup(mut ch: grpc.Channel, topic: str, sub: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let opts = grpc.CallOptions.default()
+    let t = google.pubsub.v1.Topic { name: topic.clone() }
+    let _ = ch.unary(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, t.encode(), opts)?
+    subscribe(mut ch, topic, sub)?
+}
+
+priv fn subscribe(mut ch: grpc.Channel, topic: str, sub: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let s = google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone() }
+    let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path, s.encode(), grpc.CallOptions.default())?
+}
+
+priv fn pull(mut ch: grpc.Channel, sub: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), return_immediately: true, max_messages: 3 }
+    ch.unary(google.pubsub.v1.SUBSCRIBER_PULL.path, req.encode(), grpc.CallOptions.default())?.payload
+}
+
+priv fn stream(mut ch: grpc.Channel, sub: str) -> (grpc.CallSender, grpc.CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default(), .Open)?
+    let handshake = google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }
+    ch.send(tx, handshake.encode())?
+    (tx, rx)
+}
+
+priv fn check_payload(received: Vec<google.pubsub.v1.ReceivedMessage>, data: [u8])
+    needs { std.test.Asserts } fails { NotFound } {
+    assert received.len() == 1
+    let msg = received[0].message ?? fail NotFound {}
+    assert std.bytes.eq(msg.data, data)
+}
+
+test "compat limits 9 MiB delivery reaches a tuned client" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let sub = "$project/subscriptions/reader"
+            let ch = tuned(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, sub)?
+            let other = "$sub-stream"
+            subscribe(mut ch, topic, other)?
+            let (status, _) = wire_call(addr, .Some(publish_data(topic, NINE_MIB)))?
+            assert status == "0"
+            let opts = proto.Options { max_message_bytes: LIMIT }
+            let data = Vec.filled<u8>(NINE_MIB, 0x61)
+            check_payload(google.pubsub.v1.PullResponse.decode(pull(mut ch, sub)?, opts)?.received_messages, data)?
+            let (_, rx) = stream(mut ch, other)?
+            defer ch.release(rx)
+            let payload = ch.recv(rx)? ?? fail NotFound {}
+            check_payload(google.pubsub.v1.StreamingPullResponse.decode(payload, opts)?.received_messages, data)?
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub }.encode())?
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: other }.encode())?
+        }
+    }
+}
+
+test "compat limits default client rejects 9 MiB delivery" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let sub = "$project/subscriptions/reader"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, sub)?
+            let (status, _) = wire_call(addr, .Some(publish_data(topic, NINE_MIB)))?
+            assert status == "0"
+            let error = (try pull(mut ch, sub)).err() ?? fail NotFound {}
+            assert error.code == .ResourceExhausted
+            let next = connect(addr)?
+            defer grpc.Channel.close(move next)
+            let req = google.pubsub.v1.ListTopicsRequest { project }
+            let _ = next.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, req.encode(), grpc.CallOptions.default())?
+            let _ = send(mut next, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub }.encode())?
+        }
+    }
+}
+
+test "compat limits publish encoded boundary" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let sub = "$project/subscriptions/reader"
+            let ch = tuned(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, sub)?
+            let ok = publish_of_size(topic, 11_000_000)
+            let over = publish_of_size(topic, 11_000_001)
+            assert ok.len() == 11_000_000
+            assert over.len() == 11_000_001
+            let (code, body) = wire_call(addr, .Some(move ok))?
+            assert code == "0"
+            assert body.len() > 5
+            let ids = google.pubsub.v1.PublishResponse.decode(body[5..], proto.Options {})?.message_ids
+            assert ids.len() == 1
+            let (rejected, _) = wire_call(addr, .Some(move over))?
+            assert rejected == "8"
+            let reply = google.pubsub.v1.PullResponse.decode(pull(mut ch, sub)?, proto.Options { max_message_bytes: LIMIT })?
+            assert reply.received_messages.len() == 1
+            assert (reply.received_messages[0].message ?? fail NotFound {}).message_id == ids[0]
+            assert pull(mut ch, sub)?.is_empty()
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub }.encode())?
+        }
+    }
+}
+
+test "compat limits stream half close ends ok" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let sub = "$project/subscriptions/reader"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, sub)?
+            let (tx, rx) = stream(mut ch, sub)?
+            defer ch.release(rx)
+            ch.half_close(tx)?
+            assert ch.recv(rx)?.is_none()
+        }
+    }
+}
+
+test "compat limits stream timeout before first frame" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let (status, _) = wire_call(addr, .None)?
+            // Java 0.8.38 sends HTTP/2 CANCEL before the first frame.
+            assert status == "reset-8"
+        }
+    }
+}
+
+test "compat limits streams on one connection are independent" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let sub = "$project/subscriptions/reader"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, sub)?
+            let other = "$topic-two"
+            setup(mut ch, other, "$sub-two")?
+            let (_, a) = stream(mut ch, sub)?
+            defer ch.release(a)
+            let (_, b) = stream(mut ch, "$sub-two")?
+            defer ch.release(b)
+            let _ = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, publish_data(other, 2), grpc.CallOptions.default())?
+            let _ = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, publish_data(topic, 1), grpc.CallOptions.default())?
+            for rx in [a, b] {
+                let payload = ch.recv(rx)? ?? fail NotFound {}
+                let response = google.pubsub.v1.StreamingPullResponse.decode(payload, proto.Options {})?
+                check_payload(response.received_messages, std.bytes.of_str(if rx == a { "a" } else { "aa" }))?
+            }
+        }
+    }
+}
+
+/// The status Publish answers with: `.Ok` and "" on success.
+priv fn publish_status(mut ch: grpc.Channel, req: google.pubsub.v1.PublishRequest) -> (grpc.Code, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = try ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, req.encode(), grpc.CallOptions.default())
+    match move r {
+        .Ok(_) => (.Ok, ""),
+        .Err(e) => (e.code, e.message.clone()),
+    }
+}
+
+priv fn one_byte_messages(n: u64) -> Vec<google.pubsub.v1.PubsubMessage> {
+    let out: Vec<google.pubsub.v1.PubsubMessage> = []
+    for _ in 0..n { out.push(google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("a") }) }
+    out
+}
+
+test "compat limits publish count boundary" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, "$project/subscriptions/reader")?
+            let full = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: one_byte_messages(1000) }
+            let reply = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, full.encode(), grpc.CallOptions.default())?
+            assert google.pubsub.v1.PublishResponse.decode(reply.payload, proto.Options {})?.message_ids.len() == 1000
+            let over = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: one_byte_messages(1001) }
+            assert publish_status(mut ch, over) == (.InvalidArgument, "Too many messages to publish")
+            assert publish_status(mut ch, google.pubsub.v1.PublishRequest { topic: topic.clone() }) == (.InvalidArgument, "No messages to publish")
+        }
+    }
+}
+
+test "compat limits malformed batch delivers nothing" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let topic = "$project/topics/events"
+            let subs: Vec<str> = ["$project/subscriptions/first", "$project/subscriptions/second"]
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            setup(mut ch, topic, subs[0])?
+            subscribe(mut ch, topic, subs[1])?
+            let messages: Vec<google.pubsub.v1.PubsubMessage> = [
+                google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("a") },
+                google.pubsub.v1.PubsubMessage {},
+                google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("c") },
+            ]
+            assert publish_status(mut ch, google.pubsub.v1.PublishRequest { topic: topic.clone(), messages }) == (.InvalidArgument, "Some messages are empty")
+            for sub in subs { assert pull(mut ch, sub)?.is_empty() }
+        }
+    }
+}
+
+test "compat limits publish checks topic before batch" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let empty = google.pubsub.v1.PublishRequest { topic: "$project/topics/missing" }
+            assert publish_status(mut ch, empty) == (.NotFound, "Topic not found")
+            let malformed = google.pubsub.v1.PublishRequest { topic: "$project/topics/ab" }
+            assert publish_status(mut ch, malformed) == (.InvalidArgument, "Invalid [topics] name: (name=$project/topics/ab)")
+        }
+    }
+}
+
+test "compat limits oversized publish fails before topic checks" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = "projects/demo-${std.sys.Clock.now()}"
+            let (missing, _) = wire_call(addr, .Some(publish_of_size("$project/topics/events", 11_000_001)))?
+            assert missing == "8"
+            let (malformed, _) = wire_call(addr, .Some(publish_of_size("$project/topics/ab", 11_000_001)))?
+            assert malformed == "8"
+        }
+    }
+}

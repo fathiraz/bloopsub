@@ -1,0 +1,54 @@
+namespace bloopsub.api.wire
+
+/// The 17 gRPC status codes, in wire order 0–16.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+pub fn Code.number(c: Code) -> u32 {
+    match c {
+        .Ok => 0, .Cancelled => 1, .Unknown => 2, .InvalidArgument => 3, .DeadlineExceeded => 4,
+        .NotFound => 5, .AlreadyExists => 6, .PermissionDenied => 7, .ResourceExhausted => 8,
+        .FailedPrecondition => 9, .Aborted => 10, .OutOfRange => 11, .Unimplemented => 12,
+        .Internal => 13, .Unavailable => 14, .DataLoss => 15, .Unauthenticated => 16,
+    }
+}
+
+/// The canonical name, as gRPC and the REST error envelope spell it.
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .Ok => "OK", .Cancelled => "CANCELLED", .Unknown => "UNKNOWN",
+        .InvalidArgument => "INVALID_ARGUMENT", .DeadlineExceeded => "DEADLINE_EXCEEDED",
+        .NotFound => "NOT_FOUND", .AlreadyExists => "ALREADY_EXISTS",
+        .PermissionDenied => "PERMISSION_DENIED", .ResourceExhausted => "RESOURCE_EXHAUSTED",
+        .FailedPrecondition => "FAILED_PRECONDITION", .Aborted => "ABORTED",
+        .OutOfRange => "OUT_OF_RANGE", .Unimplemented => "UNIMPLEMENTED", .Internal => "INTERNAL",
+        .Unavailable => "UNAVAILABLE", .DataLoss => "DATA_LOSS", .Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+/// A failed call: what both the gRPC trailers and the REST error envelope report.
+@derive(Eq, Show)
+pub struct Status {
+    pub code: Code
+    pub message: str
+    /// Encoded `google.rpc.Status` for the gRPC details trailer.
+    pub details: Vec<u8> = []
+}

@@ -1,0 +1,28 @@
+id: TOPIC-002
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Linux arm64 container, 0.5 CPU, 256 MiB, port 8085 exposed only at 127.0.0.1:18085. No credentials. Use generated Pub/Sub v2.7.0 gRPC clients and a fresh synthetic project P for each repetition; wait for a successful ListTopics before probing.
+observations:
+  create_and_get:
+    request: >-
+      Create topics P/topics/alpha with labels {original: 'yes'} and P/topics/beta with no labels.
+      Get alpha and a nonexistent topic. Repeat alpha create; create the unqualified name 'bad'.
+    result: Both creates and alpha Get returned OK with requested metadata; missing Get returned NOT_FOUND, duplicate create ALREADY_EXISTS, malformed create INVALID_ARGUMENT.
+  update_masks:
+    request: Update alpha with new labels and masks ['labels'], omitted, empty, ['unknown_field'], and ['labels', 'unknown_field']. Inspect via Get. Then separately mask only ['message_retention_duration'] with a duration of 3600 seconds.
+    result: All five labels or invalid mask cases returned INVALID_ARGUMENT, and alpha retained its original labels. The retention-only update returned OK with duration 3600s and the original labels still present. A labels-masked update to a missing topic returned NOT_FOUND.
+  pagination:
+    request: ListTopics(P, page_size=1), follow its token, then try raw token '!invalid!' in P and replay the issued token in an empty second project.
+    result: Two distinct pages of one topic each; final token empty. The malformed token returned OK with the same first page. Replaying the token in the empty project returned OK with no results.
+  deletion_and_recreation:
+    request: Attach subscriptions to alpha, delete alpha, Get alpha, repeat delete, ListTopicSubscriptions for alpha and Get the surviving subscription. Recreate alpha and repeat the association list and subscription Get.
+    result: Initial delete OK, missing Get and repeat delete NOT_FOUND. ListTopicSubscriptions returned OK with no names both before recreation (while the topic was absent) and after recreation. The surviving subscription returned OK with topic '_deleted-topic_' both times.
+normalization: Compare codes and relevant field values; normalize per-run synthetic project IDs and generated subscription names. Check token presence, continuation and membership, not literal token bytes or error text.
+confidence: High for the exact requests above. The exploratory client and raw logs are local scratch artifacts; no candidate assertions have been run.
+unknowns: Other topic update paths, page-size boundaries beyond page size 1, and token replay into a nonempty second project.

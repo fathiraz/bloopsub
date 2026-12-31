@@ -1,0 +1,259 @@
+namespace bloopsub.tests.benchmark
+
+priv const BINARY: str = "target/bloopsub"
+priv const JAVA_AT: str = "127.0.0.1:18760"
+priv const BLOOD_AT: str = "127.0.0.1:18761"
+priv const STARTS: u64 = 30
+priv const IDLE_MS: u64 = 5000
+
+priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd
+}
+
+priv fn output(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Invalid } {
+    let out = std.sys.Process.run(command(program, args)) catch { _ => fail Invalid { reason: "$program failed" } }
+    out.stdout.trim()
+}
+
+priv fn launch(program: str, move args: Vec<str>, quiet: bool) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Invalid } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    if quiet {
+        opts.stdout = .Null
+        opts.stderr = .Null
+    }
+    std.sys.spawn_io(command(program, args), opts) catch { std.sys.IoError { .. } => fail Invalid { reason: "cannot start $program" } }
+}
+
+/// Probes by connecting: a test bind can fail on lingering TIME_WAIT sockets.
+priv fn free_port(addr: std.sys.SocketAddr) needs { std.sys.Net } fails { Invalid } {
+    if (try std.sys.Net.connect(addr, .None)) is .Ok(fd) {
+        std.sys.Net.close(move fd) ?? ()
+        fail Invalid { reason: "${addr.text()} is in use" }
+    }
+}
+
+priv fn uninterrupted(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Invalid } {
+    if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { fail Invalid { reason: "interrupted" } }
+}
+
+priv fn pause(signals: std.sys.SignalWatcher, ms: u64) needs { std.sys.Signals } fails { Invalid } {
+    if (std.sys.Signals.wait(signals, .Some(ms * 1_000_000)) ?? .None).is_some() { fail Invalid { reason: "interrupted" } }
+}
+
+priv fn address(java: bool) -> std.sys.SocketAddr fails { Invalid } {
+    bloopsub.tests.compat.endpoint(if java { JAVA_AT } else { BLOOD_AT }) catch { std.Malformed { .. } => fail Invalid { reason: "bad address" } }
+}
+
+priv fn await_http(addr: std.sys.SocketAddr)
+    needs { std.sys.Host, http.HostLookup } fails { Invalid } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let url = "http://${addr.text()}/v1/projects/demo/topics"
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < READY_NS {
+            if (try free_port(addr)).is_err() {
+                let request = http.ClientRequest.new(.Get, url).with_timeout(http.ClientTimeout { total_ms: 500 })
+                if (try http.Client.execute(request)) is .Ok(reply) && reply.status == 200 { return }
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        fail Invalid { reason: "HTTP ListTopics did not return 200 in time" }
+    }
+}
+
+/// Starts one server in its own process group and waits until it serves.
+/// Returns the handle and the nanoseconds from spawn to readiness.
+priv fn serve(java: bool, scratch: str, rest: bool = false) -> (std.sys.IoChild, u64)
+    needs { std.sys.Host, http.HostLookup } fails { Invalid } {
+    let addr = address(java)?
+    free_port(addr)?
+    let data = "$scratch/java-${std.sys.Clock.now()}"
+    if java { std.sys.Fs.make_dir_all(data) catch { std.sys.IoError { .. } => fail Invalid { reason: "cannot create data dir" } } }
+    let start = std.sys.Clock.now()
+    let child = if java {
+        launch("gcloud", ["beta", "emulators", "pubsub", "start", "--host-port=$JAVA_AT", "--data-dir=$data"], true)?
+    } else {
+        launch(BINARY, ["start", "--host-port=$BLOOD_AT"], true)?
+    }
+    errdefer stop(move child, java)
+    if rest { await_http(addr)? } else { let _ = await_ready(addr, READY_NS)? }
+    (child, std.sys.Clock.now() - start)
+}
+
+/// Stops the server process group and waits until its listener closes.
+priv fn stop(move child: std.sys.IoChild, java: bool) needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    std.sys.IoChild.abort(move child)
+    let addr = address(java) ?? return
+    let until = std.sys.Clock.now() + READY_NS
+    while (try free_port(addr)).is_err() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+/// `ps` CPU time: `[[dd-]hh:]mm:ss[.ff]`.
+priv fn cpu_ms(text: str) -> u64 fails { Invalid } {
+    let bad = Invalid { reason: "unreadable CPU time" }
+    let days = text.split("-")
+    let total: u64 = if days.len() == 2 { number(days[0])? * 86_400_000 } else { 0 }
+    let clock = days[days.len() - 1].split(".")
+    let parts = clock[0].split(":")
+    if parts.len() < 2 || parts.len() > 3 { fail bad }
+    let secs: u64 = 0
+    for p in parts { secs = secs * 60 + number(p)? }
+    total += secs * 1000
+    if clock.len() == 2 { total += number("${clock[1]}000"[..3])? }
+    total
+}
+
+priv fn number(text: str) -> u64 fails { Invalid } {
+    std.num.parse_u64(text) catch { _ => fail Invalid { reason: "unreadable number" } }
+}
+
+priv struct Usage {
+    rss_kib: u64 = 0
+    cpu_ms: u64 = 0
+    wrapper_kib: u64 = 0
+    jar: str = ""
+}
+
+/// Sums one process group of `ps -o pid=,pgid=,rss=,time=,args=`. When the
+/// group leader has children, the leader is the wrapper.
+priv fn usage(table: str, group: u64) -> Usage fails { Invalid } {
+    let all = Usage {}
+    let leader = Usage {}
+    let members: u64 = 0
+    for line in table.lines() {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 5 || (number(f[1]) ?? 0) != group { continue }
+        members += 1
+        let rss = number(f[2])?
+        let cpu = cpu_ms(f[3])?
+        all.rss_kib += rss
+        all.cpu_ms += cpu
+        if number(f[0])? == group {
+            leader.rss_kib = rss
+            leader.cpu_ms = cpu
+        }
+        for i in 4..(f.len() - 1) {
+            if f[i] == "-jar" { all.jar = f[i + 1].clone() }
+        }
+    }
+    if members == 0 { fail Invalid { reason: "server process is gone" } }
+    if members > 1 {
+        all.rss_kib -= leader.rss_kib
+        all.cpu_ms -= leader.cpu_ms
+        all.wrapper_kib = leader.rss_kib
+    }
+    all
+}
+
+priv fn sample_usage(group: u64) -> Usage needs { std.sys.Process } fails { Invalid } {
+    usage(output("ps", ["-A", "-o", "pid=,pgid=,rss=,time=,args="])?, group)?
+}
+
+/// CPU used between two samples, in thousandths of one core.
+priv fn cpu_permille(before: Usage, after: Usage, elapsed_ns: u64) -> u64 {
+    let used = if after.cpu_ms > before.cpu_ms { after.cpu_ms - before.cpu_ms } else { 0 }
+    used * 1_000_000_000 / std.num.max(elapsed_ns, 1)
+}
+
+priv fn cold_start(java: bool, scratch: str, mut failures: Vec<str>) -> Map<str, u64>
+    needs { std.sys.Host, http.HostLookup } {
+    let out: Map<str, u64> = Map.new()
+    for rest in [false, true] {
+        let (child, ns) = serve(java, scratch, rest) catch {
+            Invalid { reason } => {
+                failures.push("${if java { "java" } else { "blood" }} start: $reason")
+                return out
+            },
+        }
+        stop(move child, java)
+        out.insert(if rest { "http_ready_ns" } else { "ready_ns" }, ns)
+    }
+    out
+}
+
+priv fn startup(scratch: str, signals: std.sys.SignalWatcher, move m: Manifest)
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    let info = move m
+    info.workload = "One warm-up and 30 cold starts per server per probe. Time from spawn to first successful gRPC ListTopics and, on a separate fresh process, first HTTP 200 for GET /v1/projects/demo/topics. Each probe has 10 s. Java starts through gcloud."
+    info.first = []
+    let warm: Vec<str> = []
+    let _ = cold_start(true, scratch, mut warm)
+    let _ = cold_start(false, scratch, mut warm)
+    let java: Vec<Map<str, u64>> = []
+    let blood: Vec<Map<str, u64>> = []
+    for i in 0..STARTS {
+        uninterrupted(signals)?
+        info.first.push(if i % 2 == 1 { "blood" } else { "java" })
+        if i % 2 == 1 { blood.push(cold_start(false, scratch, mut info.failures)) }
+        java.push(cold_start(true, scratch, mut info.failures))
+        if i % 2 == 0 { blood.push(cold_start(false, scratch, mut info.failures)) }
+    }
+    record("STARTUP", info, java, blood)?
+}
+
+priv const BACKLOG: Load = Load { messages: 20_000, bytes: 1024, batch: 100 }
+
+priv fn resources(java: bool, scratch: str, signals: std.sys.SignalWatcher) -> Map<str, u64>
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, grpc.Status, proto.Error, std.sys.IoError } {
+    let addr = address(java)?
+    let (child, _) = serve(java, scratch)?
+    defer stop(move child, java)
+    let group = child.pid().to_u64()
+    let out: Map<str, u64> = Map.new()
+    out.insert("in_backlog", BACKLOG.messages)
+
+    let before = sample_usage(group)?
+    let t0 = std.sys.Clock.now()
+    pause(signals, IDLE_MS)?
+    let idle = sample_usage(group)?
+    out.insert("idle_kib", idle.rss_kib)
+    out.insert("idle_cpu_permille", cpu_permille(before, idle, std.sys.Clock.now() - t0))
+    out.insert("wrapper_kib_raw", idle.wrapper_kib)
+    out.insert("artifact_kib", std.sys.Fs.stat(if java { idle.jar } else { BINARY })?.len / 1024)
+
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("process")
+    let peak = with_pair(mut ch, project, { ch, topic, sub =>
+        let t = tally(template(BACKLOG.bytes), 0, BACKLOG.messages)
+        for _ in 0..(BACKLOG.messages / BACKLOG.batch) { send_batch(mut ch, addr, topic, mut t, BACKLOG.batch)? }
+        let held = sample_usage(group)?.rss_kib
+        let arrived = Vec.filled<u64>(BACKLOG.messages, 0)
+        collect(mut ch, sub, mut t, BACKLOG.batch, std.sys.Clock.now() + WORK_NS, mut arrived)?
+        settled(t)?
+        std.num.max(held, sample_usage(group)?.rss_kib)
+    })?
+    uninterrupted(signals)?
+    let calm = sample_usage(group)?
+    let t1 = std.sys.Clock.now()
+    let _ = sustain(mut ch, addr, project, FINITE, 0, 5_000_000_000)?
+    let busy = sample_usage(group)?
+    out.insert("load_cpu_permille", cpu_permille(calm, busy, std.sys.Clock.now() - t1))
+    out.insert("peak_kib", std.num.max(peak, busy.rss_kib))
+    pause(signals, IDLE_MS)?
+    out.insert("recovered_kib", sample_usage(group)?.rss_kib)
+    out
+}
+
+priv fn process(scratch: str, signals: std.sys.SignalWatcher, move m: Manifest)
+    needs { std.sys.Host, http.HostLookup } fails { Invalid, std.sys.IoError } {
+    let info = move m
+    info.workload = "A fresh process per trial, sampled with ps. Idle RSS and CPU over 5 s; peak RSS with a 20,000 x 1 KiB backlog and after 5 s of sustained load; CPU over that load; recovered RSS 5 s later. CPU is thousandths of one core. wrapper_kib_raw is gcloud's RSS, excluded from Java's. artifact_kib is the binary or the emulator jar without a JVM."
+    let java: Vec<Map<str, u64>> = []
+    let blood: Vec<Map<str, u64>> = []
+    for i in 0..3 {
+        for side in 0..2 {
+            uninterrupted(signals)?
+            let is_java = (side == 0) != (i == 1)
+            let got = resources(is_java, scratch, signals) catch {
+                Invalid { reason } => fail Invalid { reason: reason.clone() },
+                _ => fail Invalid { reason: "resource trial failed" },
+            }
+            if is_java { java.push(got) } else { blood.push(got) }
+        }
+    }
+    record("PROCESS", info, java, blood)?
+}

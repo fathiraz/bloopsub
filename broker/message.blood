@@ -1,0 +1,104 @@
+namespace bloopsub.broker
+
+/// Checks in Java's order before any change: topic name, topic exists, message count, request size,
+/// non-empty messages, then the state budget. Message IDs are spent only on success.
+pub fn Broker.publish(mut b: Broker, req: google.pubsub.v1.PublishRequest) -> google.pubsub.v1.PublishResponse
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    publish_batch(mut b, req, .None, false)?
+}
+
+priv fn publish_batch(mut b: Broker, req: google.pubsub.v1.PublishRequest, source_id: Option<u64>, retain: bool) -> google.pubsub.v1.PublishResponse
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let forwarded = source_id.is_some()
+    let topic = b.get_topic(req.topic)?
+    if req.messages.is_empty() { fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "No messages to publish" } }
+    if req.messages.len() > 1000 { fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Too many messages to publish" } }
+    if !forwarded && req.encoded_len() > 11_000_000 {
+        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Publish request too large" }
+    }
+    let stamped = if topic.schema_settings is .Some(s) { stamp_schema(b, req.topic, s, req)? } else { google.pubsub.v1.PublishRequest {} }
+    let messages = if topic.schema_settings.is_some() { stamped.messages.view_of() } else { req.messages.view_of() }
+    for m in messages {
+        if m.data.is_empty() && m.attributes.is_empty() {
+            fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Some messages are empty" }
+        }
+    }
+    let topic_subs: Vec<str> = []
+    for name in b.subs.keys_view() {
+        if b.subs.get_view(name) is .Some(sub) {
+            if sub.topic == req.topic && !sub.detached { topic_subs.push(name.clone()) }
+        }
+    }
+    let now = std.sys.Clock.wall().ns
+    let credit: u64 = 0
+    if source_id is .Some(id) {
+        let .Some(source) = b.messages.get_view(id) else { fail bloopsub.api.wire.Status { code: .NotFound, message: "Source unavailable" } }
+        if source.remaining == 1 && !retain { credit = source.bytes }
+        if source.message.publish_time is .Some(t) {
+            if now == t.seconds * 1_000_000_000 + t.nanos.to_i64() { now += 1 }
+        }
+    }
+    let stamp = google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }
+    let batch: std.VecDeque<(u64, Stored, Vec<str>)> = std.VecDeque.new()
+    let wake_subs: std.Set<str> = std.Set.new()
+    let response = google.pubsub.v1.PublishResponse {}
+    let total: u64 = 0
+    let logged: u64 = if b.logs.contains(req.topic) { 1 } else { 0 }
+    for m in messages {
+        let id = b.last_message + response.message_ids.len() + 1
+        response.message_ids.push("$id")
+        let targets: Vec<str> = []
+        for name in topic_subs {
+            let keep = if b.filters.get_view(name) is .Some(f) { f.matches(m.attributes) } else { true }
+            if keep { targets.push(name.clone()) }
+        }
+        if !targets.is_empty() || (logged > 0 && !forwarded) {
+            let msg = m.clone()
+            msg.message_id = "$id"
+            msg.publish_time = .Some(stamp.clone())
+            for name in targets {
+                if b.subs.get_view(name) is .Some(s) {
+                    if s.push_config is .Some(cfg) { check_push_size(cfg, name, msg)? }
+                }
+            }
+            let shares = targets.len() + logged
+            let cost = msg.encoded_len() + 8 * shares
+            total += cost
+            batch.push_back((id, Stored { forwarded, message: msg, bytes: cost, remaining: shares, paid: shares }, move targets))
+        }
+    }
+    if forwarded && batch.is_empty() {
+        fail bloopsub.api.wire.Status { code: .FailedPrecondition, message: "No matching dead letter subscriber" }
+    }
+    // A transfer can reclaim the source payload only when it owns the final share.
+    if total > credit { reserve(mut b, total - credit)? } else { release(mut b, credit - total) }
+    if source_id is .Some(id) {
+        if retain { () }
+        else if credit > 0 { let _ = b.messages.remove(id) } else { drop_reference(mut b, id) }
+    }
+    b.last_message += req.messages.len()
+    while !batch.is_empty() {
+        let .Some((id, stored, targets)) = batch.pop_front() else { break }
+        b.messages.insert(id, move stored)
+        if logged > 0 {
+            if b.logs.remove(req.topic) is .Some(log) {
+                log.ids.push(id)
+                b.logs.insert(req.topic.clone(), move log)
+            }
+        }
+        for name in targets {
+            let .Some(q) = b.queues.remove(name) else { continue }
+            q.push_back(id)
+            b.queues.insert(name.clone(), move q)
+            let _ = wake_subs.insert(name.clone())
+        }
+    }
+    for name in wake_subs.items_view() { push_ready(mut b, name) }
+    if b.waiter_count() == 0 || wake_subs.len() == 0 { return response }
+    for id in b.waiters.keys_view() {
+        if b.waiters.get_view(id) is .Some(w) {
+            if wake_subs.contains(w.request.subscription) { let _ = b.ready.insert(id) }
+        }
+    }
+    response
+}

@@ -1,0 +1,26 @@
+namespace bloopsub.tests.compat
+
+priv const LIMIT: u64 = 33_554_432
+priv const NINE_MIB: u64 = 9_437_184
+
+pub fn tuned(addr: std.sys.SocketAddr) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let cfg = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
+        .with_private_ips()
+        .with_envelope_limits(grpc.EnvelopeLimits { max_recv_message_bytes: LIMIT, max_send_message_bytes: LIMIT })
+        .with_queue_limits(64, LIMIT)
+    grpc.Channel.open(move cfg)?
+}
+
+priv fn publish_data(topic: str, size: u64) -> Vec<u8> {
+    let msg = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(size, 0x61) }
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: [msg] }
+    req.encode()
+}
+
+/// For the 11 MB boundary, both length prefixes are four-byte varints.
+priv fn publish_of_size(topic: str, total: u64) -> Vec<u8> {
+    let header = google.pubsub.v1.PublishRequest { topic: topic.clone() }
+    publish_data(topic, total - header.encoded_len() - 10)
+}

@@ -1,0 +1,335 @@
+namespace bloopsub.broker
+
+priv const AVRO_DEPTH: u64 = 128
+
+@derive(Copy, Eq)
+priv enum AvroKind {
+    Null
+    Bool
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    Str
+    Fixed
+    Enum
+    Array
+    Dict
+    Record
+    Union
+}
+
+/// One type. `tag` names it inside a union; `kids` are element, field or branch types;
+/// `labels` index field names, enum symbols or branch tags.
+priv struct AvroNode {
+    kind: AvroKind
+    tag: str = ""
+    size: u64 = 0
+    kids: Vec<u64> = []
+    labels: Map<str, u64> = Map.new()
+    optional: Vec<bool> = []
+}
+
+/// A compiled Avro schema whose root is node 0.
+pub struct Avro {
+    priv nodes: Vec<AvroNode> = []
+    priv names: Map<str, u64> = Map.new()
+}
+
+pub fn Avro.charge(a: Avro) -> u64 {
+    let cost: u64 = 0
+    for n in a.nodes { cost += 64 + n.tag.len() + 16 * (n.kids.len() + n.labels.len()) }
+    cost
+}
+
+priv fn avro_bad() -> std.Malformed { std.Malformed { at: 0 } }
+
+pub fn compile_avro(def: str) -> Avro fails { bloopsub.api.wire.Status } {
+    let bad = bloopsub.api.wire.Status { code: .InvalidArgument, message: "Could not parse schema definition" }
+    let doc = std.json.Doc.parse(def) ?? fail bad
+    let a = Avro {}
+    let _ = avro_type(mut a, doc.root(), "") ?? fail bad
+    a
+}
+
+priv fn avro_primitive(name: str) -> Option<AvroKind> {
+    match name {
+        "null" => .Some(.Null), "boolean" => .Some(.Bool), "int" => .Some(.Int), "long" => .Some(.Long),
+        "float" => .Some(.Float), "double" => .Some(.Double), "bytes" => .Some(.Bytes), "string" => .Some(.Str),
+        _ => .None,
+    }
+}
+
+priv fn avro_push(mut a: Avro, move n: AvroNode) -> u64 {
+    a.nodes.push(move n)
+    a.nodes.len() - 1
+}
+
+priv fn avro_need(n: std.json.DocNode, key: str) -> std.json.DocNode fails { std.Malformed } {
+    n.get(key) ?? fail avro_bad()
+}
+
+priv fn avro_text(n: std.json.DocNode, key: str) -> str fails { std.Malformed } {
+    avro_need(n, key)?.as_str() ?? fail avro_bad()
+}
+
+priv fn avro_list(n: std.json.DocNode, key: str) -> std.json.DocNode fails { std.Malformed } {
+    let list = avro_need(n, key)?
+    if !list.is_array() { fail avro_bad() }
+    list
+}
+
+priv fn avro_ident(s: str) fails { std.Malformed } {
+    if s.is_empty() || !is_alpha_or_underscore(s.byte(0)) { fail avro_bad() }
+    for i in 1..s.len() {
+        if !is_ident(s.byte(i)) { fail avro_bad() }
+    }
+}
+
+priv fn avro_qualify(name: str, ns: str) -> str {
+    if ns.is_empty() || name.contains(".") { name.clone() } else { "$ns.$name" }
+}
+
+priv fn avro_ref(mut a: Avro, name: str, ns: str) -> u64 fails { std.Malformed } {
+    if avro_primitive(name) is .Some(kind) { return avro_push(mut a, AvroNode { kind, tag: name.clone() }) }
+    if a.names.lookup(avro_qualify(name, ns)) is .Some(i) { return i }
+    a.names.lookup(name) ?? fail avro_bad()
+}
+
+priv fn avro_type(mut a: Avro, n: std.json.DocNode, ns: str) -> u64 fails { std.Malformed } {
+    if n.as_str() is .Some(name) { return avro_ref(mut a, name, ns)? }
+    if n.is_array() {
+        let at = avro_push(mut a, AvroNode { kind: .Union })
+        let it = n.elems()
+        while it.next(n) is .Some(e) {
+            let kid = avro_type(mut a, e, ns)?
+            let tag = a.nodes[kid].tag.clone()
+            if a.nodes[kid].kind == .Union || a.nodes[at].labels.contains(tag) { fail avro_bad() }
+            let i = a.nodes[at].kids.len()
+            a.nodes[at].labels.insert(tag, i)
+            a.nodes[at].kids.push(kid)
+        }
+        return at
+    }
+    let kind = avro_text(n, "type")?
+    if kind == "array" || kind == "map" {
+        let at = avro_push(mut a, AvroNode { kind: if kind == "array" { .Array } else { .Dict }, tag: kind.clone() })
+        let kid = avro_type(mut a, avro_need(n, if kind == "array" { "items" } else { "values" })?, ns)?
+        a.nodes[at].kids.push(kid)
+        return at
+    }
+    let shape: AvroKind = match kind {
+        "record" | "error" => .Record,
+        "enum" => .Enum,
+        "fixed" => .Fixed,
+        _ => return avro_ref(mut a, kind, ns)?,
+    }
+    let name = avro_text(n, "name")?
+    let space = if n.get("namespace") is .Some(s) { s.as_str() ?? fail avro_bad() } else { ns.clone() }
+    let full = avro_qualify(name, space)
+    let parts = full.split(".")
+    for p in parts { avro_ident(p)? }
+    if a.names.contains(full) || avro_primitive(full).is_some() { fail avro_bad() }
+    let at = avro_push(mut a, AvroNode { kind: shape, tag: full.clone() })
+    a.names.insert(full.clone(), at)
+    let inner = full[0..full.len() - parts[parts.len() - 1].len()].clone()
+    if !inner.is_empty() { inner = inner[0..inner.len() - 1].clone() }
+    match shape {
+        .Fixed => {
+            let size = avro_need(n, "size")?.as_i64() ?? fail avro_bad()
+            if size < 0 || size > 2_147_483_647 { fail avro_bad() }
+            a.nodes[at].size = size.to_u64()
+        },
+        .Enum => {
+            let list = avro_list(n, "symbols")?
+            let it = list.elems()
+            while it.next(list) is .Some(e) {
+                let sym = e.as_str() ?? fail avro_bad()
+                avro_ident(sym)?
+                if a.nodes[at].labels.contains(sym) { fail avro_bad() }
+                let i = a.nodes[at].labels.len()
+                a.nodes[at].labels.insert(sym, i)
+            }
+            if n.get("default") is .Some(d) {
+                if !a.nodes[at].labels.contains(d.as_str() ?? fail avro_bad()) { fail avro_bad() }
+            }
+        },
+        _ => {
+            let list = avro_list(n, "fields")?
+            let it = list.elems()
+            while it.next(list) is .Some(f) {
+                let field = avro_text(f, "name")?
+                avro_ident(field)?
+                if a.nodes[at].labels.contains(field) { fail avro_bad() }
+                if f.get("order") is .Some(o) {
+                    match o.as_str() ?? "" {
+                        "ascending" | "descending" | "ignore" => (),
+                        _ => fail avro_bad(),
+                    }
+                }
+                let kid = avro_type(mut a, avro_need(f, "type")?, inner)?
+                let given = f.get("default")
+                if given is .Some(d) {
+                    let fuel = avro_fuel(d.raw_bytes().len())
+                    if !avro_json(a, kid, d, true, mut fuel) { fail avro_bad() }
+                }
+                let i = a.nodes[at].kids.len()
+                a.nodes[at].labels.insert(field, i)
+                a.nodes[at].kids.push(kid)
+                a.nodes[at].optional.push(given.is_some())
+            }
+        },
+    }
+    at
+}
+
+/// Bounds the values one check may visit, so zero-size types cannot spin.
+priv fn avro_fuel(len: u64) -> u64 { 1_000_000 + 8 * len }
+
+pub fn Avro.accepts(a: Avro, data: [u8], binary: bool) -> bool {
+    let fuel = avro_fuel(data.len())
+    if binary {
+        let pos: u64 = 0
+        return (try avro_bin(a, 0, data, mut pos, mut fuel, 0)).is_ok() && pos == data.len()
+    }
+    let doc = std.json.Doc.parse_bytes(data) ?? return false
+    avro_json(a, 0, doc.root(), false, mut fuel)
+}
+
+/// Number of code points when every one fits in a byte.
+priv fn avro_latin1(s: [u8]) -> Option<u64> {
+    let count: u64 = 0
+    for b in s {
+        if b >= 0xc4 { return .None }
+        if b & 0xc0 != 0x80 { count += 1 }
+    }
+    .Some(count)
+}
+
+/// `lenient` reads a schema default: bare union values and optional fields with defaults.
+priv fn avro_json(a: Avro, at: u64, v: std.json.DocNode, lenient: bool, mut fuel: u64) -> bool {
+    if fuel == 0 { return false }
+    fuel -= 1
+    let n = a.nodes[at]
+    match n.kind {
+        .Null => v.is_null(),
+        .Bool => v.is_bool(),
+        .Int => if v.as_i64() is .Some(i) { i >= -2_147_483_648 && i <= 2_147_483_647 } else { false },
+        .Long => v.as_i64().is_some(),
+        .Float | .Double => v.is_number(),
+        .Str => v.is_str(),
+        .Bytes => if v.as_str_bytes() is .Some(s) { avro_latin1(s).is_some() } else { false },
+        .Fixed => if v.as_str_bytes() is .Some(s) { avro_latin1(s) == .Some(n.size) } else { false },
+        .Enum => if v.as_str() is .Some(s) { n.labels.contains(s) } else { false },
+        .Array => {
+            if !v.is_array() { return false }
+            let it = v.elems()
+            while it.next(v) is .Some(e) {
+                if !avro_json(a, n.kids[0], e, lenient, mut fuel) { return false }
+            }
+            true
+        },
+        .Dict => {
+            if !v.is_object() { return false }
+            let it = v.fields()
+            while it.next(v) is .Some(f) {
+                if !avro_json(a, n.kids[0], f.value, lenient, mut fuel) { return false }
+            }
+            true
+        },
+        .Record => {
+            if !v.is_object() { return false }
+            let keys = n.labels.keys_view()
+            for i in 0..keys.len() {
+                if v.get(keys[i]) is .Some(f) {
+                    if !avro_json(a, n.kids[i], f, lenient, mut fuel) { return false }
+                } else if !(lenient && n.optional[i]) { return false }
+            }
+            true
+        },
+        .Union => {
+            if lenient {
+                for kid in n.kids {
+                    if avro_json(a, kid, v, true, mut fuel) { return true }
+                }
+                return false
+            }
+            if v.is_null() { return n.labels.contains("null") }
+            if !v.is_object() || v.len() != 1 { return false }
+            let it = v.fields()
+            let .Some(f) = it.next(v) else { return false }
+            let .Some(i) = n.labels.lookup(f.key_str()) else { return false }
+            avro_json(a, n.kids[i], f.value, false, mut fuel)
+        },
+    }
+}
+
+priv fn avro_skip(data: [u8], mut pos: u64, len: u64) fails { std.Malformed } {
+    if len > data.len() - pos { fail avro_bad() }
+    pos += len
+}
+
+priv fn avro_long(data: [u8], mut pos: u64) -> i64 fails { std.Malformed } {
+    let raw: u64 = 0
+    for i in 0..10 {
+        avro_skip(data, mut pos, 1)?
+        let b = data[pos - 1].to_u64()
+        if i == 9 && b > 1 { fail avro_bad() }
+        raw |= (b & 0x7f) << 7 * i
+        if b < 0x80 { return ((raw >> 1) ^ (0u64.wrapping_sub(raw & 1))).to_i64() }
+    }
+    fail avro_bad()
+}
+
+priv fn avro_index(data: [u8], mut pos: u64, limit: u64) -> u64 fails { std.Malformed } {
+    let i = avro_long(data, mut pos)?
+    if i < 0 || i.to_u64() >= limit { fail avro_bad() }
+    i.to_u64()
+}
+
+priv fn avro_span(data: [u8], mut pos: u64, text: bool) fails { std.Malformed } {
+    let len = avro_long(data, mut pos)?
+    if len < 0 { fail avro_bad() }
+    let start = pos
+    avro_skip(data, mut pos, len.to_u64())?
+    if text { std.bytes.validate_utf8(data[start..pos])? }
+}
+
+priv fn avro_bin(a: Avro, at: u64, data: [u8], mut pos: u64, mut fuel: u64, depth: u64) fails { std.Malformed } {
+    if fuel == 0 || depth > AVRO_DEPTH { fail avro_bad() }
+    fuel -= 1
+    let n = a.nodes[at]
+    match n.kind {
+        .Null => (),
+        .Bool => {
+            avro_skip(data, mut pos, 1)?
+            if data[pos - 1] > 1 { fail avro_bad() }
+        },
+        .Int => {
+            let i = avro_long(data, mut pos)?
+            if i < -2_147_483_648 || i > 2_147_483_647 { fail avro_bad() }
+        },
+        .Long => { let _ = avro_long(data, mut pos)? },
+        .Float => avro_skip(data, mut pos, 4)?,
+        .Double => avro_skip(data, mut pos, 8)?,
+        .Bytes | .Str => avro_span(data, mut pos, n.kind == .Str)?,
+        .Fixed => avro_skip(data, mut pos, n.size)?,
+        .Enum => { let _ = avro_index(data, mut pos, n.labels.len())? },
+        .Array | .Dict => loop {
+            let count = avro_long(data, mut pos)?
+            if count == 0 { break }
+            if count < 0 {
+                if count == std.i64.MIN || avro_long(data, mut pos)? < 0 { fail avro_bad() }
+                count = -count
+            }
+            if count.to_u64() > fuel { fail avro_bad() }
+            for _ in 0..count.to_u64() {
+                if n.kind == .Dict { avro_span(data, mut pos, true)? }
+                avro_bin(a, n.kids[0], data, mut pos, mut fuel, depth + 1)?
+            }
+        },
+        .Record => for kid in n.kids { avro_bin(a, kid, data, mut pos, mut fuel, depth + 1)? },
+        .Union => avro_bin(a, n.kids[avro_index(data, mut pos, n.kids.len())?], data, mut pos, mut fuel, depth + 1)?,
+    }
+}

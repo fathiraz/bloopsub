@@ -1,0 +1,197 @@
+namespace bloopsub.tests.compat
+
+priv fn text_of(r: http.ClientResponse) -> str {
+    std.text.from_utf8(r.body) ?? ""
+}
+
+priv fn rest_project() -> str needs { std.sys.Clock } {
+    "projects/demo-${std.sys.Clock.now()}"
+}
+
+priv fn check_rest_topic_crud(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    let alpha = "$project/topics/alpha"
+    let bravo = "$project/topics/bravo"
+    let labeled = "$project/topics/labels"
+    assert text_of(rest(addr, .Put, alpha, "")?).contains("\"name\": \"$alpha\"")
+    assert text_of(rest(addr, .Put, bravo, "{}")?).contains("\"name\": \"$bravo\"")
+    let created = rest(addr, .Put, labeled, "{\"labels\":{\"synthetic\":\"original\"}}")?
+    assert created.status == 200 && text_of(created).contains("\"synthetic\": \"original\"")
+    let got = rest(addr, .Get, labeled, "")?
+    assert got.status == 200 && text_of(got).contains("\"synthetic\": \"original\"")
+    let list = text_of(rest(addr, .Get, "$project/topics", "")?)
+    assert list.contains(alpha) && list.contains(bravo) && list.contains(labeled)
+    let patches: Vec<str> = [
+        "{\"topic\":{\"labels\":{\"synthetic\":\"updated\"}},\"updateMask\":\"labels\"}",
+        "{\"topic\":{\"labels\":{\"synthetic\":\"updated\"}}}",
+        "{\"topic\":{},\"updateMask\":\"\"}",
+    ]
+    for body in patches {
+        let r = rest(addr, .Patch, labeled, body)?
+        assert r.status == 400 && text_of(r).contains("INVALID_ARGUMENT")
+        assert text_of(rest(addr, .Get, labeled, "")?).contains("\"synthetic\": \"original\"")
+    }
+    let deleted = rest(addr, .Delete, bravo, "")?
+    assert deleted.status == 200 && text_of(deleted) == "{\n}\n"
+    assert rest(addr, .Get, bravo, "")?.status == 404
+}
+
+priv fn check_rest_topic_pages(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    let alpha = "$project/topics/alpha"
+    let bravo = "$project/topics/bravo"
+    assert rest(addr, .Put, alpha, "{}")?.status == 200
+    assert rest(addr, .Put, bravo, "{}")?.status == 200
+    let first = "{\n  \"topics\": [{\n    \"name\": \"$alpha\"\n  }],\n  \"nextPageToken\": \"$bravo\"\n}\n"
+    let second = "{\n  \"topics\": [{\n    \"name\": \"$bravo\"\n  }]\n}\n"
+    let keys: Vec<str> = ["pageSize", "page_size"]
+    for key in keys {
+        assert text_of(rest(addr, .Get, "$project/topics?$key=1", "")?) == first
+        assert text_of(rest(addr, .Get, "$project/topics?pageSize=1&pageToken=$bravo", "")?) == second
+    }
+}
+
+priv fn check_rest_system_parameters(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    assert rest(addr, .Put, "$project/topics/alpha", "{}")?.status == 200
+    let sdk = rest(addr, .Get, "$project/topics?$$alt=json;enum-encoding=int", "")?
+    assert sdk.status == 200 && text_of(sdk).contains("$project/topics/alpha")
+    assert rest(addr, .Get, "$project/topics?bogus=1", "")?.status == 200
+}
+
+priv fn rest_sub_ok(text: str, name: str, topic: str, deadline: i32, label: str) -> bool {
+    let shape = text.contains("\"name\": \"$name\"") && text.contains("\"topic\": \"$topic\"")
+        && text.contains("\"ackDeadlineSeconds\": $deadline,") && text.contains("\"messageRetentionDuration\": \"604800s\"")
+        && text.contains("\"pushConfig\": {\n  },")
+    if label.is_empty() { return shape && !text.contains("synthetic") }
+    shape && text.contains("\"synthetic\": \"$label\"")
+}
+
+priv fn check_rest_sub_routes(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    let topic = "$project/topics/alpha"
+    let alpha = "$project/subscriptions/alpha"
+    let bravo = "$project/subscriptions/bravo"
+    assert rest(addr, .Put, topic, "{}")?.status == 200
+    let camel = rest(addr, .Put, alpha, "{\"topic\":\"$topic\",\"ackDeadlineSeconds\":25,\"labels\":{\"synthetic\":\"original\"}}")?
+    assert camel.status == 200 && rest_sub_ok(text_of(camel), alpha, topic, 25, "original")
+    let snake = rest(addr, .Put, bravo, "{\"topic\":\"$topic\",\"ack_deadline_seconds\":35}")?
+    assert snake.status == 200 && rest_sub_ok(text_of(snake), bravo, topic, 35, "")
+    assert rest_sub_ok(text_of(rest(addr, .Get, alpha, "")?), alpha, topic, 25, "original")
+    let patched = rest(addr, .Patch, alpha, "{\"subscription\":{\"ackDeadlineSeconds\":40,\"labels\":{\"synthetic\":\"unmasked\"}},\"updateMask\":\"ackDeadlineSeconds\"}")?
+    assert patched.status == 200 && rest_sub_ok(text_of(patched), alpha, topic, 40, "original")
+    let unmasked = rest(addr, .Patch, alpha, "{\"subscription\":{\"ackDeadlineSeconds\":50}}")?
+    assert unmasked.status == 400 && text_of(unmasked).contains("INVALID_ARGUMENT")
+    assert rest_sub_ok(text_of(rest(addr, .Get, alpha, "")?), alpha, topic, 40, "original")
+    let listed = text_of(rest(addr, .Get, "$project/subscriptions", "")?)
+    assert listed.contains("\"name\": \"$alpha\"") && listed.contains("\"name\": \"$bravo\"")
+    assert text_of(rest(addr, .Get, "$topic/subscriptions", "")?) == "{\n  \"subscriptions\": [\"$alpha\", \"$bravo\"]\n}\n"
+    let deleted = rest(addr, .Delete, bravo, "")?
+    assert deleted.status == 200 && text_of(deleted) == "{\n}\n"
+    assert rest(addr, .Get, bravo, "")?.status == 404
+    assert text_of(rest(addr, .Get, "$topic/subscriptions", "")?) == "{\n  \"subscriptions\": [\"$alpha\"]\n}\n"
+}
+
+priv fn check_rest_sub_pages(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    let topic = "$project/topics/alpha"
+    let alpha = "$project/subscriptions/alpha"
+    let bravo = "$project/subscriptions/bravo"
+    assert rest(addr, .Put, topic, "{}")?.status == 200
+    assert rest(addr, .Put, alpha, "{\"topic\":\"$topic\"}")?.status == 200
+    assert rest(addr, .Put, bravo, "{\"topic\":\"$topic\"}")?.status == 200
+    let keys: Vec<str> = ["pageSize", "page_size"]
+    for key in keys {
+        let first = text_of(rest(addr, .Get, "$project/subscriptions?$key=1", "")?)
+        assert first.contains("\"name\": \"$alpha\"") && first.ends_with("],\n  \"nextPageToken\": \"$bravo\"\n}\n")
+        let second = text_of(rest(addr, .Get, "$project/subscriptions?pageSize=1&pageToken=$bravo", "")?)
+        assert second.contains("\"name\": \"$bravo\"") && !second.contains("nextPageToken")
+        assert text_of(rest(addr, .Get, "$topic/subscriptions?$key=1", "")?) == "{\n  \"subscriptions\": [\"$alpha\"],\n  \"nextPageToken\": \"$bravo\"\n}\n"
+        assert text_of(rest(addr, .Get, "$topic/subscriptions?pageSize=1&pageToken=$bravo", "")?) == "{\n  \"subscriptions\": [\"$bravo\"]\n}\n"
+    }
+}
+
+/// A body in Gson's lenient style, which Java accepts: single quotes, push and dead-letter settings.
+priv fn check_rest_lenient_quotes(addr: std.sys.SocketAddr)
+    needs { std.sys.Clock, http.Client, std.test.Asserts } fails { http.ClientError } {
+    let project = rest_project()
+    let dlq = "$project/topics/dlq-topic"
+    assert rest(addr, .Put, dlq, "")?.status == 200
+    let body = "{'topic':'$dlq','pushConfig':{'pushEndpoint':'http://localhost:8080/push'}, 'ackDeadlineSeconds':60, 'deadLetterPolicy':{'deadLetterTopic':'$dlq','maxDeliveryAttempts':5}, 'labels':{'note':'it\\'s \"quoted\"'}}"
+    let created = rest(addr, .Put, "$project/subscriptions/dlq-topic-subs", body)?
+    let text = text_of(created)
+    assert created.status == 200
+    assert text.contains("\"pushEndpoint\": \"http://localhost:8080/push\"")
+    assert text.contains("\"ackDeadlineSeconds\": 60,") && text.contains("\"deadLetterTopic\": \"$dlq\"")
+    assert text.contains("\"maxDeliveryAttempts\": 5") && text.contains("\"note\": \"it's \\\"quoted\\\"\"")
+}
+
+test "compat rest topic crud" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_topic_crud(addr)? }
+    }
+}
+
+test "compat rest topic paging accepts both page keys" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_topic_pages(addr)? }
+    }
+}
+
+test "compat rest query accepts system parameters" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_system_parameters(addr)? }
+    }
+}
+
+test "compat rest subscription routes" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_sub_routes(addr)? }
+    }
+}
+
+test "compat rest subscription paging accepts both page keys" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_sub_pages(addr)? }
+    }
+}
+
+
+test "compat rest accepts single-quoted json" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_rest_lenient_quotes(addr)? }
+    }
+}
+
+test "compat rest field aliases follow protobuf presence" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = rest_project()
+            let topic = "$project/topics/source"
+            let sub = "$project/subscriptions/reader"
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let invalid: Vec<str> = [
+                "'ackDeadlineSeconds':20,'ack_deadline_seconds':30",
+                "'ack_deadline_seconds':20,'ackDeadlineSeconds':20",
+                "'ackDeadlineSeconds':20,'ack_deadline_seconds':null",
+                "'pushConfig':{},'push_config':{}",
+            ]
+            for fields in invalid {
+                let response = rest(addr, .Put, sub, "{'topic':'$topic',$fields}")?
+                assert response.status == 400 && text_of(response).contains("INVALID_ARGUMENT")
+                assert rest(addr, .Get, sub, "")?.status == 404
+            }
+            for first in ["0", "null"] {
+                let body = "{'topic':'$topic','ackDeadlineSeconds':$first,'ack_deadline_seconds':20}"
+                let created = rest(addr, .Put, sub, body)?
+                assert created.status == 200 && rest_sub_ok(text_of(created), sub, topic, 20, "")
+                assert rest(addr, .Delete, sub, "")?.status == 200
+            }
+        }
+    }
+}

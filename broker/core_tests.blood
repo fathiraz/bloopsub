@@ -1,0 +1,64 @@
+namespace bloopsub.broker
+
+priv const TOP: str = "projects/demo-test/topics/events"
+priv const SUB: str = "projects/demo-test/subscriptions/reader"
+
+test "broker fans out and wakes parked waiters" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: TOP })?
+    for suffix in ["a", "b"] {
+        let sub = "$SUB$suffix"
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: sub.clone(), topic: TOP })?
+        assert provide { std.sys.Clock.Fixed } { b.pull(google.pubsub.v1.PullRequest { subscription: sub, max_messages: 1 })? } is .Parked(_)
+    }
+    assert b.waiter_count() == 2
+    assert b.take_ready().is_empty()
+    let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hi") }
+    provide { std.sys.Clock.Fixed } { let _ = b.publish(google.pubsub.v1.PublishRequest { topic: TOP, messages: [msg] })? }
+    let ids = b.take_ready()
+    assert ids.len() == 2
+    assert ids[0] != ids[1]
+    for id in ids {
+        let resp = provide { std.sys.Clock.Fixed } { b.resume_pull(id)? } ?? fail NotFound {}
+        assert resp.received_messages.len() == 1
+        assert (resp.received_messages[0].message ?? fail NotFound {}).data == std.bytes.of_str("hi")
+    }
+    assert b.waiter_count() == 0
+}
+
+test "broker rejects duplicates and missing topics" {
+    let b = Broker.new()
+    let request = google.pubsub.v1.Topic { name: TOP }
+    let _ = b.create_topic(request)?
+    let duplicate = (try b.create_topic(request)).err() ?? fail NotFound {}
+    assert duplicate.code == .AlreadyExists
+    let missing = (try b.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: "projects/demo-test/topics/missing" })).err() ?? fail NotFound {}
+    assert missing.code == .NotFound
+}
+
+test "broker close releases waiter" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: TOP })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOP })?
+    let id = provide { std.sys.Clock.Fixed } {
+        b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 })?
+    }
+    assert b.waiter_count() == 1
+    b.close_waiter(id)
+    assert b.waiter_count() == 0
+}
+
+test "broker parked request drops unknown fields" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: TOP })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOP })?
+    let w = proto.Writer.new()
+    w.string(1, SUB)
+    w.int32(3, 1)
+    w.string(99, "extra")
+    let req = google.pubsub.v1.PullRequest.decode(proto.Writer.finish(move w), proto.Options {})?
+    assert req.unknown.len() > 0
+    let .Parked(id) = provide { std.sys.Clock.Fixed } { b.pull(req)? } else { fail NotFound {} }
+    let retained = b.waiters.lookup(id) ?? fail NotFound {}
+    assert retained.request.unknown.len() == 0
+}

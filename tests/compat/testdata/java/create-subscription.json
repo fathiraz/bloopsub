@@ -1,0 +1,16 @@
+{
+  "name": "projects/demo-golden/subscriptions/workers",
+  "topic": "projects/demo-golden/topics/events",
+  "pushConfig": {
+  },
+  "ackDeadlineSeconds": 20,
+  "messageRetentionDuration": "604800s",
+  "deadLetterPolicy": {
+    "deadLetterTopic": "projects/demo-golden/topics/dlq",
+    "maxDeliveryAttempts": 5
+  },
+  "retryPolicy": {
+    "minimumBackoff": "10s",
+    "maximumBackoff": "600s"
+  }
+}

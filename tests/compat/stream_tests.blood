@@ -1,0 +1,345 @@
+namespace bloopsub.tests.compat
+
+priv fn st_open(mut ch: grpc.Channel, req: Option<google.pubsub.v1.StreamingPullRequest>) -> (grpc.CallSender, grpc.CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(10000), .Open)?
+    if req is .Some(r) { ch.send(tx, r.encode())? }
+    (tx, rx)
+}
+
+priv fn st_one(mut ch: grpc.Channel, rx: grpc.CallReceiver, msg_id: str) -> google.pubsub.v1.ReceivedMessage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    loop {
+        let data = ch.recv(rx)? ?? fail NotFound {}
+        let msgs = google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages
+        if msgs.is_empty() { continue }
+        assert msgs.len() == 1
+        let m = msgs[0].message ?? fail NotFound {}
+        assert m.message_id == msg_id && !msgs[0].ack_id.is_empty()
+        return msgs[0].clone()
+    }
+}
+
+priv fn st_half_close(mut ch: grpc.Channel, tx: grpc.CallSender, rx: grpc.CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    ch.half_close(tx)?
+    loop {
+        let .Some(data) = ch.recv(rx)? else { return }
+        let msgs = google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages
+        assert msgs.is_empty()
+    }
+}
+
+priv fn st_require_live(mut ch: grpc.Channel, sub: str, lease: google.pubsub.v1.ReceivedMessage)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    let _ = del_immediate(mut ch, sub, 1, 0)?
+    assert del_modack(mut ch, sub, [lease.ack_id.clone()], 0).is_none()
+    let redeliv = del_immediate(mut ch, sub, 1, 1)?[0].clone()
+    let want_id = (lease.message ?? fail NotFound {}).message_id.clone()
+    assert (redeliv.message ?? fail NotFound {}).message_id == want_id
+    assert !redeliv.ack_id.is_empty() && redeliv.ack_id != lease.ack_id
+    assert del_ack(mut ch, sub, [redeliv.ack_id]).is_none()
+}
+
+priv fn st_send_err_ok(mut ch: grpc.Channel, tx: grpc.CallSender, req: google.pubsub.v1.StreamingPullRequest)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _: Option<()> = try ch.send(tx, req.encode())
+}
+
+test "compat stream handshake" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let bad_reqs: Vec<google.pubsub.v1.StreamingPullRequest> = [
+                google.pubsub.v1.StreamingPullRequest { subscription: "", stream_ack_deadline_seconds: 10 },
+                google.pubsub.v1.StreamingPullRequest { subscription: "bad", stream_ack_deadline_seconds: 10 },
+                google.pubsub.v1.StreamingPullRequest { subscription: "$sub-absent", stream_ack_deadline_seconds: 10 },
+                google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 0 },
+                google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 9 },
+                google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 601 },
+            ]
+            let bad_codes: Vec<grpc.Code> = [.InvalidArgument, .InvalidArgument, .NotFound, .InvalidArgument, .InvalidArgument, .InvalidArgument]
+            for i in 0..bad_reqs.len() {
+                let (_, rx) = st_open(mut ch, .Some(bad_reqs[i].clone()))?
+                defer ch.release(rx)
+                let err = (try ch.recv(rx)).err() ?? fail NotFound {}
+                assert err.code == bad_codes[i]
+            }
+            let valid_secs: Vec<i32> = [10, 600]
+            for secs in valid_secs {
+                let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hs") }])?[0]
+                let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: secs }))?
+                let lease = st_one(mut ch, rx, id)?
+                st_send_err_ok(mut ch, tx, google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), ack_ids: [lease.ack_id.clone()] })
+                let err = (try ch.recv(rx)).err() ?? fail NotFound {}
+                assert err.code == .InvalidArgument
+                ch.release(rx)
+                st_require_live(mut ch, sub, lease)?
+            }
+        }
+    }
+}
+
+test "compat stream inline control" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("inline") }])?[0]
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }))?
+            let first = st_one(mut ch, rx, id)?
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest {
+                modify_deadline_ack_ids: [first.ack_id.clone()],
+                modify_deadline_seconds: [0],
+            }.encode())?
+            let next = st_one(mut ch, rx, id)?
+            assert next.ack_id != first.ack_id
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest { ack_ids: [next.ack_id.clone()] }.encode())?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+            assert del_modack(mut ch, sub, [next.ack_id], 0).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            let id2 = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("bad arrays") }])?[0]
+            let (tx2, rx2) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }))?
+            let lease = st_one(mut ch, rx2, id2)?
+            st_send_err_ok(mut ch, tx2, google.pubsub.v1.StreamingPullRequest { modify_deadline_ack_ids: [lease.ack_id.clone()] })
+            let err = (try ch.recv(rx2)).err() ?? fail NotFound {}
+            assert err.code == .InvalidArgument
+            ch.release(rx2)
+            st_require_live(mut ch, sub, lease)?
+        }
+    }
+}
+
+test "compat stream foreign ack" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let a = "$project/subscriptions/sub-0"
+            let b = "$project/subscriptions/sub-1"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, a, topic)?
+            del_create_sub(mut ch, b, topic)?
+            for reverse in [false, true] {
+                let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("foreign") }])?[0]
+                let foreign = del_immediate(mut ch, b, 1, 1)?[0].clone()
+                assert (foreign.message ?? fail NotFound {}).message_id == id
+                let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: a.clone(), stream_ack_deadline_seconds: 10 }))?
+                let local = st_one(mut ch, rx, id)?
+                let ids: Vec<str> = if reverse { [foreign.ack_id.clone(), local.ack_id.clone()] } else { [local.ack_id.clone(), foreign.ack_id.clone()] }
+                st_send_err_ok(mut ch, tx, google.pubsub.v1.StreamingPullRequest { ack_ids: ids })
+                let err = (try ch.recv(rx)).err() ?? fail NotFound {}
+                assert err.code == .InvalidArgument
+                ch.release(rx)
+                st_require_live(mut ch, a, local)?
+                st_require_live(mut ch, b, foreign)?
+            }
+        }
+    }
+}
+
+test "compat stream ack and nack" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("overlap") }])?[0]
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }))?
+            let lease = st_one(mut ch, rx, id)?
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest {
+                ack_ids: [lease.ack_id.clone()],
+                modify_deadline_ack_ids: [lease.ack_id.clone()],
+                modify_deadline_seconds: [0],
+            }.encode())?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+            assert del_modack(mut ch, sub, [lease.ack_id], 0).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+        }
+    }
+}
+
+test "compat stream half close before handshake" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let (tx, rx) = st_open(mut ch, .None)?
+            defer ch.release(rx)
+            st_half_close(mut ch, tx, rx)?
+        }
+    }
+}
+
+test "compat stream half close with live lease" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hc") }])?[0]
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }))?
+            let lease = st_one(mut ch, rx, id)?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+            st_require_live(mut ch, sub, lease)?
+        }
+    }
+}
+
+test "compat stream competing consumers" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let sub = "$project/subscriptions/sub-0"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let _ = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("unary") }])?
+            let unary = del_immediate(mut ch, sub, 1, 1)?[0].clone()
+            let sentinel_id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("sentinel") }])?[0]
+            let sentinel = del_immediate(mut ch, sub, 1, 1)?[0].clone()
+            let ch_a = connect(addr)?
+            defer grpc.Channel.close(move ch_a)
+            let (tx_a, rx_a) = ch_a.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(5000), .Open)?
+            ch_a.send(tx_a, google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }.encode())?
+            let id_a = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("stream A") }])?[0]
+            let lease_a = st_one(mut ch_a, rx_a, id_a)?
+            assert lease_a.ack_id != unary.ack_id && lease_a.ack_id != sentinel.ack_id
+            // Second stream releases sentinel in its opening frame on a separate channel.
+            let ch_b = connect(addr)?
+            defer grpc.Channel.close(move ch_b)
+            let (tx_b, rx_b) = ch_b.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(1500), .Open)?
+            ch_b.send(tx_b, google.pubsub.v1.StreamingPullRequest {
+                subscription: sub.clone(),
+                stream_ack_deadline_seconds: 10,
+                modify_deadline_ack_ids: [sentinel.ack_id.clone()],
+                modify_deadline_seconds: [0],
+            }.encode())?
+            // Either stream can receive the sentinel once B's opening frame releases it.
+            let winner_b = try ch_b.recv(rx_b)
+            let sentinel_bytes = match move winner_b {
+                .Ok(.Some(bytes)) => bytes,
+                _ => ch_a.recv(rx_a)? ?? fail NotFound {},
+            }
+            let msgs = google.pubsub.v1.StreamingPullResponse.decode(sentinel_bytes, proto.Options {})?.received_messages
+            assert msgs.len() == 1 && (msgs[0].message ?? fail NotFound {}).message_id == sentinel_id
+            let fresh_ack = msgs[0].ack_id.clone()
+            assert fresh_ack != sentinel.ack_id && fresh_ack != unary.ack_id && fresh_ack != lease_a.ack_id
+            let contested = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("contested") }])?[0]
+            let winner_c = try ch_b.recv(rx_b)
+            let contested_bytes = match move winner_c {
+                .Ok(.Some(bytes)) => bytes,
+                _ => ch_a.recv(rx_a)? ?? fail NotFound {},
+            }
+            let cmsgs = google.pubsub.v1.StreamingPullResponse.decode(contested_bytes, proto.Options {})?.received_messages
+            assert cmsgs.len() == 1 && (cmsgs[0].message ?? fail NotFound {}).message_id == contested
+            let contested_ack = cmsgs[0].ack_id.clone()
+            assert contested_ack != fresh_ack && contested_ack != unary.ack_id && contested_ack != lease_a.ack_id
+            st_half_close(mut ch_a, tx_a, rx_a)?
+            ch_a.release(rx_a)
+            let _ = try ch_b.half_close(tx_b)
+            ch_b.release(rx_b)
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            assert del_ack(mut ch, sub, [unary.ack_id, lease_a.ack_id, fresh_ack, contested_ack]).is_none()
+        }
+    }
+}
+
+test "compat stream reconnect" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            for same in [true, false] {
+                let project = del_project()
+                let topic = "$project/topics/delivery"
+                let sub = "$project/subscriptions/sub-0"
+                let ch = connect(addr)?
+                defer grpc.Channel.close(move ch)
+                del_create_topic(mut ch, topic)?
+                del_create_sub(mut ch, sub, topic)?
+                let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest {
+                    subscription: sub.clone(), stream_ack_deadline_seconds: 10, client_id: "first",
+                }))?
+                let _ = tx
+                let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("reconnect") }])?[0]
+                let old = st_one(mut ch, rx, id)?
+                ch.cancel(rx)
+                let _ = del_immediate(mut ch, sub, 1, 0)?
+                let (tx2, rx2) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest {
+                    subscription: sub.clone(),
+                    stream_ack_deadline_seconds: 10,
+                    client_id: if same { "first" } else { "second" },
+                    ack_ids: [old.ack_id.clone()],
+                }))?
+                let barrier = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("after") }])?[0]
+                let delivery = st_one(mut ch, rx2, barrier)?
+                ch.send(tx2, google.pubsub.v1.StreamingPullRequest { ack_ids: [delivery.ack_id] }.encode())?
+                st_half_close(mut ch, tx2, rx2)?
+                ch.release(rx2)
+                assert del_modack(mut ch, sub, [old.ack_id], 0).is_none()
+                let _ = del_immediate(mut ch, sub, 1, 0)?
+            }
+        }
+    }
+}
+
+test "compat stream large message" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/delivery"
+            let s1 = "$project/subscriptions/sub-0"
+            let s2 = "$project/subscriptions/sub-1"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, s1, topic)?
+            del_create_sub(mut ch, s2, topic)?
+            let (code, body) = wire_call(addr, .Some(publish_data(topic, 4_194_304)))?
+            assert code == "0" && body.len() > 5
+            let id = google.pubsub.v1.PublishResponse.decode(body[5..], proto.Options {})?.message_ids[0].clone()
+            let (_, rx1) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: s1.clone(), stream_ack_deadline_seconds: 10 }))?
+            defer ch.release(rx1)
+            let err = (try ch.recv(rx1)).err() ?? fail NotFound {}
+            assert err.code == .ResourceExhausted
+            let big = tuned(addr)?
+            defer grpc.Channel.close(move big)
+            let (tx2, rx2) = st_open(mut big, .Some(google.pubsub.v1.StreamingPullRequest { subscription: s2.clone(), stream_ack_deadline_seconds: 10 }))?
+            let data = big.recv(rx2)? ?? fail NotFound {}
+            let msgs = google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options { max_message_bytes: LIMIT })?.received_messages
+            assert msgs.len() == 1
+            let m = msgs[0].message ?? fail NotFound {}
+            assert m.message_id == id && m.data.len() == 4_194_304 && m.data[0] == 0x61 && m.data[4_194_303] == 0x61
+            big.send(tx2, google.pubsub.v1.StreamingPullRequest { ack_ids: [msgs[0].ack_id.clone()] }.encode())?
+            st_half_close(mut big, tx2, rx2)?
+            big.release(rx2)
+            let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION.path, google.pubsub.v1.DeleteSubscriptionRequest { subscription: s1 }.encode(), grpc.CallOptions.default())?
+            let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION.path, google.pubsub.v1.DeleteSubscriptionRequest { subscription: s2 }.encode(), grpc.CallOptions.default())?
+        }
+    }
+}

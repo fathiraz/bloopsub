@@ -1,0 +1,91 @@
+namespace bloopsub.tests.benchmark
+
+priv fn retry_obs(mut ch: grpc.Channel, topic: str, sub: str, min_s: i64, max_s: i64, mut out: Map<str, u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    fails { grpc.Status, proto.Error } {
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription {
+        name: sub.clone(),
+        topic: topic.clone(),
+        retry_policy: .Some(google.pubsub.v1.RetryPolicy {
+            minimum_backoff: .Some(google.protobuf.Duration { seconds: min_s }),
+            maximum_backoff: .Some(google.protobuf.Duration { seconds: max_s }),
+        }),
+    }.encode())?
+    let _ = publish_ids(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("r") }], 1)?
+    for attempt in 1..=3 {
+        let t0 = std.sys.Clock.now()
+        loop {
+            let msgs = pull(mut ch, sub, 1)?
+            if !msgs.is_empty() {
+                out.insert("retry_${min_s}s_attempt_${attempt}_ms_raw", (std.sys.Clock.now() - t0) / 1_000_000)
+                call(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE, google.pubsub.v1.ModifyAckDeadlineRequest {
+                    subscription: sub.clone(), ack_ids: [msgs[0].ack_id.clone()], ack_deadline_seconds: 0,
+                }.encode())?
+                break
+            }
+            assert std.sys.Clock.now() - t0 < 8_000_000_000
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    drop_sub(mut ch, sub)?
+}
+
+priv fn policies_trial(addr: std.sys.SocketAddr) -> Map<str, u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts }
+    fails { grpc.Status, proto.Error, NotFound } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let project = fresh("pol")
+    let topic = "$project/topics/policies"
+    let s_fil = "$project/subscriptions/filter-sub"
+    let s_ord = "$project/subscriptions/order-sub"
+    let out: Map<str, u64> = Map.new()
+    make_topic(mut ch, topic)?
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription {
+        name: s_fil.clone(), topic: topic.clone(), filter: "attributes.kind = \"keep\"",
+    }.encode())?
+    let filtered = make_batch(BATCH)
+    for i in 0..BATCH {
+        let kind = if i % 2 == 0 { "keep" } else { "drop" }
+        filtered[i].attributes = [google.pubsub.v1.PubsubMessage_AttributesEntry { key: "kind", value: kind }]
+    }
+    let t_fil = std.sys.Clock.now()
+    let _ = publish_ids(mut ch, topic, filtered, TOTAL / BATCH)?
+    let seen: std.Set<str> = std.Set.new()
+    while seen.len() < TOTAL / 2 {
+        let msgs = pull(mut ch, s_fil, BATCH)?
+        assert !msgs.is_empty()
+        let acks: Vec<str> = []
+        for rm in msgs {
+            let m = rm.message ?? fail NotFound {}
+            assert m.attributes.len() == 1 && m.attributes[0].value == "keep" && seen.insert(m.message_id.clone())
+            acks.push(rm.ack_id.clone())
+        }
+        ack(mut ch, s_fil, acks)?
+    }
+    assert seen.len() == TOTAL / 2 && pull(mut ch, s_fil, 10)?.is_empty()
+    out.insert("filter_rate", per_second(TOTAL, std.sys.Clock.now() - t_fil))
+    drop_sub(mut ch, s_fil)?
+
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription {
+        name: s_ord.clone(), topic: topic.clone(), enable_message_ordering: true,
+    }.encode())?
+    let ordered = make_batch(BATCH)
+    for i in 0..BATCH { ordered[i].ordering_key = "k${i % 10}" }
+    let t_ord = std.sys.Clock.now()
+    let want = publish_ids(mut ch, topic, ordered, TOTAL / BATCH)?
+    drain(mut ch, s_ord, want)?
+    out.insert("ordering_rate", per_second(TOTAL, std.sys.Clock.now() - t_ord))
+    drop_sub(mut ch, s_ord)?
+
+    retry_obs(mut ch, topic, "$project/subscriptions/retry-zero", 0, 0, mut out)?
+    retry_obs(mut ch, topic, "$project/subscriptions/retry-min1", 1, 4, mut out)?
+    drop_topic(mut ch, topic)?
+    out
+}
+
+test "bench policies" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        measure("POLICIES", "*_rate is messages per second for 1,000 x 1 KiB in batches of 100 through a 50% filter or across 10 ordering keys. retry_* is the wait in ms for attempts 1-3 under 0s/0s and 1s/4s backoff; Java adds a floor of about 1-2 s, so no ratio is given.", { addr => policies_trial(addr)? })?
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "receivedMessages": [{
+    "ackId": "projects/demo-golden/subscriptions/escapes:2",
+    "message": {
+      "data": "aGk=",
+      "attributes": {
+        "k": "q\"b\\s/t\tn\nc\u0001u\u2028eéz"
+      },
+      "messageId": "2",
+      "publishTime": "2026-12-30T20:52:24.948Z"
+    }
+  }]
+}

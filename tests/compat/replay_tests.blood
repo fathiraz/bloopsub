@@ -1,0 +1,306 @@
+namespace bloopsub.tests.compat
+
+priv fn rp_snap_req(name: str, sub: str) -> Vec<u8> {
+    google.pubsub.v1.CreateSnapshotRequest { name: name.clone(), subscription: sub.clone() }.encode()
+}
+
+priv fn rp_snap(mut ch: grpc.Channel, name: str, sub: str) -> google.pubsub.v1.Snapshot
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    google.pubsub.v1.Snapshot.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SNAPSHOT, rp_snap_req(name, sub))?, proto.Options {})?
+}
+
+priv fn rp_get(name: str) -> Vec<u8> { google.pubsub.v1.GetSnapshotRequest { snapshot: name.clone() }.encode() }
+priv fn rp_del(name: str) -> Vec<u8> { google.pubsub.v1.DeleteSnapshotRequest { snapshot: name.clone() }.encode() }
+
+priv fn rp_topic_snaps(mut ch: grpc.Channel, topic: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.ListTopicSnapshotsRequest { topic: topic.clone() }
+    google.pubsub.v1.ListTopicSnapshotsResponse.decode(send(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPIC_SNAPSHOTS, req.encode())?, proto.Options {})?.snapshots.clone()
+}
+
+priv fn rp_to(sub: str, snap: str) -> Vec<u8> {
+    google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Snapshot(snap.clone())) }.encode()
+}
+
+priv fn rp_at(sub: str, t: google.protobuf.Timestamp) -> Vec<u8> {
+    google.pubsub.v1.SeekRequest { subscription: sub.clone(), target: .Some(.Time(t.clone())) }.encode()
+}
+
+priv fn rp_seek(mut ch: grpc.Channel, body: [u8]) -> grpc.Code needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    code(mut ch, google.pubsub.v1.SUBSCRIBER_SEEK, body)
+}
+
+priv fn rp_sub(mut ch: grpc.Channel, s: google.pubsub.v1.Subscription) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, s.encode())?
+}
+
+priv fn rp_pub(mut ch: grpc.Channel, topic: str, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    del_publish(mut ch, topic, [pol_msg(text, [("k", text.clone())])])?[0].clone()
+}
+
+/// Pulls exactly `want` messages, acknowledges them and returns their payloads in order.
+priv fn rp_drain(mut ch: grpc.Channel, sub: str, want: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    let out = ""
+    for m in del_immediate(mut ch, sub, 20, want)? {
+        out.push(pol_data(m)?)
+        assert del_ack(mut ch, sub, [m.ack_id.clone()]).is_none()
+    }
+    out
+}
+
+priv fn rp_secs(s: i64) -> Option<google.protobuf.Duration> { .Some(google.protobuf.Duration { seconds: s }) }
+
+priv fn rp_patch(sub: google.pubsub.v1.Subscription, path: str) -> Vec<u8> {
+    google.pubsub.v1.UpdateSubscriptionRequest { subscription: .Some(sub.clone()), update_mask: .Some(google.protobuf.FieldMask { paths: [path.clone()] }) }.encode()
+}
+
+test "compat snapshot lifecycle" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            let one = "$p/snapshots/one"
+            let two = "$p/snapshots/two"
+            create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let create = google.pubsub.v1.SUBSCRIBER_CREATE_SNAPSHOT
+            let _ = rp_pub(mut ch, topic, "a")?
+            let got = del_immediate(mut ch, sub, 1, 1)?
+            let published = (got[0].message ?? fail NotFound {}).publish_time ?? fail NotFound {}
+            let made = rp_snap(mut ch, two, sub)?
+            let expire = made.expire_time ?? fail NotFound {}
+            assert made.name == two && made.topic == topic && expire.seconds == published.seconds + 604800
+            let _ = rp_snap(mut ch, one, sub)?
+            assert code(mut ch, create, rp_snap_req(one, "$p/subscriptions/none")) == .AlreadyExists
+            assert code(mut ch, create, rp_snap_req("$p/snapshots/three", "$p/subscriptions/none")) == .NotFound
+            assert code(mut ch, create, rp_snap_req("$p/snapshots/three", "bad")) == .NotFound
+            assert code(mut ch, create, rp_snap_req("$p/snapshots/x", sub)) == .InvalidArgument
+            assert google.pubsub.v1.Snapshot.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SNAPSHOT, rp_get(two))?, proto.Options {})? == made
+            let list = google.pubsub.v1.ListSnapshotsRequest { project: p.clone(), page_size: 1 }
+            let first = google.pubsub.v1.ListSnapshotsResponse.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_LIST_SNAPSHOTS, list.encode())?, proto.Options {})?
+            assert first.snapshots.len() == 1 && first.snapshots[0].name == one && first.next_page_token == two
+            assert rp_topic_snaps(mut ch, topic)? == [one.clone(), two.clone()]
+            assert rp_topic_snaps(mut ch, "$p/topics/none")?.is_empty()
+            let update = google.pubsub.v1.UpdateSnapshotRequest { snapshot: .Some(google.pubsub.v1.Snapshot { name: one.clone() }), update_mask: .Some(google.protobuf.FieldMask { paths: ["labels"] }) }
+            assert code(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SNAPSHOT, update.encode()) == .Unimplemented
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub.clone() }.encode())?
+            let _ = send(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic: topic.clone() }.encode())?
+            assert rp_topic_snaps(mut ch, topic)?.len() == 2
+            assert code(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SNAPSHOT, rp_del(one)) == .Ok
+            assert code(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SNAPSHOT, rp_del(one)) == .NotFound
+            assert code(mut ch, google.pubsub.v1.SUBSCRIBER_GET_SNAPSHOT, rp_get(one)) == .NotFound
+        }
+    }
+}
+
+test "compat snapshot rest routes" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            let snap = "$p/snapshots/saved"
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            assert rest(addr, .Put, sub, "{'topic':'$topic'}")?.status == 200
+            let made = text_of(rest(addr, .Put, snap, "{'subscription':'$sub'}")?)
+            assert made.contains("\"topic\": \"$topic\"") && made.contains("\"expireTime\"")
+            assert text_of(rest(addr, .Get, snap, "")?) == made
+            assert text_of(rest(addr, .Get, "$p/snapshots?pageSize=5", "")?).contains(snap)
+            assert text_of(rest(addr, .Get, "$topic/snapshots", "")?).contains(snap)
+            assert rest(addr, .Patch, snap, "{'snapshot':{'labels':{'a':'b'}},'updateMask':'labels'}")?.status == 501
+            assert rest(addr, .Delete, snap, "")?.status == 200
+            assert rest(addr, .Get, snap, "")?.status == 404
+        }
+    }
+}
+
+priv fn rp_time(s: i64) -> google.protobuf.Timestamp { google.protobuf.Timestamp { seconds: s } }
+
+test "compat seek to snapshot replays original messages" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let other = "$p/topics/other"
+            let sub = "$p/subscriptions/reader"
+            let peer = "$p/subscriptions/peer"
+            let stranger = "$p/subscriptions/stranger"
+            let snap = "$p/snapshots/saved"
+            create_topic(mut ch, topic)?
+            create_topic(mut ch, other)?
+            del_create_sub(mut ch, sub, topic)?
+            del_create_sub(mut ch, peer, topic)?
+            del_create_sub(mut ch, stranger, other)?
+            let _ = rp_pub(mut ch, topic, "a")?
+            assert rp_drain(mut ch, sub, 1)? == "a"
+            let id = rp_pub(mut ch, topic, "b")?
+            let _ = rp_snap(mut ch, snap, sub)?
+            assert rp_drain(mut ch, sub, 1)? == "b"
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }))?
+            assert rp_seek(mut ch, rp_to(sub, snap)) == .Ok
+            let streamed = st_one(mut ch, rx, id)?
+            assert del_ack(mut ch, sub, [streamed.ack_id.clone()]).is_none()
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+            let _ = rp_pub(mut ch, topic, "c")?
+            assert rp_drain(mut ch, sub, 1)? == "c"
+            assert rp_seek(mut ch, rp_to(sub, snap)) == .Ok
+            let stale = del_immediate(mut ch, sub, 1, 1)?
+            assert (stale[0].message ?? fail NotFound {}).message_id == id
+            assert rp_seek(mut ch, rp_to(sub, snap)) == .Ok
+            assert del_ack(mut ch, sub, [stale[0].ack_id.clone()]).is_none()
+            assert rp_drain(mut ch, sub, 2)? == "bc"
+            assert rp_drain(mut ch, peer, 3)? == "abc"
+            let late = "$p/subscriptions/late"
+            del_create_sub(mut ch, late, topic)?
+            let _ = rp_pub(mut ch, topic, "d")?
+            assert rp_drain(mut ch, late, 1)? == "d"
+            assert rp_seek(mut ch, rp_to(peer, snap)) == .Ok && rp_drain(mut ch, peer, 3)? == "bcd"
+            assert rp_seek(mut ch, rp_to(late, snap)) == .Ok && rp_drain(mut ch, late, 1)? == "d"
+            assert rp_seek(mut ch, rp_to(stranger, snap)) == .FailedPrecondition
+            assert rp_seek(mut ch, rp_to(sub, "$p/snapshots/none")) == .NotFound
+            assert rp_seek(mut ch, rp_to(sub, "bad")) == .InvalidArgument
+            assert rp_seek(mut ch, rp_to(sub, "")) == .InvalidArgument
+            assert rp_seek(mut ch, rp_to("$p/subscriptions/none", snap)) == .NotFound
+            assert rp_seek(mut ch, google.pubsub.v1.SeekRequest { subscription: sub.clone() }.encode()) == .InvalidArgument
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: sub.clone() }.encode())?
+            assert rp_seek(mut ch, rp_to(peer, snap)) == .Ok
+            let _ = send(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic: topic.clone() }.encode())?
+            assert rp_seek(mut ch, rp_to(peer, snap)) == .FailedPrecondition
+            assert rp_seek(mut ch, rp_at(peer, rp_time(0))) == .Ok
+            assert rp_snap(mut ch, "$p/snapshots/orphan", peer)?.topic == topic
+        }
+    }
+}
+
+test "compat seek with ordering, filters and attempts" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let dead = "$p/topics/dead"
+            let sub = "$p/subscriptions/reader"
+            let ordered = "$p/subscriptions/ordered"
+            let filtered = "$p/subscriptions/filtered"
+            let snap = "$p/snapshots/saved"
+            let osnap = "$p/snapshots/ordered"
+            create_topic(mut ch, topic)?
+            create_topic(mut ch, dead)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: dead.clone() }) })?
+            pol_create_ordered_sub(mut ch, ordered, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: filtered.clone(), topic: topic.clone(), filter: "attributes.k = \"a\"" })?
+            let _ = rp_pub(mut ch, topic, "a")?
+            let _ = rp_pub(mut ch, topic, "b")?
+            let _ = rp_snap(mut ch, snap, sub)?
+            let _ = rp_snap(mut ch, osnap, ordered)?
+            let first = del_immediate(mut ch, sub, 1, 1)?
+            assert del_modack(mut ch, sub, [first[0].ack_id.clone()], 0).is_none()
+            assert rp_seek(mut ch, rp_to(sub, snap)) == .Ok
+            assert del_immediate(mut ch, sub, 1, 1)?[0].delivery_attempt == 1
+            assert rp_drain(mut ch, filtered, 1)? == "a"
+            assert rp_seek(mut ch, rp_to(filtered, snap)) == .Ok && rp_drain(mut ch, filtered, 1)? == "a"
+            assert rp_seek(mut ch, rp_at(ordered, rp_time(0))) == .Unimplemented
+            assert rp_seek(mut ch, rp_to(ordered, snap)) == .FailedPrecondition
+            assert rp_drain(mut ch, ordered, 2)?.len() == 2
+            assert rp_seek(mut ch, rp_to(ordered, osnap)) == .Ok && rp_drain(mut ch, ordered, 2)?.len() == 2
+        }
+    }
+}
+
+test "compat seek to time" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            let kept = "$p/subscriptions/keeper"
+            create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: kept.clone(), topic: topic.clone(), retain_acked_messages: true })?
+            for text in ["a", "b", "c"] {
+                let _ = rp_pub(mut ch, topic, text)?
+                observe_until(std.sys.Clock.now() + 5_000_000)
+            }
+            let got = del_immediate(mut ch, sub, 3, 3)?
+            let mid = (got[1].message ?? fail NotFound {}).publish_time ?? fail NotFound {}
+            let after = mid.clone()
+            after.nanos += 1
+            assert rp_seek(mut ch, rp_at(sub, mid)) == .Ok
+            let _ = del_immediate(mut ch, sub, 5, 2)?
+            assert rp_seek(mut ch, rp_at(sub, after)) == .Ok
+            assert rp_seek(mut ch, rp_at(sub, rp_time(0))) == .Ok
+            assert rp_drain(mut ch, sub, 1)? == "c"
+            assert rp_seek(mut ch, rp_at(sub, rp_time(0))) == .Ok && rp_drain(mut ch, sub, 0)? == ""
+            assert rp_drain(mut ch, kept, 3)? == "abc"
+            assert rp_seek(mut ch, rp_at(kept, mid)) == .Ok && rp_drain(mut ch, kept, 2)? == "bc"
+            assert rp_seek(mut ch, rp_at(kept, rp_time(4_000_000_000))) == .Ok && rp_drain(mut ch, kept, 0)? == ""
+            assert rest(addr, .Post, "$kept:seek", "{'time':'1970-01-01T00:00:00Z'}")?.status == 200
+            assert rp_drain(mut ch, kept, 3)? == "abc"
+            assert rp_seek(mut ch, rp_at(kept, google.protobuf.Timestamp { nanos: -1 })) == .InvalidArgument
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, rp_patch(google.pubsub.v1.Subscription { name: kept.clone() }, "retain_acked_messages"))?
+            assert rp_seek(mut ch, rp_at(kept, rp_time(0))) == .Ok && rp_drain(mut ch, kept, 3)? == "abc"
+        }
+    }
+}
+
+test "compat retention settings and topic backfill" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let plain = "$p/topics/plain"
+            let sub = "$p/subscriptions/reader"
+            let tcreate = google.pubsub.v1.PUBLISHER_CREATE_TOPIC
+            let screate = google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION
+            create_topic(mut ch, plain)?
+            for bad in [0i64, 599, 2_678_401] {
+                assert code(mut ch, tcreate, google.pubsub.v1.Topic { name: topic.clone(), message_retention_duration: rp_secs(bad) }.encode()) == .InvalidArgument
+                assert code(mut ch, screate, google.pubsub.v1.Subscription { name: sub.clone(), topic: plain.clone(), message_retention_duration: rp_secs(bad) }.encode()) == .InvalidArgument
+            }
+            let _ = send(mut ch, tcreate, google.pubsub.v1.Topic { name: topic.clone(), message_retention_duration: rp_secs(600) }.encode())?
+            let _ = rp_pub(mut ch, topic, "a")?
+            let _ = rp_pub(mut ch, topic, "b")?
+            del_create_sub(mut ch, sub, topic)?
+            let filtered = "$p/subscriptions/filtered"
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: filtered.clone(), topic: topic.clone(), filter: "attributes.k = \"b\"" })?
+            assert rp_drain(mut ch, sub, 2)? == "ab" && rp_drain(mut ch, filtered, 1)? == "b"
+            assert rp_seek(mut ch, rp_at(sub, rp_time(0))) == .Ok
+            assert rp_seek(mut ch, rp_at(sub, rp_time(4_000_000_000))) == .Ok && rp_drain(mut ch, sub, 0)? == ""
+            assert rp_seek(mut ch, rp_at(sub, rp_time(0))) == .Ok && rp_drain(mut ch, sub, 2)? == "ab"
+            let upd = google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION
+            let patch = google.pubsub.v1.Subscription { name: sub.clone(), message_retention_duration: rp_secs(2_678_400), retain_acked_messages: true }
+            let got = google.pubsub.v1.Subscription.decode(send(mut ch, upd, rp_patch(patch, "message_retention_duration"))?, proto.Options {})?
+            assert got.message_retention_duration == rp_secs(2_678_400) && !got.retain_acked_messages
+            assert google.pubsub.v1.Subscription.decode(send(mut ch, upd, rp_patch(patch, "retain_acked_messages"))?, proto.Options {})?.retain_acked_messages
+            assert code(mut ch, upd, rp_patch(google.pubsub.v1.Subscription { name: sub.clone(), message_retention_duration: rp_secs(5) }, "message_retention_duration")) == .InvalidArgument
+            let reset = google.pubsub.v1.Subscription.decode(send(mut ch, upd, rp_patch(google.pubsub.v1.Subscription { name: sub.clone() }, "message_retention_duration"))?, proto.Options {})?
+            assert reset.message_retention_duration == rp_secs(604800)
+            let tupd = google.pubsub.v1.PUBLISHER_UPDATE_TOPIC
+            let mask = google.protobuf.FieldMask { paths: ["message_retention_duration"] }
+            let treq = google.pubsub.v1.UpdateTopicRequest { topic: .Some(google.pubsub.v1.Topic { name: plain.clone() }), update_mask: .Some(mask.clone()) }
+            assert google.pubsub.v1.Topic.decode(send(mut ch, tupd, treq.encode())?, proto.Options {})?.message_retention_duration == rp_secs(2_678_400)
+            treq.topic = .Some(google.pubsub.v1.Topic { name: plain.clone(), message_retention_duration: rp_secs(5) })
+            assert code(mut ch, tupd, treq.encode()) == .InvalidArgument
+            let _ = rp_pub(mut ch, plain, "x")?
+            let late = "$p/subscriptions/late"
+            del_create_sub(mut ch, late, plain)?
+            assert rp_drain(mut ch, late, 0)? == ""
+            let _ = rp_pub(mut ch, plain, "y")?
+            assert rp_drain(mut ch, late, 1)? == "y"
+            assert rp_seek(mut ch, rp_at(late, rp_time(0))) == .Ok && rp_drain(mut ch, late, 1)? == "y"
+        }
+    }
+}

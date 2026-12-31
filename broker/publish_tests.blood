@@ -1,0 +1,41 @@
+namespace bloopsub.broker
+
+priv const BUDGET_TOPIC: str = "projects/proj-a/topics/alpha"
+
+/// A broker with one topic and two subscriptions, as the budget tests need.
+priv fn budget_setup(budget: u64) -> Broker fails { bloopsub.api.wire.Status } {
+    let b = Broker.with_budget(budget)
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: BUDGET_TOPIC })?
+    for id in ["first", "second"] {
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: "projects/proj-a/subscriptions/$id", topic: BUDGET_TOPIC })?
+    }
+    b
+}
+
+priv fn probe() -> google.pubsub.v1.PublishRequest {
+    google.pubsub.v1.PublishRequest { topic: BUDGET_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("probe payload") }] }
+}
+
+test "broker publish budget boundary" {
+    let measure = budget_setup(67_108_864)?
+    let setup = measure.used
+    provide { std.sys.Clock.Fixed } { let _ = measure.publish(probe())? }
+    let d = measure.used - setup
+    assert d > 0
+    let exact = budget_setup(setup + d)?
+    provide { std.sys.Clock.Fixed } { let _ = exact.publish(probe())? }
+    assert exact.used == setup + d
+    let short = budget_setup(setup + d - 1)?
+    let rejected = provide { std.sys.Clock.Fixed } { try short.publish(probe()) }
+    if rejected is .Err(e) { assert e.code == .ResourceExhausted } else { assert false }
+    assert short.used == setup
+    for id in ["first", "second"] {
+        let outcome = provide { std.sys.Clock.Fixed } {
+            short.pull(google.pubsub.v1.PullRequest { subscription: "projects/proj-a/subscriptions/$id", max_messages: 10, return_immediately: true })?
+        }
+        if outcome is .Ready(resp) { assert resp.received_messages.is_empty() } else { assert false }
+    }
+    let small = google.pubsub.v1.PublishRequest { topic: BUDGET_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("p") }] }
+    let accepted = provide { std.sys.Clock.Fixed } { short.publish(small)? }
+    assert accepted.message_ids[0] == "1"
+}

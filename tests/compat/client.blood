@@ -1,0 +1,28 @@
+namespace bloopsub.tests.compat
+
+pub fn endpoint(value: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let addr = std.sys.SocketAddr.parse(value)?
+    if addr.port() == 0 || value.contains("%") { fail std.Malformed { at: 0 } }
+    let local = match addr.ip() {
+        .V4(ip) => ip.octets()[0] == 127,
+        .V6(ip) => {
+            let bytes = ip.octets()
+            for i in 0..10 {
+                if bytes[i] != 0 { fail std.Malformed { at: 0 } }
+            }
+            ip.text() == "::1" || (bytes[10] == 255 && bytes[11] == 255 && bytes[12] == 127)
+        },
+    }
+    if !local { fail std.Malformed { at: 0 } }
+    addr
+}
+
+pub fn connect(addr: std.sys.SocketAddr) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let config = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
+        .with_private_ips()
+        .with_connect_timeout_ms(5000)
+        .with_default_timeout_ms(10000)
+    grpc.Channel.open(move config)?
+}

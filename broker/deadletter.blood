@@ -1,0 +1,88 @@
+namespace bloopsub.broker
+
+/// An exhausted delivery still owns its original share of the stored message.
+priv struct DeadLetter {
+    msg_id: u64
+    generation: u64
+    sub: str
+    target: str
+    failures: u64
+    self_target: bool
+}
+
+priv fn drop_reference(mut b: Broker, id: u64) {
+    let .Some(item) = b.messages.remove(id) else { return }
+    item.remaining -= 1
+    if item.remaining == 1 { b.forward_left = b.held.len() }
+    if item.remaining == 0 { release(mut b, item.bytes) } else { b.messages.insert(id, move item) }
+}
+
+priv fn clear_held(mut b: Broker, generation: u64) {
+    for _ in 0..b.held.len() {
+        let .Some(h) = b.held.pop_front() else { break }
+        if h.generation == generation { drop_reference(mut b, h.msg_id) }
+        else { b.held.push_back(move h) }
+    }
+    for h in move std.mem.replace(mut b.permanent_held, []) {
+        if h.generation == generation { drop_reference(mut b, h.msg_id) }
+        else { b.permanent_held.push(move h) }
+    }
+    b.forward_left = b.held.len()
+}
+
+priv fn held_ids(b: Broker, generation: u64) -> std.Set<u64> {
+    let ids: std.Set<u64> = std.Set.new()
+    for i in 0..b.held.len() {
+        if b.held.get(i) is .Some(h) {
+            if h.generation == generation { let _ = ids.insert(h.msg_id) }
+        }
+    }
+    for h in b.permanent_held {
+        if h.generation == generation { let _ = ids.insert(h.msg_id) }
+    }
+    ids
+}
+
+pub fn Broker.has_pending_forward(b: Broker) -> bool { b.forward_left > 0 }
+
+priv fn forwarded_message(m: google.pubsub.v1.PubsubMessage, h: DeadLetter) -> google.pubsub.v1.PubsubMessage {
+    let parts = h.sub.split("/")
+    let stamp = m.publish_time.clone() ?? google.protobuf.Timestamp {}
+    let time = bloopsub.api.wire.timestamp_text(stamp.seconds, stamp.nanos) ?? ""
+    let attrs: Map<str,str> = Map.new()
+    for a in m.attributes { attrs.insert(a.key.clone(), a.value.clone()) }
+    attrs.insert("CloudPubSubDeadLetterSourceSubscription", parts[3].clone())
+    attrs.insert("CloudPubSubDeadLetterSourceSubscriptionProject", parts[1].clone())
+    attrs.insert("CloudPubSubDeadLetterSourceDeliveryCount", "${h.failures}")
+    attrs.insert("CloudPubSubDeadLetterSourceTopicPublishTime", time)
+    let result = google.pubsub.v1.PubsubMessage { data: m.data.clone(), ordering_key: m.ordering_key.clone() }
+    for key in attrs.keys_view() {
+        result.attributes.push(google.pubsub.v1.PubsubMessage_AttributesEntry { key: key.clone(), value: attrs.lookup(key) ?? "" })
+    }
+    result
+}
+
+/// Retry blocked transfers on attachment or capacity changes, never on an idle timer.
+pub fn Broker.forward_dead_letters(mut b: Broker) needs { std.sys.Clock } {
+    for _ in 0..std.num.min(b.forward_left, 16) {
+        let .Some(h) = b.held.pop_front() else { break }
+        b.forward_left -= 1
+        let .Some(item) = b.messages.get_view(h.msg_id) else { continue }
+        if h.self_target || item.forwarded {
+            b.permanent_held.push(move h)
+            continue
+        }
+        if !b.topics.contains(h.target) {
+            b.held.push_back(move h)
+            continue
+        }
+        let req = google.pubsub.v1.PublishRequest { topic: h.target.clone(), messages: [forwarded_message(item.message, h)] }
+        let keep = retains(b, h.sub)
+        if (try publish_batch(mut b, req, .Some(h.msg_id), keep)).is_err() {
+            b.held.push_back(move h)
+            continue
+        }
+        if keep { settle_share(mut b, h.sub, h.msg_id) }
+        retry_settle(mut b, h.generation, h.msg_id)
+    }
+}

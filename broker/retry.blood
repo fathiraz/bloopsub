@@ -1,0 +1,137 @@
+namespace bloopsub.broker
+
+priv const RETRY_TAG: u64 = 9_223_372_036_854_775_808
+priv const MAX_BACKOFF_NS: u64 = 600_000_000_000
+
+priv struct RetryEntry {
+    msg_id: u64
+    sub: str
+    slot: u64
+}
+
+priv fn dur_label(d: google.protobuf.Duration) -> str {
+    bloopsub.api.wire.duration_text(d.seconds, d.nanos) ?? "${d.seconds}s"
+}
+
+priv fn backoff_ns(d: google.protobuf.Duration, field: str) -> u64 fails { bloopsub.api.wire.Status } {
+    let invalid_nanos = d.nanos <= -1_000_000_000 || d.nanos >= 1_000_000_000
+        || (d.seconds > 0 && d.nanos < 0) || (d.seconds < 0 && d.nanos > 0)
+    if invalid_nanos {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "The value for $field is invalid." }
+    }
+    if d.seconds < 0 || d.nanos < 0 || d.seconds > 600 || (d.seconds == 600 && d.nanos > 0) {
+        let val = dur_label(d)
+        fail bloopsub.api.wire.Status {
+            code: .InvalidArgument,
+            message: "The value for $field is out of bounds. You passed $val in the request, but the value must be between 0s and 600s.",
+        }
+    }
+    d.seconds.to_u64() * 1_000_000_000 + d.nanos.to_u64()
+}
+
+pub fn normalize_retry_policy(policy: google.pubsub.v1.RetryPolicy)
+    -> google.pubsub.v1.RetryPolicy fails { bloopsub.api.wire.Status } {
+    let lo = policy.minimum_backoff.clone() ?? google.protobuf.Duration { seconds: 10 }
+    let hi = policy.maximum_backoff.clone() ?? google.protobuf.Duration { seconds: 600 }
+    let min_ns = backoff_ns(lo, "minimum_backoff")?
+    let max_ns = backoff_ns(hi, "maximum_backoff")?
+    if min_ns > max_ns {
+        fail bloopsub.api.wire.Status {
+            code: .InvalidArgument,
+            message: "The value for maximum_backoff is too small. You passed ${dur_label(hi)} in the request, but the minimum value is ${dur_label(lo)}.",
+        }
+    }
+    google.pubsub.v1.RetryPolicy { minimum_backoff: .Some(lo), maximum_backoff: .Some(hi) }
+}
+
+priv fn attempt_key(generation: u64, msg_id: u64) -> str {
+    "$generation:$msg_id"
+}
+
+priv fn retry_delay_ns(policy: google.pubsub.v1.RetryPolicy, failures: u64) -> u64 {
+    if failures < 2 { return 0 }
+    let lo = policy.minimum_backoff.clone() ?? google.protobuf.Duration { seconds: 10 }
+    let hi = policy.maximum_backoff.clone() ?? google.protobuf.Duration { seconds: 600 }
+    let min_ns = lo.seconds.to_u64() * 1_000_000_000 + lo.nanos.to_u64()
+    let max_ns = std.num.min(MAX_BACKOFF_NS, hi.seconds.to_u64() * 1_000_000_000 + hi.nanos.to_u64())
+    if min_ns == 0 { return 0 }
+    let delay = min_ns
+    for _ in 0..(failures - 2) {
+        if delay >= max_ns { return max_ns }
+        delay = if delay > max_ns / 2 { max_ns } else { delay * 2 }
+    }
+    std.num.min(delay, max_ns)
+}
+
+priv fn retry_settle(mut b: Broker, generation: u64, msg_id: u64) {
+    let _ = b.attempts.remove(attempt_key(generation, msg_id))
+}
+
+priv fn retry_requeue_or_delay(mut b: Broker, msg_id: u64, sub: str, generation: u64, now_ns: u64, pushed: bool) {
+    let key = attempt_key(generation, msg_id)
+    let failures = (b.attempts.lookup(key) ?? 0) + 1
+    b.attempts.insert(key, failures)
+    let delay = if b.subs.get_view(sub) is .Some(s) {
+        if s.dead_letter_policy is .Some(policy) {
+            if failures >= policy.max_delivery_attempts.to_u64() {
+                let held = DeadLetter {
+                    msg_id, generation, sub: sub.clone(), target: policy.dead_letter_topic.clone(), failures,
+                    self_target: policy.dead_letter_topic == s.topic,
+                }
+                if held.self_target {
+                    b.permanent_held.push(move held)
+                } else {
+                    b.held.push_front(move held)
+                    b.forward_left += 1
+                }
+                return
+            }
+        }
+        if s.retry_policy is .Some(p) { retry_delay_ns(p, failures) } else { 0 }
+    } else {
+        0
+    }
+    if pushed { delay = std.num.max(delay, 1_000_000_000) }
+    if delay > 0 && deadline_has_capacity(b.deadlines, 1) {
+        let seq = RETRY_TAG + b.retry_seq + 1
+        let due_ns = if delay > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + delay }
+        if (try deadline_push(mut b.deadlines, seq, due_ns)) is .Ok(slot) {
+            b.retry_seq += 1
+            b.retries.insert(seq, RetryEntry { msg_id, sub: sub.clone(), slot })
+            return
+        }
+    }
+    if b.queues.remove(sub) is .Some(q) {
+        q.push_back(msg_id)
+        b.queues.insert(sub.clone(), move q)
+    }
+}
+
+priv fn retry_pop_due(mut b: Broker, seq: u64) {
+    let .Some(entry) = b.retries.remove(seq) else { return }
+    if b.queues.remove(entry.sub) is .Some(q) {
+        q.push_back(entry.msg_id)
+        b.queues.insert(entry.sub.clone(), move q)
+        mark_ready(mut b, entry.sub)
+    }
+}
+
+priv fn retry_clear_sub(mut b: Broker, sub: str, generation: u64) {
+    let drop_seqs: Vec<u64> = []
+    for seq in b.retries.keys_view() {
+        if b.retries.get_view(seq) is .Some(entry) {
+            if entry.sub == sub { drop_seqs.push(seq) }
+        }
+    }
+    for seq in drop_seqs {
+        let .Some(entry) = b.retries.remove(seq) else { continue }
+        deadline_cancel(mut b.deadlines, entry.slot)
+        drop_reference(mut b, entry.msg_id)
+    }
+    let prefix = "$generation:"
+    let drop_attempts: Vec<str> = []
+    for k in b.attempts.keys_view() {
+        if k.starts_with(prefix) { drop_attempts.push(k.clone()) }
+    }
+    for k in drop_attempts { let _ = b.attempts.remove(k) }
+}

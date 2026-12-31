@@ -1,0 +1,313 @@
+/// Generates Bloopsub's Blood bindings from the vendored contract in `proto/`.
+/// Run `write` to refresh `api/gen/`, or `check` to fail when it is stale.
+namespace bloopsub.tools.bindings
+
+priv const GEN_DIR: str = "api/gen"
+priv const ROUTES_FILE: str = "api/gen/routes.blood"
+priv const JSON_TYPES_FILE: str = "api/gen/json_types.blood"
+priv const VERBS: [str; 5] = ["get", "post", "put", "patch", "delete"]
+
+/// Drops the `google/api` imports proto.gen cannot parse and keeps every other byte.
+pub fn prepare(source: str) -> str {
+    let kept: Vec<str> = []
+    for line in source.split("\n") {
+        let t = line.trim()
+        if !(t.starts_with("import \"google/api/") && t.ends_with(".proto\";")) {
+            kept.push(line.clone())
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+/// Text between the first and last double quote of `t`.
+priv fn quoted(t: str, at: u64) -> str fails { std.Malformed } {
+    let open = t.find("\"") ?? std.u64.MAX
+    let close = t.find_from("\"", open + 1) ?? std.u64.MAX
+    if open == std.u64.MAX || close == std.u64.MAX {
+        fail std.Malformed { at }
+    }
+    t[open + 1..close].clone()
+}
+
+/// Every `option (google.api.http)` binding in the services of one proto source.
+pub fn http_rules(service_source: str) -> Vec<bloopsub.api.wire.Route> fails { std.Malformed } {
+    let routes: Vec<bloopsub.api.wire.Route> = []
+    let service = ""
+    let rpc = ""
+    let in_rule = false
+    let verb = ""
+    let template = ""
+    let body = ""
+    let n: u64 = 0
+    for line in service_source.split("\n") {
+        let t = line.trim()
+        if t.starts_with("//") {
+        } else if in_rule {
+            if t == "};" || t == "}" {
+                if verb.is_empty() {
+                    fail std.Malformed { at: n }
+                }
+                routes.push(bloopsub.api.wire.Route { service: service.clone(), rpc: rpc.clone(), verb: verb.clone(), template: template.clone(), body: body.clone() })
+                in_rule = false
+            } else if t.starts_with("body:") {
+                body = quoted(t, n)?
+            } else {
+                for v in VERBS {
+                    if t.starts_with("$v:") {
+                        verb = std.text.ascii_upper_str(v)
+                        template = quoted(t, n)?
+                    }
+                }
+            }
+        } else if t.starts_with("service ") {
+            let rest = t["service ".len()..].clone()
+            let end = rest.find(" ") ?? rest.len()
+            service = rest[0..end].clone()
+        } else if t.starts_with("rpc ") {
+            let paren = t.find("(") ?? std.u64.MAX
+            if paren == std.u64.MAX {
+                fail std.Malformed { at: n }
+            }
+            rpc = t["rpc ".len()..paren].trim().clone()
+        } else if t.starts_with("option (google.api.http)") {
+            if rpc.is_empty() {
+                fail std.Malformed { at: n }
+            }
+            in_rule = true
+            verb = ""
+            template = ""
+            body = ""
+        }
+        n += 1
+    }
+    if in_rule {
+        fail std.Malformed { at: n }
+    }
+    routes
+}
+
+/// The vendored sources listed in `<root>/proto/SHA256SUMS`, each verified and prepared.
+pub fn sources(root: str) -> Vec<proto.gen.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.path.join(root, "proto")
+    let sums = std.sys.Fs.read_text(std.path.join(dir, "SHA256SUMS"))?
+    let out: Vec<proto.gen.SourceFile> = []
+    let n: u64 = 0
+    for line in sums.split("\n") {
+        if !line.is_empty() {
+            if line.len() < 67 || line[64..66] != "  " {
+                fail std.Malformed { at: n }
+            }
+            let path = line[66..].clone()
+            let bytes = std.sys.Fs.read(std.path.join(dir, path))?
+            let h = std.crypto.Sha256.new()
+            h.update(bytes)
+            if std.enc.hex_str(h.finish()) != line[0..64] {
+                fail std.Malformed { at: n }
+            }
+            out.push(proto.gen.SourceFile { path, source: prepare(std.text.from_utf8(bytes)?) })
+        }
+        n += 1
+    }
+    out
+}
+
+/// Builds the schema, or renders why proto.gen rejected the sources.
+priv fn schema(root: str) -> proto.gen.Schema needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let built = proto.gen.build_schema_grpc(sources(root)?)
+    if built.schema is .Some(s) {
+        return s.clone()
+    }
+    fail std.Malformed { at: built.diagnostics.len() }
+}
+
+/// proto.gen's diagnostics for the vendored sources ("" when they build).
+pub fn diagnostics(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    proto.gen.render_diagnostics(proto.gen.build_schema_grpc(sources(root)?).diagnostics)
+}
+
+priv fn routes_source(routes: Vec<bloopsub.api.wire.Route>) -> str {
+    let out = "// @generated by tools/bindings.blood from proto/google/pubsub/v1; DO NOT EDIT\nnamespace bloopsub.api.gen\n\n/// Every REST binding of the pinned contract, in proto order.\npub fn routes() -> Vec<bloopsub.api.wire.Route> {\n    [\n"
+    for r in routes {
+        out.push("        bloopsub.api.wire.Route { service: \"${r.service}\", rpc: \"${r.rpc}\", verb: \"${r.verb}\", template: \"${r.template}\", body: \"${r.body}\" },\n")
+    }
+    out.push("    ]\n}\n")
+    out
+}
+
+priv fn scalar_kind(s: proto.gen.Scalar) -> str {
+    match s {
+        .Double => "Double", .Float => "Float", .Int32 => "Int32", .Int64 => "Int64",
+        .Uint32 => "Uint32", .Uint64 => "Uint64", .Sint32 => "Sint32", .Sint64 => "Sint64",
+        .Fixed32 => "Fixed32", .Fixed64 => "Fixed64", .Sfixed32 => "Sfixed32", .Sfixed64 => "Sfixed64",
+        .Bool => "Bool", .String => "String", .Bytes => "Bytes",
+    }
+}
+
+priv fn map_key_kind(k: proto.gen.MapKey) -> str {
+    match k {
+        .Int32 => "Int32", .Int64 => "Int64", .Uint32 => "Uint32", .Uint64 => "Uint64",
+        .Sint32 => "Sint32", .Sint64 => "Sint64", .Fixed32 => "Fixed32", .Fixed64 => "Fixed64",
+        .Sfixed32 => "Sfixed32", .Sfixed64 => "Sfixed64", .Bool => "Bool", .String => "String",
+    }
+}
+
+priv fn full_name(name: str) -> str {
+    if name.starts_with(".") { name[1..].clone() } else { name.clone() }
+}
+
+/// (kind, type name) of a field type reference.
+priv fn type_ref(t: proto.gen.TypeRef) -> (str, str) {
+    match t {
+        .Scalar { scalar } => (scalar_kind(scalar), ""),
+        .Message { name } => ("Message", full_name(name)),
+        .Enum { name } => ("Enum", full_name(name)),
+    }
+}
+
+priv fn field_row(mut out: str, message: str, f: proto.gen.Field, oneof: str) {
+    let label = match f.label { .Singular => "Singular", .Optional => "Optional", .Repeated => "Repeated" }
+    let key = "String"
+    let (kind, type_name) = match f.typ {
+        .Plain { typ } => type_ref(typ),
+        .Map { key: k, value } => {
+            label = "Map"
+            key = map_key_kind(k)
+            type_ref(value)
+        },
+    }
+    let json = f.json_name.clone() ?? bloopsub.api.wire.lower_camel(f.name)
+    out.push("    bloopsub.api.wire.FieldDesc { message: \"$message\", name: \"${f.name}\", json: \"$json\", number: ${f.number}, kind: bloopsub.api.wire.Kind.$kind, type_name: \"$type_name\", label: bloopsub.api.wire.FieldLabel.$label, key: bloopsub.api.wire.Kind.$key, oneof: \"$oneof\" },\n")
+}
+
+/// The descriptor tables bloopsub.api.wire.Registry transcodes with, in declaration order.
+priv fn json_types_source(schema: proto.gen.Schema) -> str {
+    let fields = ""
+    let nfields: u64 = 0
+    let enums = ""
+    let nenums: u64 = 0
+    let empty = ""
+    let nempty: u64 = 0
+    for file in schema.files {
+        for m in file.messages {
+            let message = full_name(m.full_name)
+            if m.members.is_empty() {
+                empty.push("    \"$message\",\n")
+                nempty += 1
+            }
+            for member in m.members {
+                match member {
+                    .Field { field } => { field_row(mut fields, message, field, ""); nfields += 1 },
+                    .Oneof { oneof } => {
+                        for f in oneof.fields {
+                            field_row(mut fields, message, f, oneof.name)
+                            nfields += 1
+                        }
+                    },
+                }
+            }
+        }
+        for e in file.enums {
+            for v in e.values {
+                enums.push("    bloopsub.api.wire.EnumDesc { enum_name: \"${full_name(e.full_name)}\", name: \"${v.name}\", number: ${v.number} },\n")
+                nenums += 1
+            }
+        }
+    }
+    "// @generated by tools/bindings.blood from proto/; DO NOT EDIT\nnamespace bloopsub.api.gen\n\npub const FIELDS: [bloopsub.api.wire.FieldDesc; $nfields] = [\n${fields}]\n\npub const ENUM_VALUES: [bloopsub.api.wire.EnumDesc; $nenums] = [\n${enums}]\n\npub const EMPTY_MESSAGES: [str; $nempty] = [\n${empty}]\n"
+}
+
+/// Every generated file, with repository-relative output paths, sorted by path.
+pub fn generate(root: str) -> Vec<proto.gen.GeneratedFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let routes: Vec<bloopsub.api.wire.Route> = []
+    for src in sources(root)? {
+        if src.path.starts_with("google/pubsub/") {
+            for r in http_rules(src.source)? {
+                routes.push(r.clone())
+            }
+        }
+    }
+    let built = schema(root)?
+    let files = proto.gen.generate_all(built)
+    let out: Vec<proto.gen.GeneratedFile> = []
+    for f in files {
+        out.push(proto.gen.GeneratedFile { source_path: f.source_path.clone(), output_path: std.path.join(GEN_DIR, f.output_path), content: f.content.clone(), source_sha256: f.source_sha256.clone() })
+    }
+    out.push(proto.gen.GeneratedFile { source_path: "", output_path: std.path.join(GEN_DIR, proto.gen.MANIFEST_FILE), content: proto.gen.render_manifest(files), source_sha256: "" })
+    out.push(proto.gen.GeneratedFile { source_path: "", output_path: ROUTES_FILE, content: routes_source(routes), source_sha256: "" })
+    out.push(proto.gen.GeneratedFile { source_path: "", output_path: JSON_TYPES_FILE, content: json_types_source(built), source_sha256: "" })
+    out.sort_by { a, b => std.text.cmp(a.output_path, b.output_path) }
+    out
+}
+
+/// Committed generator outputs under `dir`: Blood files and the proto.gen manifest.
+pub fn committed_outputs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            for p in committed_outputs(path)? {
+                out.push(p.clone())
+            }
+        } else if path != "api/gen/google/package.blood" && (e.name.ends_with(".blood") || e.name == proto.gen.MANIFEST_FILE) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// First output that differs from disk, or "" when `api/gen/` is current.
+priv fn stale(files: Vec<proto.gen.GeneratedFile>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let expected: Set<str> = Set.new()
+    for f in files {
+        expected.insert(f.output_path.clone())
+        let current = std.sys.Fs.read_text(f.output_path) ?? ""
+        if current != f.content {
+            return f.output_path.clone()
+        }
+    }
+    for p in committed_outputs(GEN_DIR)? {
+        if !expected.contains(p) {
+            return p.clone()
+        }
+    }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let mode = std.sys.Env.arg(0) ?? ""
+        let generated: Option<Vec<proto.gen.GeneratedFile>> = try generate(".")
+        let .Some(files) = generated else {
+            std.sys.Stdio.eprintln("bindings: proto sources rejected")
+            std.sys.Stdio.eprintln(diagnostics(".") ?? "bindings: SHA256SUMS mismatch or unreadable source")
+            return 1
+        }
+        match mode {
+            "write" => {
+                for f in files {
+                    let written = try {
+                        std.sys.Fs.make_dir_all(std.path.parent(f.output_path) ?? ".")?
+                        std.sys.write_text(f.output_path, f.content)?
+                    }
+                    if written.is_err() {
+                        std.sys.Stdio.eprintln("bindings: cannot write ${f.output_path}")
+                        return 1
+                    }
+                }
+                0
+            }
+            "check" => {
+                let path = stale(files) ?? GEN_DIR
+                if path.is_empty() {
+                    return 0
+                }
+                std.sys.Stdio.eprintln("bindings: $path is stale; run tools/bindings.blood write")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("usage: bindings write|check")
+                2
+            }
+        }
+    }
+}

@@ -1,0 +1,267 @@
+namespace bloopsub.tests.compat
+
+@derive(std.Json)
+priv struct Wrapped {
+    subscription: str
+    message: Payload
+}
+
+@derive(std.Json)
+priv struct Payload {
+    messageId: str
+    message_id: str
+    publishTime: str
+    publish_time: str
+    data: str
+    attributes: Map<str, str>
+}
+
+pub fn callback_url() -> str needs { std.sys.Env } fails { std.Malformed } {
+    let raw = std.sys.Env.var("PUBSUB_TEST_CALLBACK_BASE_URL") ?? ""
+    let address = raw.strip_prefix("http://") ?? fail std.Malformed { at: 0 }
+    let _ = endpoint(address)?
+    raw
+}
+
+pub fn receipts(prefix: str) -> Vec<bloopsub.tests.callback.Receipt>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let log = std.sys.Env.var("PUBSUB_TEST_CALLBACK_LOG") ?? ""
+    if !log.starts_with("/") { fail std.Malformed { at: 0 } }
+    let lines = std.sys.Fs.read_text(log)?.split("\n")
+    let result: Vec<bloopsub.tests.callback.Receipt> = []
+    for i in 0..lines.len() - 1 {
+        let receipt = std.json.decode<bloopsub.tests.callback.Receipt>(lines[i])?
+        if receipt.path.starts_with("$prefix/") { result.push(move receipt) }
+    }
+    result
+}
+
+/// Callbacks arrive from another process. Use its append-only log as the completion signal.
+pub fn await_receipts(path: str, count: u64, timeout_ms: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while receipts(path)?.len() < count && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
+/// The reference workflow requires a real quiet interval to detect a late retry.
+priv fn observe_until(until: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if until > now { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+}
+
+priv fn wrapped(r: bloopsub.tests.callback.Receipt) -> Wrapped needs { std.test.Asserts } fails { std.json.Bad } {
+    assert r.headers.starts_with("POST ")
+    assert std.text.ascii_lower_str(r.headers).contains("content-type: application/json")
+    let env = std.json.decode<Wrapped>(r.body)?
+    assert !env.message.messageId.is_empty() && env.message.messageId == env.message.message_id
+    assert !env.message.publishTime.is_empty() && env.message.publishTime == env.message.publish_time
+    env
+}
+
+test "workflow five failures transfer one message" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = fresh_project()
+            let path = "/${project.split("/")[1]}"
+            let base = callback_url()?
+            let topic = "$project/topics/source"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let dead = "$project/topics/dead"
+            assert rest(addr, .Put, dead, "{}")?.status == 200
+            let reader = "$project/subscriptions/observer"
+            let failed = "$project/subscriptions/replace"
+            let _ = receipts(path)?
+            for (name, source, route) in [("replace", topic.clone(), "retry500"), ("success", topic.clone(), "ack204"), ("dead-push", dead.clone(), "dlq"), ("observer", dead.clone(), "")] {
+                let sub = "$project/subscriptions/$name"
+                let url = if route == "" { "" } else { "$base$path/$route" }
+                let push = if url == "" { "" } else { ",'pushConfig':{'pushEndpoint':'$url'}" }
+                let policy = if name == "replace" { ",'deadLetterPolicy':{'deadLetterTopic':'$dead','maxDeliveryAttempts':5}" } else { "" }
+                let body = "{'topic':'$source','ackDeadlineSeconds':60$push$policy}"
+                assert rest(addr, .Put, sub, body)?.status == 200
+                let s = get_sub(mut ch, sub)?
+                assert s.topic == source && s.ack_deadline_seconds == 60
+                assert (s.push_config ?? fail NotFound {}).push_endpoint == url
+                if name == "replace" { assert (s.dead_letter_policy ?? fail NotFound {}).max_delivery_attempts == 5 }
+            }
+            let body = "{\"messages\":[{\"data\":\"ZGVtby1zeW50aGV0aWM=\",\"attributes\":{\"fixture\":\"lean-publish\",\"probe\":\"synthetic\"}}]}"
+            let published = rest(addr, .Post, "$topic:publish", body)?
+            assert published.status == 200
+            let start = std.sys.Clock.now()
+            observe_until(start + 20_000_000_000)
+            let log = receipts(path)?
+            assert log.len() == 7
+            let attempts: u64 = 0
+            let ok: u64 = 0
+            let stamp = ""
+            let transfer: Option<Payload> = .None
+            for entry in log {
+                let env = wrapped(entry)?
+                let m = env.message
+                assert m.data == "ZGVtby1zeW50aGV0aWM="
+                assert m.attributes.lookup("fixture") == .Some("lean-publish") && m.attributes.lookup("probe") == .Some("synthetic")
+                if entry.path == "$path/dlq" {
+                    assert attempts == 5 && entry.status == 204 && env.subscription == "$project/subscriptions/dead-push"
+                    assert !text_of(published).contains("\"${m.messageId}\"") && m.publishTime != stamp
+                    assert m.attributes.len() == 6
+                    assert m.attributes.lookup("CloudPubSubDeadLetterSourceSubscription") == .Some("replace")
+                    assert m.attributes.lookup("CloudPubSubDeadLetterSourceSubscriptionProject") == .Some(project.split("/")[1].clone())
+                    assert m.attributes.lookup("CloudPubSubDeadLetterSourceDeliveryCount") == .Some("5")
+                    assert m.attributes.lookup("CloudPubSubDeadLetterSourceTopicPublishTime") == .Some(stamp.clone())
+                    transfer = .Some(m.clone())
+                } else {
+                    assert text_of(published).contains("\"${m.messageId}\"") && m.attributes.len() == 2
+                    if entry.path == "$path/retry500" {
+                        assert entry.status == 500 && env.subscription == failed
+                        attempts += 1
+                        stamp = m.publishTime.clone()
+                    } else {
+                        assert entry.path == "$path/ack204" && entry.status == 204 && env.subscription == "$project/subscriptions/success"
+                        ok += 1
+                    }
+                }
+            }
+            assert ok == 1 && attempts == 5
+            let forward = transfer ?? fail NotFound {}
+            let observed = del_immediate(mut ch, reader, 1, 1)?
+            let msg = observed[0].message ?? fail NotFound {}
+            assert msg.message_id == forward.messageId && msg.data == std.bytes.of_str("demo-synthetic")
+            let ts = msg.publish_time ?? fail NotFound {}
+            assert bloopsub.api.wire.parse_timestamp(forward.publishTime)? == (ts.seconds, ts.nanos)
+            assert msg.attributes.len() == forward.attributes.len()
+            for attr in msg.attributes { assert forward.attributes.lookup(attr.key) == .Some(attr.value.clone()) }
+            assert del_ack(mut ch, reader, [observed[0].ack_id.clone()]).is_none()
+            let now = std.sys.Clock.now()
+            observe_until(std.num.max(start + 85_000_000_000, now + 65_000_000_000))
+            assert receipts(path)?.len() == 7
+            let _ = del_immediate(mut ch, reader, 1, 0)?
+            let _ = del_immediate(mut ch, failed, 1, 0)?
+            let (names, _) = topic_names(mut ch, google.pubsub.v1.ListTopicsRequest { project: fresh_project() })?
+            assert names.is_empty()
+        }
+    }
+}
+
+test "workflow wrapped filter" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = fresh_project()
+            let path = "/${project.split("/")[1]}"
+            let base = callback_url()?
+            let topic = "$project/topics/source"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let filtered = "$project/subscriptions/filtered"
+            for suffix in ["control", "filtered"] {
+                let filter = if suffix == "filtered" { ",'filter':'attributes.kind = \"keep\"'" } else { "" }
+                let body = "{'topic':'$topic','pushConfig':{'pushEndpoint':'$base$path/ack204'}$filter}"
+                let sub = "$project/subscriptions/$suffix"
+                assert rest(addr, .Put, sub, body)?.status == 200
+                assert (get_sub(mut ch, sub)?.push_config ?? fail NotFound {}).push_endpoint == "$base$path/ack204"
+            }
+            let body = "{'messages':[{'data':'bWF0Y2g=','attributes':{'kind':'keep'}},{'data':'bWlzbWF0Y2g=','attributes':{'kind':'drop'}},{'data':'bWlzc2luZw=='}]}"
+            let published = rest(addr, .Post, "$topic:publish", body)?
+            assert published.status == 200
+            await_receipts(path, 4, 15_000)?
+            observe_until(std.sys.Clock.now() + 5_000_000_000)
+            let log = receipts(path)?
+            assert log.len() == 4
+            let seen: std.Set<str> = std.Set.new()
+            for entry in log {
+                let env = wrapped(entry)?
+                assert entry.status == 204 && entry.path == "$path/ack204"
+                assert seen.insert("${env.subscription}/${env.message.data}")
+                assert text_of(published).contains("\"${env.message.messageId}\"")
+                if env.subscription == filtered { assert env.message.attributes.lookup("kind") == .Some("keep") }
+                else { assert env.subscription == "$project/subscriptions/control" }
+            }
+            assert seen.contains("$filtered/bWF0Y2g=")
+            for data in ["bWF0Y2g=", "bWlzbWF0Y2g=", "bWlzc2luZw=="] { assert seen.contains("$project/subscriptions/control/$data") }
+        }
+    }
+}
+
+test "workflow push configuration and options" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = fresh_project()
+            let path = "/${project.split("/")[1]}"
+            let base = callback_url()?
+            let topic = "$project/topics/source"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let sub = "$project/subscriptions/reader"
+            subscribe(mut ch, topic, sub)?
+            let endpoint = "$base$path/metadata"
+            let req = google.pubsub.v1.ModifyPushConfigRequest { subscription: sub.clone(), push_config: .Some(google.pubsub.v1.PushConfig { push_endpoint: endpoint.clone() }) }
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_PUSH_CONFIG, req.encode())?
+            assert (get_sub(mut ch, sub)?.push_config ?? fail NotFound {}).push_endpoint == endpoint
+            let change = "{'pushConfig':{'pushEndpoint':'$endpoint','noWrapper':{'writeMetadata':true}}}"
+            assert rest(addr, .Post, "$sub:modifyPushConfig", change)?.status == 200
+            let patch = "{'subscription':{'pushConfig':{'pushEndpoint':'$base$path/oidc','oidcToken':{'serviceAccountEmail':'test@example.com','audience':'test'}}},'updateMask':'push_config'}"
+            let plain = "$project/subscriptions/plain"
+            let config = "{'topic':'$topic','pushConfig':{'pushEndpoint':'$base$path/plain','noWrapper':{}}}"
+            assert rest(addr, .Put, plain, config)?.status == 200
+            let oidc = "$project/subscriptions/auth"
+            subscribe(mut ch, topic, oidc)?
+            assert rest(addr, .Patch, oidc, patch)?.status == 200
+            let body = "{'messages':[{'data':'aGk=','attributes':{'type':'hello'},'orderingKey':'abc'}]}"
+            assert rest(addr, .Post, "$topic:publish", body)?.status == 200
+            await_receipts(path, 3, 5000)?
+            let log = receipts(path)?
+            assert log.len() == 3
+            for entry in log {
+                let headers = std.text.ascii_lower_str(entry.headers)
+                if entry.path.ends_with("/plain") {
+                    assert entry.body == "hi"
+                    assert !headers.contains("x-goog-") && !headers.contains("type: hello")
+                } else if entry.path.ends_with("/metadata") {
+                    assert entry.body == "hi"
+                    assert headers.contains("type: hello") && headers.contains("x-goog-ordering-key: abc")
+                    assert headers.contains("x-goog-pubsub-message-id:") && headers.contains("x-goog-pubsub-publish-time:")
+                    assert headers.contains("x-goog-pubsub-subscription-name: $sub")
+                } else {
+                    assert !headers.contains("authorization:")
+                    assert wrapped(entry)?.subscription == oidc
+                }
+            }
+            assert rest(addr, .Post, "$sub:modifyPushConfig", "{}")?.status == 200
+            assert (get_sub(mut ch, sub)?.push_config ?? fail NotFound {}).push_endpoint.is_empty()
+        }
+    }
+}
+
+test "workflow seven pull attempts transfer once" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = fresh_project()
+            let topic = "$project/topics/source"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            let sub = "$project/subscriptions/incoming"
+            let dest = "$project/topics/dead"
+            let reader = "$project/subscriptions/observer"
+            del_create_topic(mut ch, dest)?
+            del_create_sub(mut ch, reader, dest)?
+            let body = "{'topic':'$topic','deadLetterPolicy':{'deadLetterTopic':'$dest','maxDeliveryAttempts':7}}"
+            assert rest(addr, .Put, sub, body)?.status == 200
+            let ids = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("transfer") }])?
+            for n in 1..8 {
+                let batch = del_immediate(mut ch, sub, 1, 1)?
+                assert batch[0].delivery_attempt == n.to_i32()
+                assert del_modack(mut ch, sub, [batch[0].ack_id.clone()], 0).is_none()
+                if n < 7 { let _ = del_immediate(mut ch, reader, 1, 0)? }
+            }
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            let out = del_immediate(mut ch, reader, 1, 1)?
+            let m = out[0].message ?? fail NotFound {}
+            assert m.data == std.bytes.of_str("transfer") && m.message_id != ids[0]
+            assert m.attributes.len() == 4
+            assert del_ack(mut ch, reader, [out[0].ack_id.clone()]).is_none()
+        }
+    }
+}

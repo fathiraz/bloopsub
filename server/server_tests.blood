@@ -1,0 +1,391 @@
+namespace bloopsub.server
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port)
+}
+
+/// Sends `request` on a fresh connection and reads until the server closes it.
+priv fn exchange(port: u16, request: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let cli = std.sys.Net.connect(loopback(port), .None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    std.sys.Net.send(cli, request)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0 { break }
+    }
+    rx.to_str()?
+}
+
+/// The `:status` of a prior-knowledge h2c GET of `path`.
+priv fn h2c_status(port: u16, path: str) -> str
+    needs { std.sys.Net } fails { std.sys.IoError, http.H2Error, http.BadUrl } {
+    let wire = std.sys.Net.connect(loopback(port), .None)?
+    defer { std.sys.Net.close(move wire) ?? () }
+    let url = http.parse_url("http://127.0.0.1:${port}$path")?
+    let tx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config {}, mut tx)
+    let id = client.request(http.H2Message.request(.Get, url)?, mut tx)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if !tx.is_empty() {
+            std.sys.Net.send(wire, tx)?
+            tx.clear()
+        }
+        if std.sys.Net.recv_upto(wire, mut rx, 4096)? == 0 { return "" }
+        let at: u64 = 0
+        if client.receive(rx, mut at, mut tx)? is .Some(.Message { stream, message }) {
+            if stream == id {
+                for f in message.headers {
+                    if f.named(":status") { return std.text.from_utf8(f.value) ?? "" }
+                }
+            }
+        }
+        rx.consume(at)
+    }
+}
+
+test "server serves h1 and h2c on one port" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let h1_ok = std.sync.Atomic.new<u64>(0)
+        let h2_ok = std.sync.Atomic.new<u64>(0)
+        let stray_ok = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                // A client that sends 10 preface bytes and leaves must not stall the loop.
+                let stray = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move stray) ?? () }
+                std.sys.Net.send(stray, b"PRI * HTTP")?
+                let h1 = exchange(port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") ?? ""
+                if h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.ends_with("\r\n\r\n") && h1.contains("Content-Length: 0\r\n") {
+                    let _ = h1_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                }
+                let h2 = h2c_status(port, "/healthz") ?? ""
+                if h2 == "200" { let _ = h2_ok.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let after = exchange(port, b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") ?? ""
+                if after.starts_with("HTTP/1.1 404 ") && after.ends_with("\r\n\r\nNot Found\n") && !after.contains("Content-Type") {
+                    let _ = stray_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
+            run(move l, stop)?
+        }
+        assert h1_ok.load(std.sync.Ordering.Acquire) == 1
+        assert h2_ok.load(std.sync.Ordering.Acquire) == 1
+        assert stray_ok.load(std.sync.Ordering.Acquire) == 1
+    }
+}
+
+test "server answers method not allowed with allow header" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let ok = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let text = exchange(port, b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? ""
+                if text.starts_with("HTTP/1.1 405 ") && text.contains("\r\nAllow: GET, HEAD\r\n") {
+                    let _ = ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move cli) }
+            run(move l, stop)?
+        }
+        assert ok.load(std.sync.Ordering.Acquire) == 1
+    }
+}
+
+test "server stops on stop handle" {
+    provide { std.sys.Host } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(true)
+        run(move l, stop)?
+        let refused: bool = try {
+            let c = std.sys.Net.connect(loopback(port), .None)?
+            std.sys.Net.close(move c) ?? ()
+            false
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => true,
+        }
+        assert refused
+    }
+}
+
+test "server routes h2c rest and grpc on one connection" {
+    let c = Conn.new(-1)
+    let client = http.H2Conn.open(.Client, http.H2Config {}, mut c.rx)
+    let root = "http://127.0.0.1:8085"
+    let project = "projects/demo-mixed"
+    let req = google.pubsub.v1.ListTopicsRequest { project: project.clone() }
+    let url = http.parse_url("$root/google.pubsub.v1.Publisher/ListTopics")?
+    let rpc = http.H2Message.request(.Post, url)?
+    rpc.headers.push(http.H2Field.new("content-type", "application/grpc"))
+    rpc.headers.push(http.H2Field.new("te", "trailers"))
+    rpc.body = grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?
+    let id = client.request(move rpc, mut c.rx)?
+    let rest = client.request(http.H2Message.request(.Get, http.parse_url("$root/v1/$project/topics")?)?, mut c.rx)?
+    let health = client.request(http.H2Message.request(.Get, http.parse_url("$root/healthz")?)?, mut c.rx)?
+    let state = State {}
+    provide { std.sys.Clock.Fixed } { c.receive(mut state) }
+    let at: u64 = 0
+    let seen: std.Set<u32> = std.Set.new()
+    while at < c.tx.len() {
+        let .Some(event) = client.receive(c.tx, mut at, mut c.rx)? else { break }
+        if event is .Message { stream, message } {
+            assert message.headers[0].value == std.bytes.of_str("200")
+            if stream == id {
+                assert message.trailers[0].value == std.bytes.of_str("0")
+                assert message.body.len() == 5
+            }
+            if stream == rest { assert message.body == std.bytes.of_str("{\n}\n") }
+            if stream == health { assert message.body.is_empty() }
+            assert seen.insert(stream)
+        }
+    }
+    assert seen.len() == 3
+}
+
+priv const TOPIC: str = "projects/demo-srv/topics/events"
+priv const SUB: str = "projects/demo-srv/subscriptions/reader"
+
+priv fn incoming(mut client: http.H2Conn, mut c: Conn, bytes: [u8]) -> u32 fails { http.H2Error, http.BadUrl } {
+    let url = http.parse_url("http://127.0.0.1:8085/google.pubsub.v1.Subscriber/StreamingPull")?
+    let req = http.H2Message.request(.Post, url)?
+    req.headers.push(http.H2Field.new("content-type", "application/grpc"))
+    req.headers.push(http.H2Field.new("te", "trailers"))
+    let id = client.open_stream(req.headers, false, mut c.rx)?
+    client.send_data(id, bytes, false, mut c.rx)?
+    id
+}
+
+test "server cancel releases waiter" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let id = incoming(mut client, mut c, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?)?
+        c.receive(mut state)
+        assert state.broker.waiter_count() == 1
+        assert !c.tx.is_empty()
+        assert c.interest().contains(.Readable) && c.interest().contains(.Writable)
+        client.reset(id, .Cancel, mut c.rx)
+        c.receive(mut state)
+        assert state.broker.waiter_count() == 0
+        assert !c.pending()
+    }
+}
+
+test "server rejects frames over 32 MiB" {
+    let state = State {}
+    let c = Conn.new(-1)
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+    // Declaring length 0x02000001 is enough. Never allocate the oversized body.
+    let id = incoming(mut client, mut c, [0, 2, 0, 0, 1])?
+    provide { std.sys.Clock.Fixed } { c.receive(mut state) }
+    let at: u64 = 0
+    let .Some(.Headers { stream, headers, end_stream }) = client.receive_stream(c.tx, mut at, mut c.rx)? else { fail NotFound {} }
+    assert stream == id && end_stream
+    assert field(headers, "grpc-status") == .Some("8")
+    assert !c.pending()
+}
+
+test "server HTTP duplicate topic status line matches Java" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let c = Conn.new(-1)
+        c.rx.push_str("PUT /v1/$TOPIC HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        c.receive(mut state)
+        assert c.tx.to_str()?.starts_with("HTTP/1.1 409 Conflict\r\n")
+    }
+}
+
+test "server HTTP pull survives a fragmented body and wakes on publish" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let body = "{\"maxMessages\":1}"
+        c.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+        c.receive(mut state)
+        assert c.tx.is_empty() && !c.pending()
+        c.rx.push_str(body)
+        c.receive(mut state)
+        assert c.tx.is_empty() && c.pending()
+        let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hi") }
+        let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+        let ids = state.broker.take_ready()
+        c.wake(mut state, ids, std.sys.Clock.now())?
+        assert c.tx.to_str()?.contains("\"data\": \"aGk=\"")
+        assert c.closing && !c.pending()
+        assert state.broker.waiter_count() == 0
+    }
+}
+
+test "server bounds pipelined responses and resumes buffered requests" {
+    let c = Conn.new(-1)
+    let state = State {}
+    for _ in 0..1500 { c.rx.push_str("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n") }
+    provide { std.sys.Clock.Fixed } {
+        c.receive(mut state)
+        assert c.tx.len() <= 65_536 + 100
+        assert !c.rx.is_empty()
+        let first = c.tx.to_str()?.split("HTTP/1.1 404").len() - 1
+        c.tx.clear()
+        c.receive(mut state)
+        assert first + c.tx.to_str()?.split("HTTP/1.1 404").len() - 1 == 1500
+        assert c.rx.is_empty()
+    }
+}
+
+test "server send failure releases streaming waiter" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let _ = incoming(mut client, mut c, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?)?
+        c.receive(mut state)
+        assert state.broker.waiter_count() == 1
+        let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hi") }
+        let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+        // A stale HTTP/2 stream cannot accept the broker's response.
+        let small = http.H2Conn.open(.Server, http.H2Config.streaming(), mut c.tx)
+        wake_streams(mut c, mut small, mut state.broker, std.sys.Clock.now(), [])?
+        assert state.broker.waiter_count() == 1
+        let h = http.H2Conn.open(.Server, h2_config(), mut c.tx)
+        let ids = state.broker.take_ready()
+        assert (try wake_streams(mut c, mut h, mut state.broker, std.sys.Clock.now(), ids)).is_err()
+        c.disconnect(mut state.broker)
+        assert state.broker.waiter_count() == 0
+    }
+}
+
+test "server expired unary call never mutates broker" {
+    let state = State {}
+    let c = Conn.new(-1)
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+    let headers = grpc.request_headers(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, "http", "localhost", grpc.CallOptions.default(), 0)?
+    headers.push(http.H2Field.new("grpc-timeout", "0n"))
+    let id = client.open_stream(move headers, false, mut c.rx)?
+    provide { std.sys.Clock.Fixed } {
+        c.receive(mut state)
+        let t = google.pubsub.v1.Topic { name: TOPIC }
+        client.send_data(id, grpc.frame_message(t.encode(), .Identity, grpc.EnvelopeLimits {})?, true, mut c.rx)?
+        c.receive(mut state)
+    }
+    assert (try state.broker.get_topic(TOPIC)).is_err()
+    let at: u64 = 0
+    let .Some(.Headers { headers: reply, .. }) = client.receive_stream(c.tx, mut at, mut c.rx)? else { fail NotFound {} }
+    assert field(reply, "grpc-status") == .Some("4")
+}
+
+test "server unary pull caps wait at 30s without grpc timeout" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        // Case 1: no grpc-timeout parks with a 30 s server wait cap and answers empty OK.
+        let c = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let req = google.pubsub.v1.PullRequest { subscription: SUB, max_messages: 1 }
+        let h1 = grpc.request_headers(google.pubsub.v1.SUBSCRIBER_PULL.path, "http", "localhost", grpc.CallOptions.default(), 0)?
+        let s1 = client.open_stream(move h1, false, mut c.rx)?
+        client.send_data(s1, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?, true, mut c.rx)?
+        c.receive(mut state)
+        assert state.broker.waiter_count() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(29_000_000_000))
+        c.wake(mut state, [], std.sys.Clock.now())?
+        assert state.broker.waiter_count() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000))
+        c.wake(mut state, [], std.sys.Clock.now())?
+        assert state.broker.waiter_count() == 0
+        let at1: u64 = 0
+        let saw_ok = false
+        let body_len: u64 = 0
+        while at1 < c.tx.len() {
+            let .Some(ev) = client.receive_stream(c.tx, mut at1, mut c.rx)? else { break }
+            match move ev {
+                .Data { stream, bytes, .. } => if stream == s1 { body_len += bytes.len() },
+                .Trailers { stream, trailers } => if stream == s1 { saw_ok = field(trailers, "grpc-status") == .Some("0") },
+                _ => (),
+            }
+        }
+        assert saw_ok && body_len == 5
+        // Case 2: grpc-timeout shorter than 30 s answers DEADLINE_EXCEEDED (4).
+        let c2 = Conn.new(-1)
+        let client2 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c2.rx)
+        let h2 = grpc.request_headers(google.pubsub.v1.SUBSCRIBER_PULL.path, "http", "localhost", grpc.CallOptions.default(), 0)?
+        h2.push(http.H2Field.new("grpc-timeout", "5S"))
+        let s2 = client2.open_stream(move h2, false, mut c2.rx)?
+        client2.send_data(s2, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?, true, mut c2.rx)?
+        c2.receive(mut state)
+        assert state.broker.waiter_count() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(6_000_000_000))
+        c2.wake(mut state, [], std.sys.Clock.now())?
+        assert state.broker.waiter_count() == 0
+        let at2: u64 = 0
+        let .Some(.Headers { headers: reply2, .. }) = client2.receive_stream(c2.tx, mut at2, mut c2.rx)? else { fail NotFound {} }
+        assert field(reply2, "grpc-status") == .Some("4")
+    }
+}
+
+priv fn chunked_head(topic: str) -> str {
+    "PUT /v1/$topic HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+}
+
+test "server chunked body survives fragments and pipelining" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let wire = std.bytes.of_str("${chunked_head(TOPIC)}5\r\n{\"lab\r\nc;x=1\r\nels\":{\"a\":\"b\r\n3\r\n\"}}\r\n0\r\nT: 1\r\n\r\n")
+        for b in wire {
+            assert c.tx.is_empty()
+            c.rx.push_byte(b)
+            c.receive(mut state)
+        }
+        assert c.tx.to_str()?.starts_with("HTTP/1.1 200 OK\r\n") && c.rx.is_empty()
+        assert state.broker.get_topic(TOPIC)?.labels.len() == 1
+        c.tx.clear()
+        c.rx.push_str("${chunked_head(TOPIC)}2\r\n{}\r\n0\r\n\r\nGET /v1/$TOPIC HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        c.receive(mut state)
+        let out = c.tx.to_str()?
+        assert out.starts_with("HTTP/1.1 409") && out.contains("HTTP/1.1 200 OK") && c.rx.is_empty()
+    }
+}
+
+test "server chunked body rejects malformed and oversized input" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        for (body, want) in [("zz\r\n", "HTTP/1.1 400"), ("2\r\n{}xx", "HTTP/1.1 400"), ("2000001\r\n", "HTTP/1.1 413")] {
+            let c = Conn.new(-1)
+            c.rx.push_str("${chunked_head(TOPIC)}$body")
+            c.receive(mut state)
+            assert c.closing && c.tx.to_str()?.starts_with(want)
+        }
+        assert (try state.broker.get_topic(TOPIC)).is_err()
+    }
+}
+
+test "server refuses a Content-Length at the u64 limit" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        c.rx.push_str("PUT /v1/$TOPIC HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n")
+        c.receive(mut state)
+        assert c.closing && c.tx.to_str()?.starts_with("HTTP/1.1 4")
+    }
+}

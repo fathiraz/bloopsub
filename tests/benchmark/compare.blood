@@ -1,0 +1,76 @@
+namespace bloopsub.tests.benchmark
+
+@derive(Copy)
+pub enum Better {
+    Higher
+    Lower
+}
+
+@derive(Copy, std.Json)
+pub struct Comparison {
+    pub java: f64
+    pub blood: f64
+    pub improvement: Option<f64>
+}
+
+priv fn median(values: Vec<u64>) -> f64 {
+    let sorted: Vec<f64> = []
+    for value in values { sorted.push(value.to_f64()) }
+    std.perf.stats.sort_f64(mut sorted)
+    std.perf.stats.median_sorted(sorted)
+}
+
+/// Pass the complete matched trial set only after validating both workloads.
+pub fn compare(java: Vec<u64>, blood: Vec<u64>, better: Better) -> Option<Comparison> {
+    if java.len() < 3 || java.len() != blood.len() { return .None }
+    let reference = median(java)
+    if reference == 0.0 { return .None }
+    let candidate = median(blood)
+    let difference = match better {
+        .Higher => candidate - reference,
+        .Lower => reference - candidate,
+    }
+    .Some(Comparison {
+        java: reference,
+        blood: candidate,
+        improvement: .Some(100.0 * difference / reference),
+    })
+}
+
+priv fn latency(sorted: Vec<u64>, percentile: u64) -> Option<u64> {
+    if sorted.is_empty() || percentile == 0 || percentile > 100 { return .None }
+    sorted.get_cloned((sorted.len() * percentile - 1) / 100)
+}
+
+/// Why a trial or a whole comparison is unusable.
+@derive(Eq, Show)
+priv struct Invalid { reason: str }
+
+priv fn column(trials: Vec<Map<str, u64>>, key: str) -> Vec<u64> fails { Invalid } {
+    let out: Vec<u64> = []
+    for t in trials { out.push(t.lookup(key) ?? fail Invalid { reason: "trial lacks $key" }) }
+    out
+}
+
+/// `in_*` keys describe inputs and must match in every trial. `_rate` is
+/// higher-better, `_raw` gets no ratio, and every other key is lower-better.
+priv fn compare_trials(java: Vec<Map<str, u64>>, blood: Vec<Map<str, u64>>, failures: [str]) -> Map<str, Comparison> fails { Invalid } {
+    if !failures.is_empty() { fail Invalid { reason: failures[0].clone() } }
+    if java.len() < 3 || java.len() != blood.len() { fail Invalid { reason: "need three matched pairs" } }
+    for t in java { if t.len() != java[0].len() { fail Invalid { reason: "trials report different metrics" } } }
+    for t in blood { if t.len() != java[0].len() { fail Invalid { reason: "trials report different metrics" } } }
+    let out: Map<str, Comparison> = Map.new()
+    for key in java[0].keys_view() {
+        let j = column(java, key)?
+        let b = column(blood, key)?
+        if key.starts_with("in_") {
+            for v in j { if v != j[0] { fail Invalid { reason: "mismatched $key" } } }
+            for v in b { if v != j[0] { fail Invalid { reason: "mismatched $key" } } }
+            continue
+        }
+        let better: Better = if key.ends_with("_rate") { .Higher } else { .Lower }
+        let found: Option<Comparison> = if key.ends_with("_raw") { .None } else { compare(j, b, better) }
+        out.insert(key.clone(), found ?? Comparison { java: median(j), blood: median(b), improvement: .None })
+    }
+    out
+}

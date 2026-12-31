@@ -1,0 +1,24 @@
+id: CLI-001
+status: verified
+reference:
+  sdk_version: '594.0.1'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+scenario: Official command help, env-init, invalid flag, occupied port and gRPC readiness.
+setup: Start the pinned image with host-port 0.0.0.0:8085 in the container and publish to 127.0.0.1:18085 on the host. Run CLI probes inside the container with subprocess stream capture.
+steps:
+  - Run gcloud beta emulators pubsub start --help and env-init --help.
+  - Run gcloud beta emulators pubsub env-init while the reference is running.
+  - Run gcloud beta emulators pubsub start --demo-unknown-flag.
+  - In the same container, create a separate temporary data directory and run start with --host-port=127.0.0.1:8085 and that --data-dir under a 15-second timeout.
+  - Call plaintext ListTopics on the published host port.
+expected:
+  start_help: Documents --data-dir and --host-port, default [::1]:8085.
+  env_init_help: Documents --data-dir and printing connection variables.
+  env_init: Exit 0; stdout contains only `export PUBSUB_EMULATOR_HOST=0.0.0.0:8085`; stderr empty.
+  invalid_flag: Exit 2; error on stderr; stdout empty.
+  occupied_port: Reports address already in use on stderr; stdout empty; the command does not exit before the timeout (exit 124 belongs to timeout).
+  readiness: ListTopics returns OK with no credentials.
+normalization: Ignore help layout, process timestamps, temporary paths and stack frames; preserve flags, endpoint, exit status and stream selection.
+confidence: High for the tested configuration and flags; the wildcard export follows the chosen bind address.
+unknowns: Native signal handling, restart and persistence, default bind at runtime, and other CLI combinations.

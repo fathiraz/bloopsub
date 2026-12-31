@@ -1,0 +1,113 @@
+namespace bloopsub.server.rest
+
+pub struct Response {
+    pub status: u16
+    pub content_type: str = ""
+    pub allow: str = ""
+    pub body: str = ""
+}
+
+pub enum Outcome {
+    Done(Response)
+    Parked(u64)
+}
+
+pub fn error_response(err: bloopsub.api.wire.Status) -> Response {
+    Response { status: http_status(err.code), content_type: "application/json", body: error_body(err) }
+}
+
+pub fn success(registry: bloopsub.api.wire.Registry, output: str, data: [u8]) -> Response {
+    let body = registry.to_json(output, data) ?? return error_response(bloopsub.api.wire.Status { code: .Internal, message: "Response encoding failed" })
+    Response { status: 200, content_type: "application/json", body }
+}
+
+/// The query string's fields of `input_type` as a JSON object of decoded strings; Java ignores other keys.
+pub fn query_json(raw_target: str, registry: bloopsub.api.wire.Registry, input_type: str) -> str fails { bloopsub.api.wire.JsonError } {
+    let found: Option<u64> = try raw_target.find("?")
+    let .Some(at) = found else { return "{}" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let query = raw_target[at + 1..].clone()
+    for item in query.split("&") {
+        let pair = item.clone()
+        let eq = pair.find("=") ?? pair.len()
+        let key = decode_segment(pair[0..eq].clone().replace("+", " ")) ?? fail bloopsub.api.wire.JsonError.BadValue { field: pair.clone() }
+        if !registry.has_field(input_type, key) { continue }
+        let raw = if eq < pair.len() { pair[eq + 1..].clone() } else { "" }
+        let value = decode_segment(raw.replace("+", " ")) ?? fail bloopsub.api.wire.JsonError.BadValue { field: key.clone() }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        std.json.push_str(mut out, value)
+    }
+    out.push_str("}")
+    out.to_str() ?? fail bloopsub.api.wire.JsonError.Malformed { at: 0 }
+}
+
+/// The resource of an IAM path Java serves, which the pinned contract does not bind.
+priv fn iam_resource(verb: str, raw: str) -> Option<str> {
+    let path = raw[0..(raw.find("?") ?? raw.len())].clone()
+    let suffix = if verb == "GET" && path.ends_with(":getIamPolicy") { ":getIamPolicy" }
+        else if verb == "POST" && path.ends_with(":setIamPolicy") { ":setIamPolicy" }
+        else if verb == "POST" && path.ends_with(":testIamPermissions") { ":testIamPermissions" }
+        else { return .None }
+    let parts = path[0..path.len() - suffix.len()].clone().split("/")
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "v1" || parts[2] != "projects" || parts[3].is_empty()
+        || (parts[4] != "topics" && parts[4] != "subscriptions") || parts[5].is_empty() { return .None }
+    .Some("${parts[2]}/${parts[3]}/${parts[4]}/${parts[5]}")
+}
+
+pub fn handle(verb: str, path: str, body: [u8], registry: bloopsub.api.wire.Registry, mut b: bloopsub.broker.Broker)
+    -> Outcome needs { std.sys.Clock } {
+    if iam_resource(verb, path) is .Some(resource) {
+        let err = bloopsub.broker.iam_unsupported(resource)
+        if err.message.is_empty() {
+            return .Done(Response { status: 501, content_type: "application/json", body: r#"{"error":{"code":501,"status":"UNIMPLEMENTED"}}"# })
+        }
+        return .Done(error_response(err))
+    }
+    let .Some(binding) = match_route(verb, path) else {
+        let (status, content_type, body_text) = not_found()
+        return .Done(Response { status, content_type, body: body_text })
+    }
+    let route = binding.route
+    match route.rpc {
+        "CreateTopic" | "GetTopic" | "ListTopics" | "UpdateTopic" | "DeleteTopic" | "ListTopicSubscriptions"
+            | "CreateSubscription" | "GetSubscription" | "ListSubscriptions" | "UpdateSubscription" | "DeleteSubscription"
+            | "Publish" | "Pull" | "Acknowledge" | "ModifyAckDeadline" | "ModifyPushConfig"
+            | "CreateSnapshot" | "GetSnapshot" | "ListSnapshots" | "ListTopicSnapshots" | "DeleteSnapshot" | "UpdateSnapshot" | "Seek"
+            | "CreateSchema" | "GetSchema" | "ListSchemas" | "ListSchemaRevisions" | "CommitSchema"
+            | "RollbackSchema" | "DeleteSchemaRevision" | "DeleteSchema" | "ValidateSchema" | "ValidateMessage" => (),
+        _ => return .Done(error_response(bloopsub.api.wire.Status { code: .Unimplemented, message: "Method google.pubsub.v1.${route.service}/${route.rpc} is unimplemented" })),
+    }
+    let .Some(method) = bloopsub.server.rpc.method("/google.pubsub.v1.${route.service}/${route.rpc}") else {
+        return .Done(error_response(bloopsub.api.wire.Status { code: .Unimplemented, message: "Unimplemented" }))
+    }
+    let bad = bloopsub.server.rpc.invalid()
+    let data: Vec<u8> = []
+    if route.body == "schema" {
+        // CreateSchema: the body is the schema and the query carries `schemaId`.
+        let query = query_json(path, registry, method.input_proto) ?? return .Done(error_response(bad))
+        let text = if body.is_empty() { "{}" } else { std.text.from_utf8_slice(body) ?? return .Done(error_response(bad)) }
+        let head = registry.from_json(method.input_proto, query) ?? return .Done(error_response(bad))
+        let inner = registry.from_json("google.pubsub.v1.Schema", text) ?? return .Done(error_response(bad))
+        let req = google.pubsub.v1.CreateSchemaRequest.decode(head, bloopsub.api.wire.options()) ?? return .Done(error_response(bad))
+        req.schema = .Some(google.pubsub.v1.Schema.decode(inner, bloopsub.api.wire.options()) ?? return .Done(error_response(bad)))
+        data = req.encode()
+    } else if route.body.is_empty() {
+        let text = query_json(path, registry, method.input_proto) ?? return .Done(error_response(bad))
+        data = registry.from_json(method.input_proto, text) ?? return .Done(error_response(bad))
+    } else if !body.is_empty() {
+        let text = std.text.from_utf8_slice(body) ?? return .Done(error_response(bad))
+        data = registry.from_json(method.input_proto, text) ?? return .Done(error_response(bad))
+    }
+    let keys = binding.vars.keys_view()
+    let value: Option<str> = if keys.len() == 1 { binding.vars.lookup(keys[0]) } else { .None }
+    let result = bloopsub.server.rpc.invoke(mut b, method.name, data, value) catch {
+        err => return .Done(error_response(err)),
+    }
+    match move result {
+        .Done(bytes) => .Done(success(registry, method.output_proto, bytes)),
+        .Parked(id) => .Parked(id),
+    }
+}

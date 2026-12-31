@@ -1,0 +1,38 @@
+id: PUB-001
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Generated Pub/Sub v2.7.0 gRPC clients, a fresh synthetic project per trial, and readiness confirmed by ListTopics. The Linux arm64 emulator ran at 0.5 CPU and 256 MiB; container port 8085 was published only on 127.0.0.1:18085.
+reference_command: >-
+  rtk proxy docker run --pull=never --platform linux/arm64 --rm -d -p 127.0.0.1:18085:8085 --cpus .5 --memory 256m
+  gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
+observations:
+  batch:
+    request: Publish two messages, one with data 'data' and the other with attribute k=v and no data. Pull with max_messages 20.
+    result: OK with two distinct IDs. Matching by ID verified response IDs correspond to input positions, data and attribute round-trip, and a valid timestamp.
+  rejected_batches:
+    request: Independent empty message list, single empty message, and two-message batches with an empty and a valid message in both orders. Pull each fresh subscription immediately.
+    result: INVALID_ARGUMENT on all four requests; no IDs or queued deliveries. Valid controls succeeded.
+  names_and_late_subscription:
+    request: Publish valid data to bare name 'bad', a missing qualified topic, and an existing topic without subscribers. Subscribe to the latter after publishing and pull immediately.
+    result: INVALID_ARGUMENT, NOT_FOUND, and OK respectively. The late subscription received no earlier delivery.
+  publish_fields:
+    request: Supply an ID of 'caller' and a publish timestamp of one second after the epoch for a data message; pull it. Try batches with identical keys, different keys, and a nonempty key followed by an absent key.
+    result: The server replaced the supplied ID and timestamp. The ordering-key batches succeeded and keys round-tripped; ordering guarantees were not tested.
+  count:
+    request: Publish 999, 1000 and 1001 messages of one data byte to existing topics.
+    result: 999 and 1000 returned OK with that many IDs; 1001 returned INVALID_ARGUMENT with no IDs.
+  request_size:
+    request: Publish single data payloads of 4194304, 8388608, 10000000, 10000001 and 10485760 bytes; raise the client send ceiling to 32 MiB.
+    result: All accepted. The 10485760-byte payload encoded to a 10485833-byte PublishRequest in these fixtures. The public SDK's 10000000-byte request limit is not the measured emulator boundary.
+  exact_serialized_boundary:
+    request: Binary-search the request size using one data message and no subscribers; confirm both adjacent sizes. Separately publish two 6291456-byte messages to a topic with a subscription.
+    result: An 11000000-byte encoded PublishRequest returned OK; 11000001 returned RESOURCE_EXHAUSTED. The two-message request encoded to 12582992 bytes and also returned RESOURCE_EXHAUSTED. These probes distinguish an encoded request limit from a 10 MiB single-payload limit.
+normalization: Compare canonical codes, counts, matching by ID, data/attribute values and timestamp relationships. Do not pin ID values, publish timestamps, or Pull order.
+confidence: High for the recorded inputs only; local exploratory driver and raw logs are not committed.

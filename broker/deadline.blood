@@ -1,0 +1,69 @@
+namespace bloopsub.broker
+
+/// Indexed 4-ary min-heap of active lease deadlines backed by `std.sys.TimerHeap`.
+/// Maps dense reusable slots to broker-wide lease sequence numbers so updates and
+/// cancellations stay O(log4 n) with no stale entries.
+priv struct DeadlineQueue {
+    priv heap: std.sys.TimerHeap
+    priv owners: Map<u64, u64>
+    priv free: Vec<u64>
+    priv next_slot: u64
+}
+
+priv fn deadline_new() -> DeadlineQueue {
+    DeadlineQueue {
+        heap: std.sys.TimerHeap.new(),
+        owners: Map.new(),
+        free: [],
+        next_slot: 0,
+    }
+}
+
+priv fn deadline_next(dq: DeadlineQueue) -> Option<u64> {
+    dq.heap.next()
+}
+
+priv fn deadline_has_capacity(dq: DeadlineQueue, needed: u64) -> bool {
+    let fresh = if dq.next_slot >= std.sys.TIMER_SLOTS { 0 } else { std.sys.TIMER_SLOTS - dq.next_slot }
+    dq.free.len() >= needed || fresh >= needed - dq.free.len()
+}
+
+priv fn deadline_push(mut dq: DeadlineQueue, seq: u64, due_ns: u64) -> u64 fails { bloopsub.api.wire.Status } {
+    let slot = if (try dq.free.pop()) is .Ok(reused) {
+        reused
+    } else {
+        if dq.next_slot >= std.sys.TIMER_SLOTS {
+            fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Lease timer capacity exceeded" }
+        }
+        let fresh = dq.next_slot
+        dq.next_slot += 1
+        fresh
+    }
+    dq.owners.insert(slot, seq)
+    dq.heap.set(slot, .Some(due_ns))
+    slot
+}
+
+priv fn deadline_update(mut dq: DeadlineQueue, slot: u64, due_ns: u64) {
+    if slot < std.sys.TIMER_SLOTS {
+        dq.heap.set(slot, .Some(due_ns))
+    }
+}
+
+priv fn deadline_cancel(mut dq: DeadlineQueue, slot: u64) {
+    if slot >= std.sys.TIMER_SLOTS { return }
+    dq.heap.set(slot, .None)
+    if dq.owners.remove(slot).is_some() {
+        dq.free.push(slot)
+    }
+}
+
+/// Pops the earliest deadline at or before `now_ns`, clears any fired mark,
+/// frees the slot for reuse, and returns its lease sequence number.
+priv fn deadline_pop_due(mut dq: DeadlineQueue, now_ns: u64) -> Option<u64> {
+    let .Some(slot) = dq.heap.pop_due(now_ns) else { return .None }
+    dq.heap.set(slot, .None)
+    let seq = dq.owners.remove(slot)
+    dq.free.push(slot)
+    seq
+}

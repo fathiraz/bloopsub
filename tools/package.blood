@@ -1,0 +1,10 @@
+Package {
+    name: "bloopsub.tools"
+    deps: [
+        Dep { name: "bloopsub.api" }
+        Dep { name: "google.pubsub" }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "proto.gen", source: .Blood }
+        Dep { name: "md", source: .Blood }
+    ]
+}

@@ -1,0 +1,138 @@
+namespace bloopsub.server
+
+pub linear struct Listener {
+    priv socket: std.os.Fd
+    priv bound: u16
+    priv local: bool
+    priv self_addr: str
+}
+
+pub fn Listener.port(l: Listener) -> u16 { l.bound }
+
+pub fn bind(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer { std.sys.Net.close(move socket) ?? () }
+    std.sys.Net.set_nonblocking(socket, true)?
+    let bound = std.sys.Net.local_port(socket)?
+    Listener { socket, bound, local: bloopsub.broker.local_listener(addr), self_addr: "${addr.ip().text()}:$bound" }
+}
+
+priv fn blocked(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn ready(fd: std.os.Fd, mut c: Conn, readable: bool, mut state: State) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if readable {
+        let n = std.sys.Net.recv_upto(fd, mut c.rx, 65_536) catch { err => return blocked(err) }
+        if n == 0 { return false }
+        c.receive(mut state)
+    }
+    if !c.tx.is_empty() {
+        let n = std.sys.Net.send_from(fd, c.tx, 0) catch { err => return blocked(err) }
+        if n == 0 { return false }
+        c.tx.consume(n)
+        if c.tx.is_empty() && !c.rx.is_empty() && !c.closing { c.receive(mut state) }
+    }
+    (!c.closing || c.pending() || !c.tx.is_empty()) && c.rx.len() <= bloopsub.api.wire.MAX_MESSAGE_BYTES + http.MAX_HEAD
+}
+
+priv fn close_clients(mut clients: Map<u64, Conn>) needs { std.sys.Net } {
+    for key in clients.keys_view() {
+        let .Some(c) = clients.get_view(key) else { continue }
+        std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+    }
+}
+
+/// Tokens are unique across descriptor reuse, including stale events in the same poll batch.
+pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random } fails { std.sys.IoError } {
+    let Listener { socket, local, self_addr, .. } = move l
+    let listener = std.os.into_raw(move socket)
+    defer { std.sys.Net.close(std.os.from_raw(listener)) ?? () }
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let clients: Map<u64, Conn> = Map.new()
+    defer { close_clients(mut clients) }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let client = http.ClientReactorCore.open(push_config())?
+    defer { http.ClientReactorCore.shutdown(move client) }
+    let active: Map<u64,http.ReactorTicket> = Map.new()
+    let state = State {}
+    state.broker.push_allowed = local
+    state.broker.push_self = self_addr
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 0 }, read)?
+    let token: u64 = 0
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let before = std.sys.Clock.now()
+        let timeout: u64 = if state.broker.next_deadline() is .Some(due) {
+            if due <= before { 0 } else { std.num.min(100_000_000, due - before) }
+        } else {
+            100_000_000
+        }
+        if active.len() > 0 || state.broker.has_pending_forward() { timeout = std.num.min(timeout, 2_000_000) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?
+        if std.sys.Signals.try_recv(signals)?.is_some() { break }
+        for event in events {
+            let key = event.token.raw
+            if key == 0 {
+                // A bounded accept turn keeps existing clients moving under load.
+                for _ in 0..32 {
+                    let server = std.os.from_raw(listener)
+                    let next = try std.sys.Net.accept_nonblocking(server)
+                    let _ = std.os.into_raw(move server)
+                    let .Ok(client) = next else { break }
+                    token += 1
+                    let raw = std.os.into_raw(move client)
+                    if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, read)).is_err() {
+                        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                        continue
+                    }
+                    clients.insert(token, Conn.new(raw))
+                }
+                continue
+            }
+            let .Some(c) = clients.remove(key) else { continue }
+            let socket_fd = std.os.from_raw(c.fd)
+            let keep = !event.error && ready(socket_fd, mut c, event.readable || event.hangup, mut state)
+            let interest = c.interest()
+            if keep && (try std.sys.Poll.modify(mut poll, c.fd, event.token, interest)).is_ok() {
+                let _ = std.os.into_raw(move socket_fd)
+                clients.insert(key, move c)
+            } else {
+                c.disconnect(mut state.broker)
+                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+                std.sys.Net.close(move socket_fd) ?? ()
+            }
+        }
+        let now = std.sys.Clock.now()
+        let _ = state.broker.expire(now)
+        pump(mut client, mut active, mut state.broker, now)
+        let ids = state.broker.take_ready()
+        for key in clients.keys_view().to_vec() {
+            let .Some(current) = clients.get_view(key) else { continue }
+            if !current.pending() { continue }
+            let .Some(c) = clients.remove(key) else { continue }
+            let was_empty = c.tx.is_empty()
+            if (try c.wake(mut state, ids, now)).is_err() {
+                c.disconnect(mut state.broker)
+                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+                std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+                continue
+            }
+            let fd = c.fd
+            let write = was_empty && !c.tx.is_empty()
+            let interest = c.interest()
+            clients.insert(key, move c)
+            if write {
+                std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: key }, interest)?
+            }
+        }
+    }
+}

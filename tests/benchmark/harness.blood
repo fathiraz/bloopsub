@@ -1,0 +1,198 @@
+namespace bloopsub.tests.benchmark
+
+priv const EVIDENCE: str = "docs/research/benchmarks"
+priv const TOTAL: u64 = 1000
+priv const BATCH: u64 = 100
+priv const OPS: u64 = 50
+
+@derive(std.Json)
+priv struct Manifest {
+    host: str
+    versions: str
+    binary_sha256: str
+    recorded: str = ""
+    workload: str
+    first: Vec<str> = ["java", "blood", "java"]
+    failures: Vec<str> = []
+}
+
+priv fn call(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = ch.unary(method.path, body, grpc.CallOptions.default())?
+}
+
+priv fn rpc(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    ch.unary(method.path, body, grpc.CallOptions.default())?.payload
+}
+
+priv fn timed(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = std.sys.Clock.now()
+    call(mut ch, method, body)?
+    std.sys.Clock.now() - start
+}
+
+priv fn rank(samples: Vec<u64>, percentile: u64) -> u64 fails { NotFound } {
+    let sorted = samples.clone()
+    sorted.sort()
+    latency(sorted, percentile) ?? fail NotFound {}
+}
+
+priv fn percentiles(mut out: Map<str, u64>, name: str, samples: Vec<u64>) fails { NotFound } {
+    for p in [50u64, 95, 99] { out.insert("${name}_p${p}_ns", rank(samples, p)?) }
+}
+
+priv fn median_call(mut ch: grpc.Channel, method: proto.MethodDesc, bodies: Vec<Vec<u8>>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, NotFound } {
+    let samples: Vec<u64> = []
+    for body in bodies { samples.push(timed(mut ch, method, body)?) }
+    rank(samples, 50)?
+}
+
+priv fn median_refusal(mut ch: grpc.Channel, path: str, body: [u8], want: grpc.Code) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { NotFound } {
+    let samples: Vec<u64> = []
+    for _ in 0..OPS {
+        let start = std.sys.Clock.now()
+        let e = (try ch.unary(path, body, grpc.CallOptions.default())).err() ?? fail NotFound {}
+        samples.push(std.sys.Clock.now() - start)
+        assert e.code == want
+    }
+    rank(samples, 50)?
+}
+
+priv fn same(body: Vec<u8>) -> Vec<Vec<u8>> { Vec.filled(OPS, body.clone()) }
+
+priv fn per_second(count: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0 { 0 } else { (count.to_f64() * 1_000_000_000.0 / elapsed_ns.to_f64()).to_u64() }
+}
+
+priv fn make_batch(n: u64) -> Vec<google.pubsub.v1.PubsubMessage> {
+    Vec.filled(n, google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(1024, 0x64) })
+}
+
+priv fn publish_ids(mut ch: grpc.Channel, topic: str, batch: Vec<google.pubsub.v1.PubsubMessage>, count: u64) -> std.Set<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages: batch.clone() }.encode()
+    let ids: std.Set<str> = std.Set.new()
+    for _ in 0..count {
+        let got = google.pubsub.v1.PublishResponse.decode(rpc(mut ch, google.pubsub.v1.PUBLISHER_PUBLISH, req)?, proto.Options {})?.message_ids
+        assert got.len() == batch.len()
+        for id in got { assert ids.insert(id.clone()) }
+    }
+    ids
+}
+
+priv fn publish_thousand(mut ch: grpc.Channel, topic: str) -> std.Set<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error } {
+    publish_ids(mut ch, topic, make_batch(BATCH), TOTAL / BATCH)?
+}
+
+priv fn pull(mut ch: grpc.Channel, sub: str, max: u64) -> Vec<google.pubsub.v1.ReceivedMessage>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max.to_i32(), return_immediately: true }
+    google.pubsub.v1.PullResponse.decode(rpc(mut ch, google.pubsub.v1.SUBSCRIBER_PULL, req.encode())?, proto.Options {})?.received_messages
+}
+
+priv fn ack(mut ch: grpc.Channel, sub: str, move ids: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids }.encode())?
+}
+
+priv fn drain(mut ch: grpc.Channel, sub: str, want: std.Set<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { grpc.Status, proto.Error, NotFound } {
+    let seen: std.Set<str> = std.Set.new()
+    while seen.len() < want.len() {
+        let msgs = pull(mut ch, sub, BATCH)?
+        assert !msgs.is_empty()
+        let acks: Vec<str> = []
+        for rm in msgs {
+            let id = (rm.message ?? fail NotFound {}).message_id.clone()
+            assert want.contains(id) && seen.insert(id)
+            acks.push(rm.ack_id.clone())
+        }
+        ack(mut ch, sub, acks)?
+    }
+}
+
+priv fn make_topic(mut ch: grpc.Channel, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    call(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, google.pubsub.v1.Topic { name: name.clone() }.encode())?
+}
+
+priv fn make_sub(mut ch: grpc.Channel, name: str, topic: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, google.pubsub.v1.Subscription { name: name.clone(), topic: topic.clone(), ack_deadline_seconds: 60 }.encode())?
+}
+
+priv fn drop_sub(mut ch: grpc.Channel, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    call(mut ch, google.pubsub.v1.SUBSCRIBER_DELETE_SUBSCRIPTION, google.pubsub.v1.DeleteSubscriptionRequest { subscription: name.clone() }.encode())?
+}
+
+priv fn drop_topic(mut ch: grpc.Channel, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    call(mut ch, google.pubsub.v1.PUBLISHER_DELETE_TOPIC, google.pubsub.v1.DeleteTopicRequest { topic: name.clone() }.encode())?
+}
+
+priv fn fresh(label: str) -> str needs { std.sys.Clock } { "projects/demo-$label-${std.sys.Clock.now()}" }
+
+priv fn write_json<T: std.Json>(dir: str, name: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/$name.json", "${std.json.encode(value)}\n")?
+}
+
+priv fn manifest(workload: str, move failures: Vec<str>) -> Manifest needs { std.sys.Env } {
+    Manifest {
+        host: std.sys.Env.var("BENCH_HOST") ?? "unrecorded",
+        binary_sha256: std.sys.Env.var("BENCH_SHA256") ?? "unrecorded",
+        versions: std.sys.Env.var("BENCH_VERSIONS") ?? "unrecorded",
+        recorded: std.sys.Env.var("BENCH_RECORDED") ?? "unrecorded",
+        workload: workload.clone(),
+        failures,
+    }
+}
+
+/// Writes one suite's evidence. Unusable trials leave an empty comparison and
+/// the reason, which is also returned, in the manifest.
+priv fn save(id: str, move m: Manifest, java: Vec<Map<str, u64>>, blood: Vec<Map<str, u64>>) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = move m
+    let dir = "$EVIDENCE/$id"
+    let comparison: Map<str, Comparison> = compare_trials(java, blood, info.failures) catch {
+        Invalid { reason } => {
+            if info.failures.is_empty() { info.failures.push(reason.clone()) }
+            Map.new()
+        }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    write_json(dir, "java", java)?
+    write_json(dir, "blood", blood)?
+    write_json(dir, "comparison", comparison)?
+    write_json(dir, "manifest", info)?
+    info.failures.get_cloned(0)
+}
+
+priv fn record(id: str, move m: Manifest, java: Vec<Map<str, u64>>, blood: Vec<Map<str, u64>>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if save(id, m, java, blood)? is .Some(reason) { fail Invalid { reason: reason.clone() } }
+}
+
+/// Runs three alternating matched pairs when `BLOOPSUB_BENCH=1`.
+priv fn measure(id: str, workload: str, trial: std.sys.SocketAddr -> Map<str, u64> fails E)
+    needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { E, std.Malformed, std.sys.IoError, Invalid } {
+    let enabled = std.sys.Env.var("BLOOPSUB_BENCH") ?? "0"
+    assert enabled == "0" || enabled == "1"
+    if enabled == "0" { return }
+    let java = bloopsub.tests.compat.endpoint(std.sys.Env.var("BENCH_JAVA") ?? "")?
+    let blood = bloopsub.tests.compat.endpoint(std.sys.Env.var("BENCH_BLOOD") ?? "")?
+    assert java.text() != blood.text()
+    let reference: Vec<Map<str, u64>> = []
+    let candidate: Vec<Map<str, u64>> = []
+    for i in 0..3 {
+        if i == 1 { candidate.push(trial(blood)?) }
+        reference.push(trial(java)?)
+        if i != 1 { candidate.push(trial(blood)?) }
+    }
+    record(id, manifest(workload, []), reference, candidate)?
+}

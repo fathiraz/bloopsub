@@ -1,0 +1,57 @@
+namespace bloopsub.tests.benchmark
+
+test "comparison uses medians and signs by metric" {
+    let java: Vec<u64> = [40, 20, 10]
+    let blood: Vec<u64> = [100, 1, 10]
+    let result = compare(java, blood, .Lower) ?? fail NotFound {}
+    assert result.java == 20.0
+    assert result.blood == 10.0
+    assert result.improvement == .Some(50.0)
+    assert (compare(java, blood, .Higher) ?? fail NotFound {}).improvement == .Some(-50.0)
+    assert (compare(blood, java, .Higher) ?? fail NotFound {}).improvement == .Some(100.0)
+}
+
+test "comparison rejects incomplete trials and missing denominator" {
+    assert compare([1, 2], [3, 4], .Higher).is_none()
+    assert compare([1, 2, 3], [1, 2, 3, 4], .Higher).is_none()
+    assert compare([0, 0, 0], [1, 2, 3], .Higher).is_none()
+}
+
+test "comparison uses nearest rank for sorted elapsed samples" {
+    let times: Vec<u64> = [1, 2, 4, 8]
+    assert latency(times, 50) == .Some(2)
+    assert latency(times, 95) == .Some(8)
+    assert latency(times, 99) == .Some(8)
+    assert latency([], 50).is_none()
+}
+
+priv fn sample(size: u64, rate: u64) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    m.insert("in_payload_bytes", size)
+    m.insert("pull_rate", rate)
+    m.insert("wait_ms_raw", 0)
+    m.insert("idle_ns", 0)
+    m
+}
+
+test "comparison of matched trials signs rates and keeps raw values" {
+    let java = Vec.filled(3, sample(1024, 10))
+    let blood = Vec.filled(3, sample(1024, 20))
+    let out = compare_trials(java, blood, [])?
+    assert out.len() == 3 && !out.contains("in_payload_bytes")
+    assert out.get("pull_rate")?.improvement == .Some(100.0)
+    assert out.get("wait_ms_raw")?.improvement.is_none()
+    assert out.get("idle_ns")?.improvement.is_none()
+}
+
+test "comparison suppresses speedup after a failed trial or mismatched inputs" {
+    let java = Vec.filled(3, sample(1024, 10))
+    let blood = Vec.filled(3, sample(1024, 20))
+    assert (try compare_trials(java, blood, ["timeout"])).is_err()
+    assert (try compare_trials(java, blood.slice(0, 2), [])).is_err()
+    blood[2] = sample(2048, 20)
+    assert (try compare_trials(java, blood, [])).is_err()
+    blood[2] = sample(1024, 20)
+    let _ = blood[1].remove("idle_ns")
+    assert (try compare_trials(java, blood, [])).is_err()
+}

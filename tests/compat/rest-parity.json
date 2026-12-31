@@ -1,0 +1,997 @@
+{
+  "kind": "http",
+  "port": 18754,
+  "compare_headers": [
+    "content-type"
+  ],
+  "cases": [
+    {
+      "path": "/v1/projects/demo-parity/topics"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/missing"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/events\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics"
+    },
+    {
+      "path": "/nope"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/second-topic",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics?pageSize=1"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics?pageSize=1&pageToken=projects/demo-parity/topics/second-topic"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{\"labels\":{\"env\":\"new\"}},\"updateMask\":\"labels\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/second-sub",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/events\",\"ackDeadlineSeconds\":20}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/second-sub",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"ackDeadlineSeconds\":40,\"labels\":{\"env\":\"unmasked\"}},\"updateMask\":\"ackDeadlineSeconds\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/second-sub",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"ackDeadlineSeconds\":50}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions?pageSize=1"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions?page_size=1&pageToken=projects/demo-parity/subscriptions/second-sub"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events/subscriptions?pageSize=1"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/second-sub",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/second-sub",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events/subscriptions"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/events:publish",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messages\":[]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/second-topic:publish",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messages\":[]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/second-topic:publish",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messages\":[{\"data\":\"YQ==\"},{}]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:pull",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"maxMessages\":1,\"returnImmediately\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:pull",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"maxMessages\":0,\"returnImmediately\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/missing:pull",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"maxMessages\":1,\"returnImmediately\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:acknowledge",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:acknowledge",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"bad\"]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/missing:acknowledge",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"x\"]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:modifyAckDeadline",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[],\"ackDeadlineSeconds\":0}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:modifyAckDeadline",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"bad\"],\"ackDeadlineSeconds\":-1}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/reader:modifyAckDeadline",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"bad\"],\"ackDeadlineSeconds\":0}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/missing:modifyAckDeadline",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"x\"],\"ackDeadlineSeconds\":0}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/filtered",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"filter\":\"attributes.kind = \\\"keep\\\"\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/filtered"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/filtered",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"filter\":\"attributes:a\"},\"updateMask\":\"filter\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/ordered",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"enableMessageOrdering\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/ordered"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/ordered",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"enableMessageOrdering\":false},\"updateMask\":\"enableMessageOrdering\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-default",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-maxonly",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{\"maximumBackoff\":\"4s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-neg",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{\"minimumBackoff\":\"-1s\",\"maximumBackoff\":\"10s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-over",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{\"minimumBackoff\":\"1s\",\"maximumBackoff\":\"601s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-rev",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{\"minimumBackoff\":\"11s\",\"maximumBackoff\":\"10s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-frac",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"retryPolicy\":{\"minimumBackoff\":\"0.250s\",\"maximumBackoff\":\"0.500s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-default",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"retryPolicy\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-frac",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"retry_policy\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/retry-frac",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"retryPolicy\":{\"minimumBackoff\":\"20s\"}},\"updateMask\":\"retry_policy.minimum_backoff\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/letter",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-parity/topics/missing\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-parity/topics/letter\",\"maxDeliveryAttempts\":4}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/second-topic\",\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-parity/topics/letter\"},\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:28085/receive\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push:modifyPushConfig",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:28085/receive\",\"noWrapper\":{\"writeMetadata\":true}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:28085/receive\",\"oidcToken\":{\"serviceAccountEmail\":\"test@example.com\",\"audience\":\"test\"}},\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-parity/topics/letter\",\"maxDeliveryAttempts\":7}},\"updateMask\":\"push_config,dead_letter_policy\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push:modifyPushConfig",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/push"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/missing"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/missing",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/saved",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":\"projects/demo-parity/subscriptions/history\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/x",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":\"projects/demo-parity/subscriptions/history\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/saved",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"snapshot\":{\"labels\":{\"a\":\"b\"}},\"updateMask\":\"labels\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/history",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messageRetentionDuration\":\"599s\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/history",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messageRetentionDuration\":\"600s\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/history",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{},\"updateMask\":\"message_retention_duration\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/history",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{\"messageRetentionDuration\":\"5s\"},\"updateMask\":\"messageRetentionDuration\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/history\",\"messageRetentionDuration\":\"2678401s\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/history\",\"retainAckedMessages\":true,\"messageRetentionDuration\":\"700s\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"retain_acked_messages,message_retention_duration\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history-ordered",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/history\",\"enableMessageOrdering\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history:seek",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history:seek",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"time\":\"2026-01-01T00:00:00Z\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history:seek",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"snapshot\":\"projects/demo-parity/snapshots/missing\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/history-ordered:seek",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"time\":\"2026-01-01T00:00:00Z\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/nobody:seek",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"time\":\"2026-01-01T00:00:00Z\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/history/snapshots"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing:listRevisions"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validate",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"text\\\",\\\"type\\\":\\\"string\\\"}]}\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validate",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M {}\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validate",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validate",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"x\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validateMessage",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"\\\"int\\\"\"},\"encoding\":\"JSON\",\"message\":\"MQ==\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validateMessage",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"\\\"int\\\"\"},\"encoding\":\"JSON\",\"message\":\"e30=\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validateMessage",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"text\\\",\\\"type\\\":\\\"string\\\"}]}\"},\"encoding\":\"BINARY\",\"message\":\"CQ==\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validateMessage",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"\\\"int\\\"\"},\"message\":\"MQ==\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas:validateMessage",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"name\":\"projects/demo-parity/schemas/missing\",\"encoding\":\"JSON\",\"message\":\"MQ==\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"text\\\",\\\"type\\\":\\\"string\\\"}]}\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas?schemaId=shape",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M {}\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing:commit",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"text\\\",\\\"type\\\":\\\"string\\\"}]}\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing:rollback",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing:rollback",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"revisionId\":\"0\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/schemas/missing@0:deleteRevision",
+      "method": "DELETE"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/shaped",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schemaSettings\":{}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/shaped",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schemaSettings\":{\"schema\":\"projects/demo-parity/schemas/missing\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/shaped",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"schemaSettings\":{\"schema\":\"projects/demo-parity/schemas/missing\",\"encoding\":\"JSON\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"awsKinesis\":{}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"cloudStorage\":{}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"azureEventHubs\":{}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"awsMsk\":{}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"confluentCloud\":{}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"cloudStorage\":{\"bucket\":\"b\",\"textFormat\":{\"delimiter\":\"ab\"}}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messageTransforms\":[{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}},{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}},{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}},{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}},{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}},{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}}]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messageTransforms\":[{\"aiInference\":{}}]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"messageTransforms\":[{\"aiInference\":{\"endpoint\":\"e\"}},{\"aiInference\":{\"endpoint\":\"e\"}}]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ingestionDataSourceSettings\":{\"cloudStorage\":{\"bucket\":\"b\",\"textFormat\":{}},\"platformLogsSettings\":{\"severity\":\"INFO\"}},\"messageTransforms\":[{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}}],\"kmsKeyName\":\"k\",\"messageStoragePolicy\":{\"allowedPersistenceRegions\":[\"r\"],\"enforceInTransit\":true}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{\"ingestionDataSourceSettings\":{\"awsKinesis\":{\"streamArn\":\"a\",\"consumerArn\":\"b\",\"awsRoleArn\":\"c\",\"gcpServiceAccount\":\"d\"}}},\"updateMask\":\"ingestion_data_source_settings\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{\"messageTransforms\":[{\"aiInference\":{\"endpoint\":\"e\",\"unstructuredInference\":{\"parameters\":{\"a\":1,\"b\":\"c\"}}}}]},\"updateMask\":\"message_transforms\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{\"schemaSettings\":{\"schema\":\"projects/demo-parity/schemas/missing\"}},\"updateMask\":\"schema_settings.schema\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":{},\"updateMask\":\"schema_settings,message_transforms,ingestion_data_source_settings\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/configured\",\"enableExactlyOnceDelivery\":true,\"messageTransforms\":[{\"javascriptUdf\":{\"functionName\":\"f\",\"code\":\"x\"}}],\"expirationPolicy\":{\"ttl\":\"86400s\"}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"enable_exactly_once_delivery,message_transforms\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"name\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"detached\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once",
+      "method": "PATCH",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"subscription\":{},\"updateMask\":\"expiration_policy\"}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/warehouse",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/configured\",\"bigqueryConfig\":{\"table\":\"p.d.t\",\"writeMetadata\":true}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/bucket",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/configured\",\"cloudStorageConfig\":{\"bucket\":\"b\",\"filenamePrefix\":\"p\",\"maxDuration\":\"300s\",\"maxBytes\":\"1000\",\"avroConfig\":{\"writeMetadata\":true}}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/gone",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/configured\",\"detached\":true}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/gone:pull",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"maxMessages\":1}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/gone:acknowledge",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"x\"]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/gone:modifyAckDeadline",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"ackIds\":[\"x\"]}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured/subscriptions"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once:detach",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured:getIamPolicy"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/configured:setIamPolicy",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/once:testIamPermissions",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/x:getIamPolicy"
+    },
+    {
+      "path": "/v1/projects/demo-parity/snapshots/saved:getIamPolicy"
+    },
+    {
+      "path": "/v1/projects/demo-parity/topics/alias-source",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/alias-source\",\"ackDeadlineSeconds\":20,\"ack_deadline_seconds\":30}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/alias-source\",\"ack_deadline_seconds\":20,\"ackDeadlineSeconds\":20}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/alias-source\",\"pushConfig\":{},\"push_config\":{}}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/alias-source\",\"ackDeadlineSeconds\":20,\"ack_deadline_seconds\":null}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases",
+      "method": "PUT",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"topic\":\"projects/demo-parity/topics/alias-source\",\"ackDeadlineSeconds\":0,\"ack_deadline_seconds\":20}"
+    },
+    {
+      "path": "/v1/projects/demo-parity/subscriptions/aliases"
+    }
+  ]
+}

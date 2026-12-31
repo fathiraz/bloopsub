@@ -1,0 +1,31 @@
+name: Install Blood
+description: Verify and install Blood 0.0.26 for the current runner
+runs:
+  using: composite
+  steps:
+    - name: Check archive and compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64) platform=macos-arm64 ;;
+          Linux-X64) platform=linux-x86_64 ;;
+          *) echo "Unsupported runner" >&2; exit 1 ;;
+        esac
+        version=0.0.26
+        url="https://github.com/anomalyco/blood/releases/download/v$version"
+        archive="blood-$version-$platform.tar.gz"
+        dest="$RUNNER_TEMP/blood-$version"
+        mkdir "$dest"
+        cd "$dest"
+        curl --retry 3 -fsSLO "$url/SHA256SUMS.txt"
+        curl --retry 3 -fsSLO "$url/$archive"
+        echo "52d9e93dadad7a858957e3ec37fc831cbd6251f8b777c04eb5026dcd41285f61  SHA256SUMS.txt" | shasum -a 256 -c -
+        awk -v file="$archive" '$2 == file {print; count++} END {exit count != 1}' SHA256SUMS.txt > selected
+        shasum -a 256 -c selected
+        tar -xzf "$archive"
+        ./blood --version | grep -E '^blood 0\.0\.26( |$)'
+        echo "$dest" >> "$GITHUB_PATH"
+    - name: Fetch locked packages
+      shell: bash
+      run: blood pkg fetch

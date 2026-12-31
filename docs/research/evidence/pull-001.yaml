@@ -1,0 +1,29 @@
+id: PULL-001
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Same local pinned emulator and generated gRPC clients as pub-001.yaml. Fresh subscriptions per case; probes use raw calls without high-level SDK retries.
+observations:
+  empty_immediate:
+    request: Pull an empty subscription immediately with max_messages -1, 0, 1, 1000, 1001, or 2147483647.
+    result: Zero returns INVALID_ARGUMENT; all other values return OK with no messages in this fixture.
+  validation:
+    request: Pull bare subscription name 'bad' and a missing qualified subscription, with max_messages 1.
+    result: INVALID_ARGUMENT and NOT_FOUND respectively.
+  waiting_and_cancellation:
+    request: On an empty subscription, start default Pull and explicitly cancel at 150ms; separately set a 150ms wire deadline. Then start a new default Pull with max_messages 15 and publish a single 'wakeup' message.
+    result: Explicit cancel returned CANCELED; the short client deadline returned OK with an empty response in these runs. The fresh Pull received the one published message.
+  client_receive_limit:
+    request: Pull one message from each of two fresh subscriptions sharing a large published message, comparing gRPC default receive limit and 32 MiB explicit receive limit.
+    result: The default 4 MiB client returned RESOURCE_EXHAUSTED for every tested single at or above 4194304 payload bytes. The tuned client received one message, with full response sizes 4194413–4194414 bytes for a 4194304-byte payload and 10485869–10485871 bytes for a 10485760-byte payload.
+  backlog_and_waiter_lifetime:
+    request: With two pending messages, call immediate Pull with -1 and then 2147483647. Separately start an empty default Pull with no wire deadline and cancel after 22 seconds via a local watchdog. In another fixture block Pull, delete and recreate the subscription, and publish to the replacement.
+    result: Negative max_messages returned OK and delivered nothing; the next call returned both messages. The no-deadline call was still pending at the watchdog and returned CANCELED. The pre-delete waiter was still pending two seconds after recreation and had not consumed the replacement's message.
+    limitation: The watchdog does not establish behavior beyond the observation window. The public API documents a positive max_messages and permits a bounded wait.
+normalization: Compare codes, delivery counts and identity. Recorded size ranges include variable server message and lease identifiers; they are not exact fixture constants.
+confidence: High for listed inputs, not a general promise that client deadlines return OK; deadline-driven results can depend on client/server timing.

@@ -1,0 +1,276 @@
+namespace bloopsub.server.rpc
+
+pub enum Outcome {
+    Done(Vec<u8>)
+    Parked(u64)
+}
+
+pub fn method(path: str) -> Option<proto.MethodDesc> {
+    for m in google.pubsub.v1.PUBLISHER_METHODS { if m.path == path { return .Some(m.clone()) } }
+    for m in google.pubsub.v1.SUBSCRIBER_METHODS { if m.path == path { return .Some(m.clone()) } }
+    for m in google.pubsub.v1.SCHEMA_SERVICE_METHODS { if m.path == path { return .Some(m.clone()) } }
+    for m in ["GetIamPolicy", "SetIamPolicy", "TestIamPermissions"] {
+        if path == "/google.iam.v1.IAMPolicy/$m" {
+            return .Some(proto.MethodDesc { name: m.clone(), path: path.clone(), input_proto: "", output_proto: "",
+                input_blood: "", output_blood: "", client_streaming: false, server_streaming: false })
+        }
+    }
+    .None
+}
+
+pub fn limits() -> grpc.EnvelopeLimits {
+    grpc.EnvelopeLimits { max_recv_message_bytes: bloopsub.api.wire.MAX_MESSAGE_BYTES, max_send_message_bytes: bloopsub.api.wire.MAX_MESSAGE_BYTES }
+}
+
+pub fn invalid() -> bloopsub.api.wire.Status {
+    bloopsub.api.wire.Status { code: .InvalidArgument, message: "Payload isn't valid for request." }
+}
+
+pub fn status(err: bloopsub.api.wire.Status) -> grpc.Status {
+    let text = err.message[0..err.message.floor_char_boundary(std.num.min(2000, err.message.len()))].clone()
+    let out = grpc.Status.new(grpc.Code.from_u8(err.code.number().to_u8()) ?? .Unknown, text)
+    if err.details.is_empty() { return out }
+    grpc.Status.with_details_bin(out.clone(), err.details) ?? out
+}
+
+priv fn name(field: str, path: Option<str>) -> str fails { bloopsub.api.wire.Status } {
+    if path is .Some(value) {
+        if !field.is_empty() && value != field { fail invalid() }
+        return value.clone()
+    }
+    field.clone()
+}
+
+/// A REST binding supplies its captured resource name. Native RPCs supply it in protobuf.
+pub fn invoke(mut b: bloopsub.broker.Broker, rpc: str, data: [u8], path: Option<str>)
+    -> Outcome needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let opts = bloopsub.api.wire.options()
+    match rpc {
+        "CreateTopic" => {
+            let t = google.pubsub.v1.Topic.decode(data, opts) ?? fail invalid()
+            t.name = name(t.name, path)?
+            .Done(b.create_topic(t)?.encode())
+        },
+        "GetTopic" => {
+            let r = google.pubsub.v1.GetTopicRequest.decode(data, opts) ?? fail invalid()
+            .Done(b.get_topic(name(r.topic, path)?)?.encode())
+        },
+        "ListTopics" => {
+            let r = google.pubsub.v1.ListTopicsRequest.decode(data, opts) ?? fail invalid()
+            r.project = name(r.project, path)?
+            .Done(b.list_topics(r)?.encode())
+        },
+        "UpdateTopic" => {
+            let r = google.pubsub.v1.UpdateTopicRequest.decode(data, opts) ?? fail invalid()
+            let t = r.topic ?? google.pubsub.v1.Topic {}
+            t.name = name(t.name, path)?
+            r.topic = .Some(move t)
+            .Done(b.update_topic(r)?.encode())
+        },
+        "DeleteTopic" => {
+            let r = google.pubsub.v1.DeleteTopicRequest.decode(data, opts) ?? fail invalid()
+            b.delete_topic(name(r.topic, path)?)?
+            .Done([])
+        },
+        "ListTopicSubscriptions" => {
+            let r = google.pubsub.v1.ListTopicSubscriptionsRequest.decode(data, opts) ?? fail invalid()
+            r.topic = name(r.topic, path)?
+            .Done(b.list_topic_subscriptions(r)?.encode())
+        },
+        "CreateSubscription" => {
+            let s = google.pubsub.v1.Subscription.decode(data, opts) ?? fail invalid()
+            s.name = name(s.name, path)?
+            .Done(b.create_subscription(s)?.encode())
+        },
+        "ListSubscriptions" => {
+            let r = google.pubsub.v1.ListSubscriptionsRequest.decode(data, opts) ?? fail invalid()
+            r.project = name(r.project, path)?
+            .Done(b.list_subscriptions(r)?.encode())
+        },
+        "UpdateSubscription" => {
+            let r = google.pubsub.v1.UpdateSubscriptionRequest.decode(data, opts) ?? fail invalid()
+            let s = r.subscription ?? google.pubsub.v1.Subscription {}
+            s.name = name(s.name, path)?
+            r.subscription = .Some(move s)
+            .Done(b.update_subscription(r)?.encode())
+        },
+        "DeleteSubscription" => {
+            let r = google.pubsub.v1.DeleteSubscriptionRequest.decode(data, opts) ?? fail invalid()
+            b.delete_subscription(name(r.subscription, path)?)?
+            .Done([])
+        },
+        "GetSubscription" => {
+            let r = google.pubsub.v1.GetSubscriptionRequest.decode(data, opts) ?? fail invalid()
+            .Done(b.get_subscription(name(r.subscription, path)?)?.encode())
+        },
+        "Publish" => {
+            if data.len() > 11_000_000 { fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Publish request too large" } }
+            let r = google.pubsub.v1.PublishRequest.decode(data, opts) ?? fail invalid()
+            r.topic = name(r.topic, path)?
+            .Done(b.publish(r)?.encode())
+        },
+        "CreateSnapshot" => {
+            let r = google.pubsub.v1.CreateSnapshotRequest.decode(data, opts) ?? fail invalid()
+            r.name = name(r.name, path)?
+            .Done(b.create_snapshot(r)?.encode())
+        },
+        "GetSnapshot" => {
+            let r = google.pubsub.v1.GetSnapshotRequest.decode(data, opts) ?? fail invalid()
+            .Done(b.get_snapshot(name(r.snapshot, path)?)?.encode())
+        },
+        "ListSnapshots" => {
+            let r = google.pubsub.v1.ListSnapshotsRequest.decode(data, opts) ?? fail invalid()
+            r.project = name(r.project, path)?
+            .Done(b.list_snapshots(r)?.encode())
+        },
+        "ListTopicSnapshots" => {
+            let r = google.pubsub.v1.ListTopicSnapshotsRequest.decode(data, opts) ?? fail invalid()
+            r.topic = name(r.topic, path)?
+            .Done(b.list_topic_snapshots(r)?.encode())
+        },
+        "DeleteSnapshot" => {
+            let r = google.pubsub.v1.DeleteSnapshotRequest.decode(data, opts) ?? fail invalid()
+            b.delete_snapshot(name(r.snapshot, path)?)?
+            .Done([])
+        },
+        "UpdateSnapshot" => fail bloopsub.api.wire.Status { code: .Unimplemented, message: "Method google.pubsub.v1.Subscriber/UpdateSnapshot is unimplemented" },
+        "Seek" => {
+            let r = google.pubsub.v1.SeekRequest.decode(data, opts) ?? fail invalid()
+            r.subscription = name(r.subscription, path)?
+            b.seek(r)?
+            .Done([])
+        },
+        "CreateSchema" => {
+            let r = google.pubsub.v1.CreateSchemaRequest.decode(data, opts) ?? fail invalid()
+            r.parent = name(r.parent, path)?
+            .Done(b.create_schema(r)?.encode())
+        },
+        "GetSchema" => {
+            let r = google.pubsub.v1.GetSchemaRequest.decode(data, opts) ?? fail invalid()
+            r.name = name(r.name, path)?
+            .Done(b.get_schema(r)?.encode())
+        },
+        "ListSchemas" => {
+            let r = google.pubsub.v1.ListSchemasRequest.decode(data, opts) ?? fail invalid()
+            r.parent = name(r.parent, path)?
+            .Done(b.list_schemas(r)?.encode())
+        },
+        "ListSchemaRevisions" => {
+            let r = google.pubsub.v1.ListSchemaRevisionsRequest.decode(data, opts) ?? fail invalid()
+            r.name = name(r.name, path)?
+            .Done(b.list_schema_revisions(r)?.encode())
+        },
+        "CommitSchema" => {
+            let r = google.pubsub.v1.CommitSchemaRequest.decode(data, opts) ?? fail invalid()
+            r.name = name(r.name, path)?
+            .Done(b.commit_schema(r)?.encode())
+        },
+        "RollbackSchema" => {
+            let r = google.pubsub.v1.RollbackSchemaRequest.decode(data, opts) ?? fail invalid()
+            r.name = name(r.name, path)?
+            .Done(b.rollback_schema(r)?.encode())
+        },
+        "DeleteSchemaRevision" => {
+            let r = google.pubsub.v1.DeleteSchemaRevisionRequest.decode(data, opts) ?? fail invalid()
+            .Done(b.delete_schema_revision(name(r.name, path)?)?.encode())
+        },
+        "DeleteSchema" => {
+            let r = google.pubsub.v1.DeleteSchemaRequest.decode(data, opts) ?? fail invalid()
+            b.delete_schema(name(r.name, path)?)?
+            .Done([])
+        },
+        "ValidateSchema" => {
+            let r = google.pubsub.v1.ValidateSchemaRequest.decode(data, opts) ?? fail invalid()
+            r.parent = name(r.parent, path)?
+            b.validate_schema(r)?
+            .Done([])
+        },
+        "ValidateMessage" => {
+            let r = google.pubsub.v1.ValidateMessageRequest.decode(data, opts) ?? fail invalid()
+            r.parent = name(r.parent, path)?
+            b.validate_message(r)?
+            .Done([])
+        },
+        "DetachSubscription" => fail bloopsub.api.wire.Status { code: .Unimplemented, message: "Method google.pubsub.v1.Publisher/DetachSubscription is unimplemented" },
+        "GetIamPolicy" | "SetIamPolicy" | "TestIamPermissions" => {
+            // IAM requests carry their resource in field 1, like GetTopicRequest.
+            let r = google.pubsub.v1.GetTopicRequest.decode(data, opts) ?? fail invalid()
+            fail bloopsub.broker.iam_unsupported(r.topic)
+        },
+        "ModifyPushConfig" => {
+            let r = google.pubsub.v1.ModifyPushConfigRequest.decode(data, opts) ?? fail invalid()
+            b.modify_push(name(r.subscription, path)?, r.push_config)?
+            .Done([])
+        },
+        "Acknowledge" => {
+            let r = google.pubsub.v1.AcknowledgeRequest.decode(data, opts) ?? fail invalid()
+            r.subscription = name(r.subscription, path)?
+            b.acknowledge(r)?
+            .Done([])
+        },
+        "ModifyAckDeadline" => {
+            let r = google.pubsub.v1.ModifyAckDeadlineRequest.decode(data, opts) ?? fail invalid()
+            r.subscription = name(r.subscription, path)?
+            b.modify_ack_deadline(r)?
+            .Done([])
+        },
+        "Pull" => {
+            let r = google.pubsub.v1.PullRequest.decode(data, opts) ?? fail invalid()
+            r.subscription = name(r.subscription, path)?
+            match b.pull(r)? {
+                .Ready(reply) => .Done(reply.encode()),
+                .Parked(id) => .Parked(id),
+            }
+        },
+        _ => fail bloopsub.api.wire.Status { code: .Unimplemented, message: "Unimplemented" },
+    }
+}
+
+pub struct Call {
+    pub method: proto.MethodDesc
+    pub deadline: u64
+    pub wait_until: Option<u64> = .None
+    pub waiter: Option<u64> = .None
+    pub started: bool = false
+    priv decoder: grpc.Deframer
+    priv request: Option<Vec<u8>> = .None
+}
+
+pub fn Call.open(headers: Vec<http.H2Field>, now: u64) -> Call fails { grpc.Status } {
+    let head = grpc.parse_request_headers(headers)?
+    let desc = method(head.path) ?? fail grpc.Status.from_code(.Unimplemented)
+    let timeout = head.timeout_ns ?? std.u64.MAX
+    let deadline = now + std.num.min(timeout, std.u64.MAX - now)
+    Call { method: desc, deadline, decoder: grpc.Deframer.new(head.encoding, limits()) }
+}
+
+pub fn Call.feed(mut call: Call, mut b: bloopsub.broker.Broker, data: [u8], end: bool)
+    -> Option<Vec<u8>> needs { std.sys.Clock } fails { grpc.Status } {
+    let frames: Vec<Vec<u8>> = []
+    call.decoder.feed(data, mut frames)?
+    if end { call.decoder.finish()? }
+    for frame in frames {
+        if call.method.client_streaming {
+            let msg = google.pubsub.v1.StreamingPullRequest.decode(frame, bloopsub.api.wire.options()) ?? fail grpc.Status.invalid_argument("Malformed stream request")
+            if call.waiter is .Some(id) {
+                b.stream_control(id, msg) catch { err => fail status(err) }
+            } else {
+                let id = b.open_stream(msg) catch { err => fail status(err) }
+                call.waiter = .Some(id)
+            }
+        } else {
+            if call.request.is_some() { fail grpc.Status.invalid_argument("Expected one request") }
+            call.request = .Some(frame.clone())
+        }
+    }
+    if call.method.client_streaming || !end { return .None }
+    let payload = std.mem.replace(mut call.request, .None) ?? fail grpc.Status.invalid_argument("Missing request")
+    let result = invoke(mut b, call.method.name, payload, .None) catch { err => fail status(err) }
+    match move result {
+        .Done(body) => .Some(move body),
+        .Parked(id) => {
+            call.waiter = .Some(id)
+            .None
+        },
+    }
+}

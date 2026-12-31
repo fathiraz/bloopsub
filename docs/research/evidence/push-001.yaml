@@ -1,0 +1,88 @@
+id: PUSH-001
+status: reference_verified_in_part_gate_closed
+recorded_on: '2026-11-28'
+reference: manifest.yaml
+setup_and_lab_provenance: local-workflow-001.yaml
+fixtures:
+  publish:
+    method: POST
+    path: /v1/projects/P/topics/src:publish
+    body: '{"messages":[{"data":"ZHV0YS1zeW50aGV0aWM=","attributes":{"fixture":"lean-publish","probe":"synthetic"}}]}'
+  source_push:
+    source: projects/P/topics/src
+    ack_deadline_seconds: 60
+    dlq_target: projects/P/topics/dst
+    max_delivery_attempts: 5
+    callback_responses: {success: 204, failure: 500, dead_letter: 204}
+    note: 'One source message per project; two independent source subscriptions, one success and one failing. The target has both a wrapped push consumer and a distinct native Pull consumer. The callback only accepts owned literal numeric loopback traffic.'
+  push_pull:
+    body: '{"maxMessages":1,"returnImmediately":true}'
+    note: 'An immediate pull can compete with push on the reference; do not insert it in a clean terminal test.'
+observations:
+  - id: PUSH-WRAPPED
+    input: 'Publish one base64 message with two synthetic attributes to a topic with wrapped push and return empty 204 on the owned callback.'
+    independent: 'POST, application/json, full subscription path, nested message with base64 data and original attributes. Both messageId/message_id and publishTime/publish_time appeared and matched each other; source callback ID matched publish response. No top-level deliveryAttempt in observed wrapped envelopes, even when source had a DLQ.'
+    complete_repeats: 3
+    disposition: shared
+  - id: PUSH-ACK-204
+    input: 'Owned callback returns empty 204 for its independent success subscription.'
+    independent: 'One callback per lean trial across a 95-second post-setup observation window, with native ListTopics still OK at the end. Inference from bounded non-redelivery, not an internal state query.'
+    complete_repeats: 3
+    disposition: shared
+  - id: PUSH-STATUS-OTHER
+    input: 'Return empty 200, 201, 202 or 400 from separate wrapped callbacks; broader callback-status fixture.'
+    independent: 'At least one actual callback with each listed response; native readiness later failed, so the terminal interpretation for those responses is not frozen.'
+    complete_repeats: 0
+    disposition: unobserved
+  - id: PUSH-PULL-ELIGIBILITY
+    input: 'Immediately after publish, REST Pull with maxMessages=1 and returnImmediately=true against a configured push source subscription, followed by a native immediate Pull.'
+    independent: 'HTTP 200 in all three trials. Two RESTs returned {}; one returned the pending message (matching ID and bytes, ackId present, deliveryAttempt=1). All three following native Pulls returned OK with {}. The successful competing lease altered the third terminal trial.'
+    complete_repeats: 3
+    disposition: candidate-only
+    note: 'Do not assert deterministic emptiness or rejection as reference behavior or use this race to test forwarding. The approved the candidate policy allows competing Pull and push over the same lease; the fixture does not attest to a winner or complete attempt accounting.'
+  - id: PUSH-DLQ-500
+    input: 'Source callback consistently returns HTTP 500; ack deadline 60; configured maxDeliveryAttempts=5; distinct target carries pre-existing push and Pull consumers.'
+    independent: 'Five source POSTs of the original message ID followed by one actual wrapped target POST and native Pull of the same transferred message. Target ACK succeeded; final target and source immediate Pulls returned OK with {} and final ListTopics was healthy. No additional source callback in the bounded observation.'
+    complete_repeats: 3
+    disposition: shared
+    trials: 'Three matching positive transfers, not three identical no-Pull repetitions: lean trials 4–5 first issued source REST/native Pulls that returned empty; only fresh trial 7 omitted source Pull until terminal observation. Exclude trial 6 from the five-POST result: it took one competing REST lease and then observed only four failed source POSTs before a real forward with delivery count 5.'
+    acknowledgement_limit: 'Target ACK returned OK in fresh trial 7. Its final empty target Pull was about 59.8 seconds after the target lease began, shorter than the 60-second lease; it does not independently establish post-expiry non-redelivery for that sample.'
+    timing: 'Observed first-failure to target POST: 5.058, 5.130, 5.204 seconds; clean successive failing source callbacks roughly 1.0–1.13s apart. Observation loops ran 95s (lean) and 65s (fresh) after setup; do not use exact times or interpret these as retry scheduling, application limits or an approved shared watchdog.'
+  - id: PUSH-DLQ-MESSAGE
+    input: 'Same two-topic HTTP 500 fixture, inspect delivered destination envelope and native message.'
+    independent: 'Original bytes and both attributes were kept. Forward has a new message ID and a new publish time. Added CloudPubSubDeadLetterSourceSubscription (bare source subscription ID), CloudPubSubDeadLetterSourceSubscriptionProject (bare project ID), CloudPubSubDeadLetterSourceDeliveryCount (string 5), CloudPubSubDeadLetterSourceTopicPublishTime (original source message time). Destination push and Pull agree on forward message ID, bytes and attributes.'
+    complete_repeats: 3
+    disposition: shared
+  - id: PUSH-SELF-RUNTIME
+    input: 'Existing source topic also named as own deadLetterTopic, with controlled 500 callback independently of normal forwarding.'
+    independent: 'An isolated runtime fixture (separate from ordinary forwarding) accepted and read back the self-target, then delivered five actual 500 POSTs for the unchanged original ID and attributes, spanning 4.24s. No wrapped self-forward before native control failed. The Pull sentinel was created in the isolated fixture project, but the final probe addressed a different project and timed out. The correct sentinel was never queried, so no terminal/cycle claim.'
+    positive_runtime_samples: 1
+    complete_repeats: 0
+    disposition: unobserved
+  - id: PUSH-TARGET-MISSING-RUNTIME
+    input: 'Pinned topic initially exists, source is created with DLQ target; delete target before publish; allow bounded 500 retries, then recreate and add a consumer.'
+    independent: 'Native Get independently confirmed target deletion before source publish. One trace captured five original 500 POSTs, then two further POSTs of the same ID with added DLQ attributes and counts 5 and 6 while the target remained absent. This diverges from the approved no-re-POST while forward-pending design. The late target operations used a different synthetic project and are excluded; retention, replay after genuine recreation and terminal disposition remain unknown. Rejection when absent at create is separate.'
+    positive_runtime_samples: 1
+    complete_repeats: 0
+    disposition: candidate-only
+  - id: PUSH-TARGET-ZERO-CONSUMERS
+    input: 'Target exists but has no consumer before terminal forwarding; attempt to observe with a newly created consumer.'
+    independent: 'One run configured an existing target with zero consumers and observed five source 500 callbacks. Native final readiness failed and the attempted late-consumer setup addressed a different synthetic project, so no disposition is established.'
+    complete_repeats: 0
+    disposition: unobserved
+  - id: PUSH-WRAPPING-SIZE
+    input: 'Small normal synthetic message (14 decoded data bytes plus two attributes); no boundary-sized probe.'
+    independent: 'Observed data unchanged plus the forwarding attributes above. Maximum source/forward body or response/header size, capacity behavior, and oversize wrapping are not established.'
+    complete_repeats: 0
+    disposition: unobserved
+  - id: PUSH-CROSS-CYCLE
+    input: 'Two topics with reciprocal dead-letter targets and only owned 500 callbacks.'
+    independent: 'Reciprocal policies were created/read back. One bounded run observed five A POSTs of the original ID and three actual B POSTs of a new ID carrying A provenance. No return hop or finite terminal policy was independently verified; native readiness failed at end.'
+    complete_repeats: 0
+    disposition: unobserved
+  - id: PUSH-INTEGRATED-LEGACY
+    input: 'LW-LEGACY-TO-DLQ with separate success and failure subscriptions; one publish, no source Pull before forwarding observation, and a separate native destination observer.'
+    independent: 'In all three matching completed trials: one wrapped success POST returned 204 without another callback during the roughly 85-second observation; five original source POSTs returned 500, followed by a distinct correlated target POST returning 204. A native observer received the same forwarded ID, data and attributes, acknowledged its lease, then returned empty on immediate Pull 65.112s, 65.444s and 65.161s after lease receipt, respectively. The failure-source final Pull was empty, with healthy independent native readiness before and after the final pulls.'
+    complete_repeats: 3
+    disposition: shared
+    note: 'Two original slots and one independently reviewed, user-authorized replacement. The original third slot stopped before measurement and is excluded. Earlier differently structured runs are excluded. No precise retry timing, permanent non-redelivery, or internal settlement claim.'

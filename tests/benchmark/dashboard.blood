@@ -1,0 +1,219 @@
+namespace bloopsub.tests.benchmark
+
+priv const PAGE: str = "docs/feature-benchmark.md"
+priv const TRIALS: str = "research/benchmarks"
+priv const HEADING: str = "## Dashboard\n"
+
+/// `ID|suite|key|label|note`. A `-` suite has no measurement and gives the reason as its note.
+priv const FEATURES: str = """
+    SCH-01|ADVANCED|commit_ns|CommitSchema p50 ms|
+    SCH-02|ADVANCED|create_ns|CreateSchema p50 ms|
+    SCH-03|ADVANCED|delete_ns|DeleteSchema p50 ms|
+    SCH-04|ADVANCED|delete_revision_ns|DeleteSchemaRevision p50 ms|
+    SCH-05|ADVANCED|get_ns|GetSchema p50 ms|
+    SCH-06|ADVANCED|list_ns|ListSchemas p50 ms (50 schemas)|
+    SCH-07|ADVANCED|revisions_ns|ListSchemaRevisions p50 ms|
+    SCH-08|ADVANCED|rollback_ns|RollbackSchema p50 ms|
+    SCH-09|ADVANCED|validate_ns|ValidateSchema p50 ms|
+    SCH-10|ADVANCED|validate_message_ns|ValidateMessage p50 ms|
+    SNAP-01|REPLAY|create_ns|CreateSnapshot p50 ms|
+    SNAP-02|REPLAY|delete_ns|DeleteSnapshot p50 ms|
+    SNAP-03|REPLAY|get_ns|GetSnapshot p50 ms|
+    IAM-01|ADVANCED|snapshot_GetIamPolicy_ns|INVALID_ARGUMENT rejection p50 ms|
+    SNAP-04|REPLAY|list_ns|ListSnapshots p50 ms (50 snapshots)|
+    SNAP-05|REPLAY|update_rejected_ns|UNIMPLEMENTED rejection p50 ms|
+    IAM-02|ADVANCED|snapshot_SetIamPolicy_ns|INVALID_ARGUMENT rejection p50 ms|
+    IAM-03|ADVANCED|snapshot_TestIamPermissions_ns|INVALID_ARGUMENT rejection p50 ms|
+    ACK-01|DELIVERY|ack_ns|Acknowledge p50 ms|
+    SUB-01|META|create_sub_ns|CreateSubscription p50 ms|
+    SUB-02|META|delete_sub_ns|DeleteSubscription p50 ms|
+    DET-01|ADVANCED|detach_rejected_ns|UNIMPLEMENTED rejection p50 ms|
+    SUB-03|META|get_sub_ns|GetSubscription p50 ms|
+    IAM-04|ADVANCED|subscription_GetIamPolicy_ns|UNIMPLEMENTED rejection p50 ms|
+    SUB-04|META|list_subs_ns|ListSubscriptions p50 ms|
+    ACK-02|DELIVERY|modack_ns|ModifyAckDeadline p50 ms|
+    PUSH-01|PUSH|modify_ns|ModifyPushConfig median ms|
+    SUB-05|META|update_sub_ns|UpdateSubscription p50 ms|
+    PULL-01|DELIVERY|pull_ns|Pull p50 ms|
+    SEEK-01|REPLAY|snapshot_replay_rate|Snapshot seek + replay msg/s|
+    IAM-05|ADVANCED|subscription_SetIamPolicy_ns|UNIMPLEMENTED rejection p50 ms|
+    IAM-06|ADVANCED|subscription_TestIamPermissions_ns|UNIMPLEMENTED rejection p50 ms|
+    TOP-01|META|create_topic_ns|CreateTopic p50 ms|
+    TOP-02|META|delete_topic_ns|DeleteTopic p50 ms|
+    TOP-03|META|get_topic_ns|GetTopic p50 ms|
+    IAM-07|ADVANCED|topic_GetIamPolicy_ns|UNIMPLEMENTED rejection p50 ms|
+    TOP-04|META|list_topics_ns|ListTopics p50 ms|
+    TOP-05|META|update_topic_ns|UpdateTopic p50 ms|
+    PUB-01|FINITE|publish_rate|Publish msg/s (1 KiB)|
+    IAM-08|ADVANCED|topic_SetIamPolicy_ns|UNIMPLEMENTED rejection p50 ms|
+    IAM-09|ADVANCED|topic_TestIamPermissions_ns|UNIMPLEMENTED rejection p50 ms|
+    SNAP-06|REPLAY|topic_list_ns|ListTopicSnapshots p50 ms (50 snapshots)|
+    TOP-06|META|list_topic_subs_ns|ListTopicSubscriptions p50 ms|
+    STR|DELIVERY|stream_rate|Finite StreamingPull+inline ACK msg/s|
+    CLI|STARTUP|ready_ns|First successful ListTopics median ms|30 starts each
+    NET|NET|grpc_p50_ns|gRPC ListTopics p50 ms|
+    NET|NET|grpc_p95_ns|gRPC ListTopics p95 ms|
+    NET|NET|grpc_p99_ns|gRPC ListTopics p99 ms|
+    NET|NET|rest_p50_ns|REST ListTopics p50 ms|
+    NET|NET|rest_p95_ns|REST ListTopics p95 ms|
+    NET|NET|rest_p99_ns|REST ListTopics p99 ms|
+    META|META|update_topic_ns|UpdateTopic retention mask p50 ms|
+    BATCH|FINITE|trip_rate|Batched publish, pull and ack msg/s|
+    LEASE|DELIVERY|recovery_p50_ns|Nack and redeliver cycle p50 ms|
+    LEASE|DELIVERY|recovery_p99_ns|Nack and redeliver cycle p99 ms|
+    FIL|POLICIES|filter_rate|Matched+filtered msg/s (50% match, 1 KiB)|
+    ORD|POLICIES|ordering_rate|Ordered Pull+ACK msg/s (10 keys, 1 KiB)|
+    EOD|ADVANCED|exactly_once_rate|Exactly-once pull + ACK msg/s|
+    PUSH|PUSH|wrapped_ns|Wrapped callback median ms|
+    PUSH|PUSH|retry_1_ns_raw|Gap before first retry ms|
+    UNWRAP|PUSH|unwrapped_ns|Raw callback with metadata median ms|
+    OIDC|PUSH|oidc_config_ns|Callback median ms with OIDC configured|no token sent
+    DLQ|PUSH|forwarded_ns|Forwarded delivery median ms after 5 failures|5 attempts on both
+    RETRY|POLICIES|retry_0s_attempt_3_ms_raw|Third attempt wait ms, 0s/0s|Java adds a floor
+    RETRY|POLICIES|retry_1s_attempt_3_ms_raw|Third attempt wait ms, 1s/4s|Java adds a floor
+    HISTORY|REPLAY|backfill_rate|Backfilled create + drain msg/s|
+    EXP|ADVANCED|expiry_rejected_ns|INVALID_ARGUMENT rejection p50 ms|
+    SEEK|REPLAY|time_replay_rate|Time seek + replay msg/s|
+    AVRO|ADVANCED|json_validate_rate|Validated JSON publish msg/s|
+    AVRO|ADVANCED|binary_validate_rate|Validated binary publish msg/s|
+    PROTO|ADVANCED|proto_rejected_ns|UNIMPLEMENTED rejection p50 ms|
+    BQ|ADVANCED|bigquery_ns|Configured create p50 ms|
+    GCS|ADVANCED|storage_ns|Configured create p50 ms|
+    BT|-|-|Configured create|Comparison unavailable: Java 0.8.38 lacks `bigtable_config`
+    SMT|ADVANCED|transform_ns|Configured create p50 ms|
+    ING|ADVANCED|ingestion_ns|Configured create p50 ms|
+    PROTECT|ADVANCED|protect_ns|Configured create p50 ms|
+    LINK|ADVANCED|link_ns|Configured create p50 ms|
+    DISK|-|-|Surviving resources|Neither server persists resources
+    OPS|-|-|Managed service only|Cloud-only
+    LIMIT|PROCESS|peak_kib|Peak RSS MiB under load|
+    """
+
+priv const PROFILES: str = """
+    FINITE|FINITE|publish_rate|Publish msg/s|
+    FINITE|FINITE|trip_rate|Round trip msg/s|
+    FINITE|FINITE|delivery_p50_ns|Publish to receipt p50 ms|
+    FINITE|FINITE|delivery_p95_ns|Publish to receipt p95 ms|
+    FINITE|FINITE|delivery_p99_ns|Publish to receipt p99 ms|
+    SUSTAINED|SUSTAINED|settled_rate|Settled msg/s|
+    SIZE|SIZE|b128_kib_rate|128 B round trip KiB/s|
+    SIZE|SIZE|mib1_kib_rate|1 MiB round trip KiB/s|
+    SIZE|SIZE|mib9_kib_rate|9 MiB round trip KiB/s|
+    SIZE|SIZE|max_kib_rate|11,000,000 encoded bytes round trip KiB/s|
+    CONCURRENCY|CONCURRENCY|clients_1_rate|1 client msg/s|
+    CONCURRENCY|CONCURRENCY|clients_10_rate|10 clients msg/s|
+    CONCURRENCY|CONCURRENCY|clients_100_rate|100 clients msg/s|
+    STARTUP|STARTUP|ready_ns|First successful ListTopics median ms|
+    STARTUP|STARTUP|http_ready_ns|First HTTP 200 median ms|GET /v1/projects/demo/topics
+    PROCESS|PROCESS|idle_kib|Idle RSS MiB|
+    PROCESS|PROCESS|idle_cpu_permille|Idle CPU % of one core|
+    PROCESS|PROCESS|wrapper_kib_raw|gcloud wrapper RSS MiB|excluded from Java
+    PROCESS|PROCESS|peak_kib|Peak RSS MiB|
+    PROCESS|PROCESS|load_cpu_permille|CPU under load % of one core|
+    PROCESS|PROCESS|recovered_kib|Recovered RSS MiB|
+    PROCESS|PROCESS|artifact_kib|Binary or jar MiB|jar excludes the JVM
+    """
+
+priv struct Evidence {
+    manifest: Manifest
+    comparison: Map<str, Comparison>
+}
+
+priv fn fixed(x: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let size = if x < 0.0 { -x } else { x }
+    let n = (size * scale.to_f64() + 0.5).to_u64()
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { return "$sign$n" }
+    let frac = "${n % scale + scale}"
+    "$sign${n / scale}.${frac[1..]}"
+}
+
+priv fn shown(key: str, v: f64) -> str {
+    let k = key.strip_suffix("_raw") ?? key.clone()
+    if k.ends_with("_ns") { fixed(v / 1_000_000.0, 3) }
+    else if k.ends_with("_kib") { fixed(v / 1024.0, 1) }
+    else if k.ends_with("_permille") { fixed(v / 10.0, 1) }
+    else { fixed(v, 0) }
+}
+
+priv fn table(rows: str, all: Map<str, Evidence>) -> str {
+    let out = "| ID | Metric | Java | Blood | Improvement | Status / evidence |\n|---|---|---:|---:|---:|---|\n"
+    for line in rows.lines() {
+        let f = line.split("|")
+        if f.len() != 5 { continue }
+        let lead = "| ${f[0]} | ${f[3]} |"
+        let note = if f[4].is_empty() { "" } else { " · ${f[4]}" }
+        if f[1] == "-" {
+            out.push("$lead — | — | — | ${f[4]} |\n")
+            continue
+        }
+        let dir = "$TRIALS/${f[1]}"
+        let .Some(e) = all.lookup(f[1]) else {
+            out.push("$lead — | — | — | Not measured |\n")
+            continue
+        }
+        if !e.manifest.failures.is_empty() {
+            out.push("$lead — | — | — | Failed: ${e.manifest.failures[0]} (${e.manifest.failures.len()}) · [Manifest]($dir/manifest.json) |\n")
+            continue
+        }
+        let .Some(c) = e.comparison.lookup(f[2]) else {
+            out.push("$lead — | — | — | Missing `${f[2]}` |\n")
+            continue
+        }
+        let gain = if c.improvement is .Some(g) { "${fixed(g, 1)}%" } else { "—" }
+        out.push("$lead ${shown(f[2], c.java)} | ${shown(f[2], c.blood)} | $gain | [Trials]($dir/comparison.json)$note |\n")
+    }
+    out
+}
+
+priv fn load_evidence() -> Map<str, Evidence> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all: Map<str, Evidence> = Map.new()
+    for s in SUITES {
+        let id = std.text.ascii_upper_str(s)
+        let dir = "$EVIDENCE/$id"
+        if !std.sys.Fs.exists("$dir/manifest.json")? { continue }
+        all.insert(id, Evidence {
+            manifest: std.json.decode<Manifest>(std.sys.Fs.read_text("$dir/manifest.json")?)?,
+            comparison: std.json.decode<Map<str, Comparison>>(std.sys.Fs.read_text("$dir/comparison.json")?)?,
+        })
+    }
+    all
+}
+
+priv fn dashboard(all: Map<str, Evidence>) -> str {
+    let out = "$HEADING\n### Features\n\n${table(FEATURES, all)}"
+    let sections: Vec<(str, str)> = [("Finite", "FINITE"), ("Sustained", "SUSTAINED"), ("Size", "SIZE"), ("Concurrency", "CONCURRENCY"), ("Startup", "STARTUP"), ("Process", "PROCESS")]
+    for (title, id) in sections {
+        let rows: Vec<str> = []
+        for line in PROFILES.lines() {
+            if line.starts_with("$id|") { rows.push(line.clone()) }
+        }
+        out.push("\n### $title\n\n${table(std.text.join(rows, "\n"), all)}")
+    }
+    out.push("\n### Runs\n")
+    let env = ""
+    for id in all.keys_view() {
+        if all.lookup(id) is .Some(e) {
+            let m = e.manifest
+            let dir = "$TRIALS/$id"
+            let here = "Recorded ${m.recorded} on ${m.host}; ${m.versions}; binary `${m.binary_sha256}`."
+            if here != env {
+                out.push("\n$here\n\n")
+                env = here
+            }
+            out.push("- **$id** ([manifest]($dir/manifest.json), [Java]($dir/java.json), [Blood]($dir/blood.json)). ${m.workload.replace("*", "\\*")}\n")
+        }
+    }
+    out
+}
+
+priv fn with_dashboard(page: str, body: str) -> str fails { Invalid } {
+    let at = page.find(HEADING) catch { NotFound { .. } => fail Invalid { reason: "$PAGE has no dashboard heading" } }
+    "${page[..at]}$body"
+}
+
+priv fn refresh() needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.write_text(PAGE, with_dashboard(std.sys.Fs.read_text(PAGE)?, dashboard(load_evidence()?))?)?
+}

@@ -1,0 +1,201 @@
+namespace bloopsub.broker
+
+priv const S_TOPIC: str = "projects/demo-stream/topics/events"
+priv const S_SUB_A: str = "projects/demo-stream/subscriptions/alpha"
+priv const S_SUB_B: str = "projects/demo-stream/subscriptions/beta"
+
+priv fn stream_setup(mut b: Broker, subs: [str]) fails { bloopsub.api.wire.Status } {
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: S_TOPIC })?
+    for sub in subs {
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: sub.clone(), topic: S_TOPIC })?
+    }
+}
+
+priv fn stream_publish(mut b: Broker, text: str) -> str needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(text) }
+    b.publish(google.pubsub.v1.PublishRequest { topic: S_TOPIC, messages: [msg] })?.message_ids[0].clone()
+}
+
+test "broker stream count limit caps at 1000 and lower client limit" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let msgs: Vec<google.pubsub.v1.PubsubMessage> = []
+        for _ in 0..1000 { msgs.push(google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("x") }) }
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: S_TOPIC, messages: msgs })?
+        for _ in 0..5 { let _ = stream_publish(mut b, "extra")? }
+        let def = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: S_SUB_A, stream_ack_deadline_seconds: 10, max_outstanding_messages: -5,
+        })?
+        let first = b.next_stream(def)? ?? fail NotFound {}
+        assert first.received_messages.len() == MAX_STREAM_OUTSTANDING
+        assert b.next_stream(def)?.is_none()
+        // Returning one lease restores one slot of stream credit.
+        let one = first.received_messages[0].ack_id.clone()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: S_SUB_A, ack_ids: [one] })?
+        let next = b.next_stream(def)? ?? fail NotFound {}
+        assert next.received_messages.len() == 1
+        assert b.next_stream(def)?.is_none()
+        b.close_waiter(def)
+        // Lower positive client count limit caps delivery at 2.
+        let capped = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: S_SUB_A, stream_ack_deadline_seconds: 10, max_outstanding_messages: 2,
+        })?
+        let two = b.next_stream(capped)? ?? fail NotFound {}
+        assert two.received_messages.len() == 2
+        assert b.next_stream(capped)?.is_none()
+        b.close_waiter(capped)
+    }
+}
+
+test "broker stream byte credit allows singleton" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let big = Vec.filled<u8>(100, 0x61)
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: S_TOPIC,
+            messages: [
+                google.pubsub.v1.PubsubMessage { data: big.clone() },
+                google.pubsub.v1.PubsubMessage { data: big },
+            ],
+        })?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: S_SUB_A, stream_ack_deadline_seconds: 10, max_outstanding_bytes: 10,
+        })?
+        let first = b.next_stream(sid)? ?? fail NotFound {}
+        assert first.received_messages.len() == 1
+        // Second message is blocked while the singleton lease consumes byte credit.
+        assert b.next_stream(sid)?.is_none()
+        // Cross-RPC Acknowledge returns credit to the owning stream.
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest {
+            subscription: S_SUB_A, ack_ids: [first.received_messages[0].ack_id.clone()],
+        })?
+        let second = b.next_stream(sid)? ?? fail NotFound {}
+        assert second.received_messages.len() == 1
+        b.close_waiter(sid)
+    }
+}
+
+test "broker stream control rejects init fields and validates atomically" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A, S_SUB_B])?
+        let _ = stream_publish(mut b, "atom")?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        let local = (b.next_stream(sid)? ?? fail NotFound {}).received_messages[0].ack_id.clone()
+        let foreign = lease_pull(mut b, S_SUB_B, 1)?[0].ack_id.clone()
+        let bad_frames: Vec<google.pubsub.v1.StreamingPullRequest> = [
+            google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A },
+            google.pubsub.v1.StreamingPullRequest { max_outstanding_messages: 1 },
+            google.pubsub.v1.StreamingPullRequest { max_outstanding_bytes: 1 },
+            google.pubsub.v1.StreamingPullRequest { protocol_version: 1 },
+            google.pubsub.v1.StreamingPullRequest { stream_ack_deadline_seconds: 9 },
+            google.pubsub.v1.StreamingPullRequest { stream_ack_deadline_seconds: 601 },
+            google.pubsub.v1.StreamingPullRequest { modify_deadline_ack_ids: [local.clone()] },
+            google.pubsub.v1.StreamingPullRequest { modify_deadline_ack_ids: [local.clone()], modify_deadline_seconds: [601] },
+            google.pubsub.v1.StreamingPullRequest { ack_ids: [local.clone(), foreign] },
+        ]
+        for frame in bad_frames {
+            let r = try b.stream_control(sid, frame)
+            if r is .Err(e) { assert e.code == .InvalidArgument } else { assert false }
+        }
+        // Both live leases must remain intact.
+        assert lease_pull(mut b, S_SUB_A, 1)?.is_empty()
+        assert lease_pull(mut b, S_SUB_B, 1)?.is_empty()
+        b.close_waiter(sid)
+    }
+}
+
+test "broker stream deadline update affects only future leases" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let id1 = stream_publish(mut b, "first")?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        let first = (b.next_stream(sid)? ?? fail NotFound {}).received_messages[0].clone()
+        assert (first.message ?? fail NotFound {}).message_id == id1
+        b.stream_control(sid, google.pubsub.v1.StreamingPullRequest { stream_ack_deadline_seconds: 60 })?
+        let id2 = stream_publish(mut b, "second")?
+        let second = (b.next_stream(sid)? ?? fail NotFound {}).received_messages[0].clone()
+        assert (second.message ?? fail NotFound {}).message_id == id2
+        std.sys.Clock.Test.advance(std.time.nanos(11_000_000_000))
+        // First lease expires at 10 s; second lease stays live until 60 s.
+        assert b.expire(std.sys.Clock.now()) == 1
+        let redeliv = (b.next_stream(sid)? ?? fail NotFound {}).received_messages[0].clone()
+        assert (redeliv.message ?? fail NotFound {}).message_id == id1
+        b.close_waiter(sid)
+    }
+}
+
+test "broker stream close keeps live leases and frees budget" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let _ = stream_publish(mut b, "one")?
+        let base = b.used
+        let s1 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == base
+        let d1 = (b.next_stream(s1)? ?? fail NotFound {}).received_messages
+        let s2 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == base + STREAM_STATE_BYTES
+        let _ = stream_publish(mut b, "two")?
+        let with_two = b.used
+        let d2 = (b.next_stream(s2)? ?? fail NotFound {}).received_messages
+        assert d1.len() + d2.len() == 2
+        b.close_waiter(s1)
+        b.close_waiter(s2)
+        assert b.used == with_two - STREAM_STATE_BYTES
+        assert b.waiter_count() == 0
+        // Committed deliveries remain leased until ACK or expiry.
+        assert lease_pull(mut b, S_SUB_A, 2)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(11_000_000_000))
+        assert b.expire(std.sys.Clock.now()) == 2
+        assert lease_pull(mut b, S_SUB_A, 2)?.len() == 2
+    }
+}
+
+test "broker stream ack wins over overlapping modify" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let _ = stream_publish(mut b, "overlap")?
+        let sid = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        let ack = (b.next_stream(sid)? ?? fail NotFound {}).received_messages[0].ack_id.clone()
+        b.stream_control(sid, google.pubsub.v1.StreamingPullRequest {
+            ack_ids: [ack.clone()],
+            modify_deadline_ack_ids: [ack],
+            modify_deadline_seconds: [0],
+        })?
+        assert b.next_stream(sid)?.is_none()
+        assert lease_pull(mut b, S_SUB_A, 1)?.is_empty()
+        b.close_waiter(sid)
+    }
+}
+
+test "broker stream state budget tracks per generation without overcharge" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        stream_setup(mut b, [S_SUB_A])?
+        let base = b.used
+        let s1 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == base
+        let s2 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == base + STREAM_STATE_BYTES
+        // Closing the first stream leaves one surviving stream: rotation must not double-charge.
+        b.close_waiter(s1)
+        assert b.used == base
+        let s3 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == base + STREAM_STATE_BYTES
+        // Delete + recreate while gen-1 streams are still open: gen-2's first stream is free.
+        b.delete_subscription(S_SUB_A)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: S_SUB_A, topic: S_TOPIC })?
+        let after_recreate = b.used
+        let gen2 = b.open_stream(google.pubsub.v1.StreamingPullRequest { subscription: S_SUB_A, stream_ack_deadline_seconds: 10 })?
+        assert b.used == after_recreate
+        b.close_waiter(s2)
+        b.close_waiter(s3)
+        b.close_waiter(gen2)
+        assert b.used == base
+    }
+}

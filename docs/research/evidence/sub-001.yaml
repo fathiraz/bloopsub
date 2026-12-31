@@ -1,0 +1,37 @@
+id: SUB-001
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Same loopback container, synthetic fixtures, and client as topic-002.yaml. P is the topic project; P-other is a second fresh project.
+observations:
+  create_and_defaults:
+    request: >-
+      With a valid subscription name, create against a missing topic and then against P/topics/alpha with optional fields omitted.
+      Create another with a 25-second ack deadline and labels {original: 'yes'}. Repeat the first create; try the bare name 'bad'.
+    result: Missing topic NOT_FOUND; both positive creates OK. Default response contains push_config {}, ack_deadline_seconds 10, and message_retention_duration 604800s; expiration_policy is absent. Explicit ack deadline and labels are preserved. Duplicate ALREADY_EXISTS; malformed name INVALID_ARGUMENT.
+  explicit_empty_expiration:
+    request: Create an otherwise default subscription with expiration_policy {}.
+    result: OK; the empty policy is present in the response, unlike omission. No expiration timing was tested.
+  omitted_name:
+    request: CreateSubscription over native gRPC with topic P/topics/beta and no name. Get the returned name.
+    result: Both calls OK; generated name is fully qualified under P/subscriptions, and Get returns the topic and generated name.
+  cross_project:
+    request: Create P-other/subscriptions/attached on P/topics/alpha and list alpha's associations and P's subscriptions.
+    result: Create OK. The attachment appears in ListTopicSubscriptions(alpha) but not in ListSubscriptions(P).
+  update_masks:
+    request: Update P/subscriptions/alpha with mask ['ack_deadline_seconds'], a deadline of 40 seconds, a different unmasked topic, and new unmasked labels. Try masks ['labels'], absent, empty, ['unknown_field'], ['topic'], and ['ack_deadline_seconds', 'unknown_field'] (55 seconds). Get the resource after the mixed-mask attempt.
+    result: Only the ack-deadline update returned OK. It set 40 seconds and left topic, labels, and defaults unchanged. The other masks returned INVALID_ARGUMENT; the mixed-mask attempt left the deadline at 40 seconds.
+  pagination:
+    request: ListSubscriptions(P) and ListTopicSubscriptions(alpha) with page_size=1, then request the next page. Try raw token '!invalid!' and try replaying each token in another project or topic.
+    result: First pages contained one item and a token; second pages contained a distinct item. The malformed token returned OK with the same first page for both methods. Subscription token replay in P-other returned OK with an empty page; association token replay on beta returned OK with beta's own subscription, not alpha's subscriptions.
+  delete:
+    request: Delete P/subscriptions/beta; Get it; repeat delete; list P and alpha associations. Also delete alpha and inspect a surviving subscription, as in TOPIC-002.
+    result: First delete OK, then Get and repeat delete NOT_FOUND. Neither list includes the deleted subscription. Topic deletion leaves the surviving subscription with topic '_deleted-topic_'.
+normalization: Compare codes, field presence and values, and project/association membership; normalize generated project suffixes and subscription IDs. Tokens are compared only by their observed effect.
+confidence: High for the exact requests above. Raw logs and the exploratory client remain outside the repository.
+unknowns: Other mask paths, ack-deadline range and zero behavior, complete traversal of the subscription and association lists, and cross-kind token replay.

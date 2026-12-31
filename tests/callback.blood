@@ -1,0 +1,101 @@
+namespace bloopsub.tests.callback
+
+/// Each callback writes one complete record after the HTTP response is sent.
+@derive(std.Json)
+pub struct Receipt {
+    pub path: str
+    pub status: u16
+    pub when_ns: u64
+    pub headers: str
+    pub body: str
+}
+
+priv fn record(fd: std.os.Fd, log: std.os.Fd) -> Option<u64> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    loop {
+        if std.sys.Net.recv_upto(fd, mut rx, 16_384)? == 0 { return .None }
+        match http.next_head(rx, mut scan, http.ConnLimits { max_body: 65536 }) {
+            .More => continue,
+            .Refused { .. } => return .None,
+            .Whole { head, end } => {
+                if head.method != .Post || head.content_length > 65536 || head.chunked { return .None }
+                if rx.len() < end + head.content_length { continue }
+                let path = http.target(rx, head)
+                let status: u16 = if path.ends_with("/retry500") { 500 } else if path.ends_with("/redirect") { 302 }
+                    else if path.ends_with("/bad400") { 400 } else if path.ends_with("/ok200") { 200 }
+                    else if path.ends_with("/ok201") { 201 } else if path.ends_with("/ok202") { 202 }
+                    else if path.ends_with("/ok203") { 203 } else { 204 }
+                let location = if status == 302 { "Location: /redirected\r\n" } else { "" }
+                let headers = std.text.from_utf8_slice(rx.view_of()[0..end]) ?? return .None
+                let body = std.text.from_utf8_slice(rx.view_of()[end..end + head.content_length]) ?? return .None
+                let now = std.sys.Clock.now()
+                let receipt = Receipt { path, status, when_ns: now, headers, body }
+                if receipt.path.ends_with("/slow") {
+                    std.sys.Fs.write_all(log, std.bytes.of_str("${std.json.encode(receipt)}\n"))?
+                    return .Some(now + 5_000_000_000)
+                }
+                let response = "${http.status_line(status)}${location}Connection: close\r\nContent-Length: 0\r\n\r\n"
+                std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+                std.sys.Fs.write_all(log, std.bytes.of_str("${std.json.encode(receipt)}\n"))?
+                return .None
+            },
+        }
+    }
+}
+
+priv fn drain_slow(mut held: Vec<(i32, u64)>, now: u64) needs { std.sys.Net } {
+    let keep: Vec<(i32, u64)> = []
+    for (raw, due) in held {
+        if now >= due {
+            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+        } else {
+            keep.push((raw, due))
+        }
+    }
+    held = move keep
+}
+
+priv fn serve(path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open(path, .Append)?
+    defer { std.sys.Fs.close(move log) ?? () }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), 0), std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(listener)
+    let raw_listener = std.os.into_raw(move listener)
+    defer { std.sys.Net.close(std.os.from_raw(raw_listener)) ?? () }
+    let port = port?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, raw_listener, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let held: Vec<(i32, u64)> = []
+    defer { drain_slow(mut held, std.u64.MAX) }
+    let events = Vec.with_capacity(4)
+    std.sys.Stdio.eprintln("http://127.0.0.1:$port")
+    loop {
+        let timeout: Option<u64> = if held.is_empty() { .None } else { .Some(50_000_000) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, timeout)?
+        drain_slow(mut held, std.sys.Clock.now())
+        if events.is_empty() { continue }
+        let server = std.os.from_raw(raw_listener)
+        let accepted = try std.sys.Net.accept(server)
+        let _ = std.os.into_raw(move server)
+        let .Ok(fd) = accepted else { continue }
+        if (try record(fd, log)) is .Ok(.Some(due)) {
+            held.push((std.os.into_raw(move fd), due))
+        } else {
+            std.sys.Net.close(move fd) ?? ()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.arg(0) ?? ""
+        if !path.starts_with("/") {
+            std.sys.Stdio.eprintln("usage: callback /absolute/path/to/receipts.jsonl")
+            return 2
+        }
+        serve(path) ?? return 1
+        0
+    }
+}

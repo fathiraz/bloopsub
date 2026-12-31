@@ -1,0 +1,34 @@
+namespace bloopsub.tests.local
+
+test "local callback refuses redirects and times out a slow peer without blocking the listener" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if bloopsub.tests.compat.live_target()? is .Some(addr) {
+            let base = bloopsub.tests.compat.callback_url()?
+            for route in ["redirect","slow"] {
+                let path = "/local-${std.sys.Clock.now()}"
+                let project = "projects$path"
+                let topic = "$project/topics/source"
+                let sub = "$project/subscriptions/listener"
+                assert bloopsub.tests.compat.rest(addr, .Put, topic, "{}")?.status == 200
+                let body = "{'topic':'$topic','pushConfig':{'pushEndpoint':'$base$path/$route'}}"
+                assert bloopsub.tests.compat.rest(addr, .Put, sub, body)?.status == 200
+                assert bloopsub.tests.compat.rest(addr, .Post, "$topic:publish", "{'messages':[{'data':'YQ=='}]}")?.status == 200
+                if route == "slow" {
+                    bloopsub.tests.compat.await_receipts(path, 1, 500)?
+                    assert bloopsub.tests.compat.receipts(path)?.len() == 1
+                    let before = std.sys.Clock.now()
+                    assert bloopsub.tests.compat.rest(addr, .Get, sub, "")?.status == 200
+                    assert std.sys.Clock.now() - before < 1_000_000_000
+                }
+                bloopsub.tests.compat.await_receipts(path, 2, 9000)?
+                assert bloopsub.tests.compat.rest(addr, .Delete, sub, "")?.status == 200
+                let records = bloopsub.tests.compat.receipts(path)?
+                assert records.len() == 2
+                for record in records { assert record.path == "$path/$route" }
+                let gap = records[1].when_ns - records[0].when_ns
+                if route == "slow" { assert gap >= 2_800_000_000 && gap <= 4_500_000_000 }
+                else { assert records[0].status == 302 && gap >= 900_000_000 }
+            }
+        }
+    }
+}

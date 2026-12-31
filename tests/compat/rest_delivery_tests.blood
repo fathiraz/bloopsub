@@ -1,0 +1,42 @@
+namespace bloopsub.tests.compat
+
+priv fn extract_json_field(text: str, key: str) -> str fails { NotFound } {
+    let needle = "\"$key\": \""
+    let start = text.find(needle)? + needle.len()
+    let end = text.find_from("\"", start)?
+    text[start..end].clone()
+}
+
+test "compat rest cross transport lease" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/alpha"
+            let sub = "$project/subscriptions/alpha"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let id = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("lease") }])?[0]
+            let r1 = rest(addr, .Post, "$sub:pull", "{\"maxMessages\":1,\"returnImmediately\":true}")?
+            assert r1.status == 200
+            let body1 = text_of(r1)
+            let first = extract_json_field(body1, "ackId")?
+            assert extract_json_field(body1, "messageId")? == id
+            assert extract_json_field(body1, "data")? == "bGVhc2U="
+            assert !extract_json_field(body1, "publishTime")?.is_empty()
+            let nack = rest(addr, .Post, "$sub:modifyAckDeadline", "{\"ackIds\":[\"$first\"],\"ackDeadlineSeconds\":0}")?
+            assert nack.status == 200 && text_of(nack) == "{\n}\n"
+            let r2 = rest(addr, .Post, "$sub:pull", "{\"max_messages\":1,\"return_immediately\":true}")?
+            assert r2.status == 200
+            let body2 = text_of(r2)
+            let second = extract_json_field(body2, "ackId")?
+            assert second != first && extract_json_field(body2, "messageId")? == id
+            let ack = rest(addr, .Post, "$sub:acknowledge", "{\"ack_ids\":[\"$second\"]}")?
+            assert ack.status == 200 && text_of(ack) == "{\n}\n"
+            // A no-op ACK would leave a live lease; this native nack would make it pullable.
+            assert del_modack(mut ch, sub, [second], 0).is_none()
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+        }
+    }
+}

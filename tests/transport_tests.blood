@@ -1,0 +1,79 @@
+namespace bloopsub.tests.transport
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bloopsub.server.LOOPBACK), port)
+}
+
+priv const TOPIC: str = "projects/demo-srv/topics/events"
+priv const SUB: str = "projects/demo-srv/subscriptions/reader"
+
+test "server slow reader does not block siblings" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bloopsub.server.bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let ok = std.sync.Atomic.new<bool>(false)
+        scope {
+            let task: std.tasks.Task<(), grpc.Status> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let writer = bloopsub.tests.compat.connect(loopback(port))?
+                defer grpc.Channel.close(move writer)
+                let t = google.pubsub.v1.Topic { name: TOPIC }
+                let s = google.pubsub.v1.Subscription { name: SUB, topic: TOPIC }
+                let _ = writer.unary(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, t.encode(), grpc.CallOptions.default())?
+                let _ = writer.unary(google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path, s.encode(), grpc.CallOptions.default())?
+                let reader = bloopsub.tests.compat.connect(loopback(port))?
+                defer grpc.Channel.close(move reader)
+                let (tx, rx) = reader.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default(), .Open)?
+                defer reader.release(rx)
+                let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+                reader.send(tx, req.encode())?
+                let msg = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(1_048_576, 1) }
+                let pubreq = google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] }
+                for _ in 0..4 {
+                    let _ = writer.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, pubreq.encode(), grpc.CallOptions.default())?
+                }
+                let list = google.pubsub.v1.ListTopicsRequest { project: "projects/demo-srv" }
+                let _ = writer.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, list.encode(), grpc.CallOptions.default().with_timeout_ms(1000))?
+                std.sync.Atomic.store(ok, true, std.sync.Ordering.Release)
+            }
+            defer { let _ = std.tasks.Task.join<(), grpc.Status>(move task) }
+            bloopsub.server.run(move l, stop)?
+        }
+        assert ok.load(std.sync.Ordering.Acquire)
+    }
+}
+
+test "server shutdown ends an open stream and a silent connection" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = bloopsub.server.bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let ended = std.sync.Atomic.new<bool>(false)
+        scope {
+            let task: std.tasks.Task<(), grpc.Status> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let silent = std.sys.Net.connect(loopback(port), .None) ?? fail grpc.Status.from_code(.Unavailable)
+                defer { std.sys.Net.close(move silent) ?? () }
+                std.sys.Net.send(silent, b"PRI * HTTP/2.0\r\n") ?? ()
+                let ch = bloopsub.tests.compat.connect(loopback(port))?
+                defer grpc.Channel.close(move ch)
+                let _ = ch.unary(google.pubsub.v1.PUBLISHER_CREATE_TOPIC.path, google.pubsub.v1.Topic { name: TOPIC }.encode(), grpc.CallOptions.default())?
+                let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION.path, google.pubsub.v1.Subscription { name: SUB, topic: TOPIC }.encode(), grpc.CallOptions.default())?
+                let (tx, rx) = ch.open_call(google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path, grpc.CallOptions.default().with_timeout_ms(8000), .Open)?
+                defer ch.release(rx)
+                ch.send(tx, google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }.encode())?
+                let _ = ch.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, google.pubsub.v1.ListTopicsRequest { project: "projects/demo-srv" }.encode(), grpc.CallOptions.default())?
+                let start = std.sys.Clock.now()
+                std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let _ = ch.recv(rx) ?? .None
+                let buf = std.bytes.Bytes.new()
+                let closed = (std.sys.Net.recv_upto(silent, mut buf, 16) ?? 0) == 0
+                std.sync.Atomic.store(ended, closed && std.sys.Clock.now() - start < 4_000_000_000, std.sync.Ordering.Release)
+            }
+            defer { let _ = std.tasks.Task.join<(), grpc.Status>(move task) }
+            bloopsub.server.run(move l, stop)?
+        }
+        assert ended.load(std.sync.Ordering.Acquire)
+    }
+}

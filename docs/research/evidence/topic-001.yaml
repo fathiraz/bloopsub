@@ -1,0 +1,22 @@
+id: TOPIC-001
+status: verified
+reference:
+  sdk_version: '594.0.1'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+scenario: Duplicate creation, malformed names, and cross-project topic listing.
+setup: Plaintext gRPC over loopback; use unique project names and a fresh unqualified malformed name for each repetition.
+steps:
+  - Create the same valid topic twice.
+  - Submit CreateTopic with a fresh name of the form `m0-malformed-<suffix>` without the resource path.
+  - Create a valid topic, list its project and list a second fresh project.
+expected:
+  duplicate: [OK, ALREADY_EXISTS]
+  malformed: INVALID_ARGUMENT
+  project_isolation: Created topic appears only in its owning project's list.
+normalization: Compare status codes and name membership; ignore generated project suffixes, timestamps and error text.
+negative_control:
+  endpoint: '127.0.0.1:1'
+  result: The duplicate-topic check failed at the five-second dial deadline with exit 1.
+confidence: High for these exact inputs against the pinned builds.
+unknowns: Other invalid names, pagination boundaries, topic deletion, response field parity.

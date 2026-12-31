@@ -1,0 +1,41 @@
+namespace bloopsub.server
+
+/// `127.0.0.1`.
+pub const LOOPBACK: u32 = 2130706433
+
+/// Where one request goes.
+@derive(Eq, Show)
+pub enum Target {
+    Grpc,
+    Rest,
+    Health,
+    NotFound,
+    MethodNotAllowed { allow: str },
+}
+
+/// The lowercased media type of a Content-Type value, without parameters.
+priv fn media(content_type: str) -> str {
+    let semi = content_type.find(";") ?? content_type.len()
+    std.text.ascii_lower_str(content_type[0..semi].trim())
+}
+
+/// Routes one request. `/healthz` is matched exactly (only the query is ignored). gRPC needs h2,
+/// an `application/grpc[+x]` media type and POST. REST needs HTTP/1.1 or h2, a `/v1/` path and a
+/// JSON media type or none.
+priv fn classify(h2: bool, http10: bool, method: str, raw_path: str, content_type: Option<str>) -> Target {
+    let path = raw_path[0..(raw_path.find("?") ?? raw_path.len())].clone()
+    if path == "/healthz" {
+        if method == "GET" || method == "HEAD" { return .Health }
+        return .MethodNotAllowed { allow: "GET, HEAD" }
+    }
+    let m = if content_type is .Some(ct) { media(ct) } else { "" }
+    if m == "application/grpc" || m.starts_with("application/grpc+") {
+        if !h2 { return .NotFound }
+        if method == "POST" { return .Grpc }
+        return .MethodNotAllowed { allow: "POST" }
+    }
+    if http10 || !path.starts_with("/v1/") {
+        return .NotFound
+    }
+    if content_type.is_none() || m == "application/json" { .Rest } else { .NotFound }
+}

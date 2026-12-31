@@ -1,0 +1,52 @@
+id: STR-001
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Linux arm64, 0.5 CPU and 256 MiB, host port 127.0.0.1:18085; raw generated Pub/Sub v2.7.0 clients and gRPC v1.84.0. A successful ListTopics established readiness. Projects and input are synthetic, with no credentials or nonlocal Pub/Sub targets.
+reference_command: >-
+  rtk proxy docker run --pull=never --platform linux/arm64 --rm -d -p 127.0.0.1:18085:8085 --cpus .5 --memory 256m
+  gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
+observations:
+  handshake:
+    request: Open with subscription missing, malformed, or well-formed but absent. On fresh existing subscriptions, try stream default deadline 0, 9, 10, 600 and 601 seconds with a queued message.
+    result: Missing and malformed returned INVALID_ARGUMENT; absent returned NOT_FOUND. Deadlines 10 and 600 delivered the queued message. The others returned INVALID_ARGUMENT. The SDK-shaped request with deadline 60, client ID, protocol version 1 and positive flow fields initially returned a successful response with no messages.
+  later_fields:
+    request: After receiving a live lease, send an ACK by itself or with a repeat or different subscription, stream deadline 9/20/601, later count or byte limit (+1 or -1), client ID or protocol version 1. Nack the original ID after observing the result.
+    result: Both later subscription names and stream deadlines 9/601 produced INVALID_ARGUMENT and preserved the lease. The ACK-only frame (mislabeled empty in the original driver) and the ACK with deadline 20, later flow fields, client ID or protocol version succeeded as measured by lease consumption; no terminal frame arrived during the observation window.
+  controls:
+    request: Inline valid and duplicate ACKs, a malformed ACK, a foreign ACK, and a live local ACK mixed with a malformed ID in both orders; an initial-frame ACK of a previously unary-leased message; per-ID modifications at -1/0/1/600/601 seconds; same-ID ACK and zero modification; duplicate changes [0, 30]; ACK with mismatched deadline arrays.
+    result: Valid, duplicate and initial-frame ACKs consumed the live same-subscription lease. Malformed, foreign, and mixed local/malformed ACKs returned INVALID_ARGUMENT and preserved both subscriptions' leases. Negative modification returned INVALID_ARGUMENT; zero delivered the same message with a fresh ID. Positive modifications did not terminate the stream in the observed window; acceptance of 601 did not establish the effective duration. Same-frame ACK plus zero modification consumed the lease, and duplicate changes [0, 30] produced redelivery. ACK with mismatched arrays returned INVALID_ARGUMENT but had already consumed the ACKed lease.
+  later_control_followup:
+    setup: Fresh container on 127.0.0.1:32769 using the same image and resources; successful ListTopics before three independent synthetic project trials. Each case used fresh subscriptions and a 60-second stream deadline. Half-close and drain to terminal Recv before the unary post-state checks. A preserved lease means unary Pull was empty before nacking the original current ID, then unary Pull returned the same message with a fresh ID. A consumed lease means unary Pull was empty both before and after an OK unary nack of its original ID.
+    empty_frame: A protobuf request with no set fields drained to clean EOF and preserved both the local lease and the sibling subscription's untouched lease.
+    unknown_well_formed_ack: The probe inferred only the visible subscription-prefix and decimal-suffix shape from public ACK response samples. An unissued same-subscription-shaped ID drained to clean EOF and preserved both live leases; this does not specify a public ACK format or a general valid-token grammar.
+    stale_inline: Nack and redeliver first to establish a fresh current ID for the same message. Inline ACK or deadline zero using the obsolete ID drained to clean EOF and preserved the replacement lease and the sibling subscription's lease.
+    sibling_stream_current_ack: An inline ACK on a second stream for the same subscription consumed the first stream's live lease. Both streams drained to clean EOF; the other subscription's lease was preserved.
+    foreign_current_ack: An inline ACK using only the sibling subscription's live ID, or mixing it with a live local ID in either order, returned INVALID_ARGUMENT and preserved both leases in each case.
+  credit_and_competition:
+    request: Receive one 32-byte payload; publish a second before ACK with max count 1, default limits, negative limits, or byte limit 1/33/53. Probe nack and one-second expiry. Also publish a batch of three while two streams and a unary observer compete for the same subscription.
+    result: The reference sent the second message without waiting for ACK at each tested flow setting. Count 1 did not throttle this workload. Zero and one-second modifications redelivered with fresh IDs. All three published IDs were observed without duplicates; one stream happened to receive all three in these trials, so this does not demonstrate fair distribution.
+  termination:
+    request: Explicitly cancel before handshake, idle, and while holding a lease. Half-close before sending, after handshake, with a lease, and after an inline ACK. Reopen with same/different client ID and the old lease's ID in the first-frame ACK list.
+    result: Explicit cancellation returned CANCELED. Half-close produced clean EOF in each tested case; the preceding ACK was applied before EOF. Canceling or half-closing without ACK left the existing ID live (unary Pull empty, then unary nack made the message deliverable). First-frame ACK consumed that live lease on reconnect with either client ID; no state transfer was demonstrated.
+  deletion_initial_trials:
+    request: Send a handshake without backlog, then delete and recreate the same subscription, publish to the replacement, and observe the original stream and unary Pull.
+    result: One trial returned NOT_FOUND and left the replacement available to unary Pull. Two returned one message on the original RPC and left unary Pull empty. No delivery or ACK barrier proved that the old stream had initialized before deletion; do not infer same-name adoption from these trials alone.
+  confirmation_trials:
+    request: Establish the stream by receiving and acknowledging one message before deleting/recreating the subscription. Test opening frames with protocol version 0 and 1. Repeat byte-credit tests with a sibling subscriber to measure exact serialized message weight. After an inline stream deadline update from 10 to 20 seconds, wait for a sentinel nack/redelivery before publishing a new message.
+    result: In two of three trials the established old stream received the replacement's message; the remaining trial returned NOT_FOUND and left the message for unary Pull. Protocol version 1 sent an empty response before the delivery in all three; the following delivery carried subscription properties, as did the first delivery with version 0. The reference sent both messages even when the measured byte limit was below one message, exactly one message, or between one and two. After the deadline update the older lease expired at roughly 10 seconds; the new lease did not appear in that first redelivery frame.
+    limitation: The update trial distinguishes the first redelivery, not the exact expiry time of the new lease.
+  receive_size:
+    request: Publish a single 4194304-byte payload and stream it using independent subscriptions, with default gRPC receive limits and with a 32 MiB receive limit.
+    result: Default client returned RESOURCE_EXHAUSTED. Tuned client returned the published message with full encoded response size 4194413–4194414 bytes. The subscriptions were deleted after the comparison to reclaim live leases.
+    followup: Three further trials returned RESOURCE_EXHAUSTED on the default client and delivered on the tuned client. In the refreshed shared fixture the default error also matched the pinned gRPC local receive-size parser diagnostic, not just the status; this check does not pin the serialized size or assume both subscriptions issue identical responses.
+  historical_sdk_smoke:
+    request: A single streaming subscriber used SDK v2.7.0 on numeric loopback with one message.
+    result: The callback matched ID and payload, acknowledged the delivery and exited cleanly after cancellation. This smoke does not assert that an ACK committed on the server.
+normalization: Compare canonical status, counts and ID relationships, not token values, exact timestamps, frame grouping, fair scheduling, or exact elapsed times. Pending means no terminal response within the watchdog window, not proof of an unbounded wait.

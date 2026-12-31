@@ -1,0 +1,136 @@
+namespace bloopsub.broker
+
+pub enum PullOutcome {
+    Ready(google.pubsub.v1.PullResponse)
+    Parked(u64)
+}
+
+priv struct Stored {
+    forwarded: bool = false
+    message: google.pubsub.v1.PubsubMessage
+    remaining: u64
+    bytes: u64
+    paid: u64 = 0
+}
+
+/// A parked Pull or stream, bound to the subscription generation it parked on.
+priv struct Waiter {
+    request: google.pubsub.v1.PullRequest
+    generation: u64
+}
+
+pub struct Broker {
+    pub push_allowed: bool = true
+    pub push_self: str = ""
+    priv push_ready: std.Set<str> = std.Set.new()
+    priv pushing: Map<str, u64> = Map.new()
+    priv topics: Map<str, google.pubsub.v1.Topic> = Map.new()
+    priv subs: Map<str, google.pubsub.v1.Subscription> = Map.new()
+    priv filters: Map<str, CompiledFilter> = Map.new()
+    priv queues: Map<str, std.VecDeque<u64>> = Map.new()
+    priv messages: Map<u64, Stored> = Map.new()
+    priv waiters: Map<u64, Waiter> = Map.new()
+    priv ready: std.Set<u64> = std.Set.new()
+    priv last_waiter: u64 = 0
+    priv last_message: u64 = 0
+    priv lease_seq: u64 = 0
+    priv leases: Map<u64, Lease> = Map.new()
+    priv sub_leases: Map<str, std.Set<u64>> = Map.new()
+    priv in_flight_keys: Map<str, u64> = Map.new()
+    priv held: std.VecDeque<DeadLetter> = std.VecDeque.new()
+    priv permanent_held: Vec<DeadLetter> = []
+    priv forward_left: u64 = 0
+    priv logs: Map<str, TopicLog> = Map.new()
+    priv snapshots: Map<str, Saved> = Map.new()
+    priv history: Map<str, History> = Map.new()
+    priv schemas: Map<str, SchemaSet> = Map.new()
+    priv ranges: Map<str, Span> = Map.new()
+    priv revision_seq: u64 = 0
+    priv revision_ns: i64 = 0
+    priv retries: Map<u64, RetryEntry> = Map.new()
+    priv retry_seq: u64 = 0
+    priv attempts: Map<str, u64> = Map.new()
+    priv streams: Map<u64, StreamState> = Map.new()
+    priv sub_streams: Map<u64, u64> = Map.new()
+    priv deadlines: DeadlineQueue
+    priv used: u64 = 0
+    priv budget: u64 = 67_108_864
+    priv generation: u64 = 0
+    priv generations: Map<str, u64> = Map.new()
+}
+
+pub fn Broker.new() -> Broker { Broker.with_budget(67_108_864) }
+
+pub fn Broker.with_budget(bytes: u64) -> Broker { Broker { budget: bytes, deadlines: deadline_new() } }
+
+priv fn validate(name: str, kind: str) fails { bloopsub.api.wire.Status } {
+    let parts = name.split("/")
+    if parts.len() != 4 || parts[0] != "projects" || parts[1].is_empty() || parts[2] != kind
+        || parts[3].len() < 3 || parts[3].len() > 255 || parts[3].starts_with("goog") {
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid [$kind] name: (name=$name)" }
+    }
+    let id = parts[3]
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { continue }
+        if i > 0 && ((c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '+' || c == '%') { continue }
+        fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Invalid [$kind] name: (name=$name)" }
+    }
+}
+
+priv fn reserve(mut b: Broker, amount: u64) fails { bloopsub.api.wire.Status } {
+    if amount > b.budget - b.used {
+        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "State budget exceeded" }
+    }
+    b.used += amount
+}
+
+priv fn release(mut b: Broker, amount: u64) {
+    b.used -= amount
+    if amount > 0 { b.forward_left = b.held.len() }
+}
+
+priv fn park(mut b: Broker, request: google.pubsub.v1.PullRequest) -> u64 {
+    b.last_waiter += 1
+    b.waiters.insert(b.last_waiter, Waiter {
+        request: google.pubsub.v1.PullRequest { subscription: request.subscription.clone(), max_messages: request.max_messages },
+        generation: b.generations.lookup(request.subscription) ?? 0,
+    })
+    b.last_waiter
+}
+
+pub fn Broker.pull(mut b: Broker, req: google.pubsub.v1.PullRequest) -> PullOutcome
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    attached(b, req.subscription, "Subscription is detached.")?
+    let response = lease_batch(mut b, req, std.sys.Clock.now(), .None)?
+    if req.return_immediately || !response.received_messages.is_empty() { return .Ready(move response) }
+    .Parked(park(mut b, req))
+}
+
+pub fn Broker.waiter_count(b: Broker) -> u64 { b.waiters.len() }
+
+pub fn Broker.take_ready(mut b: Broker) -> Vec<u64> {
+    let ids = b.ready.items_view().to_vec()
+    b.ready = std.Set.new()
+    ids
+}
+
+/// The waiter's request; a waiter whose subscription was deleted, or deleted and recreated,
+/// is closed and answers NOT_FOUND.
+priv fn live_waiter(mut b: Broker, id: u64) -> Option<google.pubsub.v1.PullRequest> fails { bloopsub.api.wire.Status } {
+    let .Some(w) = b.waiters.lookup(id) else { return .None }
+    if b.generations.lookup(w.request.subscription) != .Some(w.generation) {
+        b.close_waiter(id)
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Subscription does not exist" }
+    }
+    .Some(w.request)
+}
+
+pub fn Broker.resume_pull(mut b: Broker, id: u64) -> Option<google.pubsub.v1.PullResponse>
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status } {
+    let .Some(req) = live_waiter(mut b, id)? else { return .None }
+    let response = lease_batch(mut b, req, std.sys.Clock.now(), .None)?
+    if response.received_messages.is_empty() { return .None }
+    b.close_waiter(id)
+    .Some(move response)
+}

@@ -1,0 +1,133 @@
+namespace bloopsub.tools.bindings
+
+priv const PUBLISHER_FIXTURE: str = """
+service Publisher {
+  option (google.api.default_host) = "pubsub.googleapis.com";
+
+  // Adds one or more messages to the topic. Returns `NOT_FOUND` if the topic {
+  rpc Publish(PublishRequest) returns (PublishResponse) {
+    option (google.api.http) = {
+      post: "/v1/{topic=projects/*/topics/*}:publish"
+      body: "*"
+    };
+    option (google.api.method_signature) = "topic,messages";
+  }
+
+  rpc GetTopic(GetTopicRequest) returns (Topic) {
+    option (google.api.http) = {
+      get: "/v1/{topic=projects/*/topics/*}"
+    };
+  }
+}
+"""
+
+test "bindings strips only google api imports" {
+    let src = "import \"google/api/annotations.proto\";\nimport \"google/protobuf/empty.proto\";\n    option (google.api.http) = {\nmessage A {}\n"
+    assert prepare(src) == "import \"google/protobuf/empty.proto\";\n    option (google.api.http) = {\nmessage A {}\n"
+}
+
+test "bindings extracts http rules" {
+    let routes = http_rules(PUBLISHER_FIXTURE)?
+    assert routes.len() == 2
+    assert routes[0] == bloopsub.api.wire.Route { service: "Publisher", rpc: "Publish", verb: "POST", template: "/v1/{topic=projects/*/topics/*}:publish", body: "*" }
+    assert routes[1] == bloopsub.api.wire.Route { service: "Publisher", rpc: "GetTopic", verb: "GET", template: "/v1/{topic=projects/*/topics/*}", body: "" }
+    let open = "service S {\n  rpc A(B) returns (C) {\n    option (google.api.http) = {\n      get: \"/v1/a\"\n"
+    assert (try http_rules(open)).is_err()
+}
+
+test "bindings vendored sources match pins" {
+    provide { std.sys.Host } {
+        let sums = std.sys.Fs.read_text("proto/SHA256SUMS")?
+        assert sums.contains("2747856190e48caceb5b75f5c1320f6eb8c06db7561aeb86e333f4dce76a9767  google/pubsub/v1/pubsub.proto\n")
+        assert sums.contains("97b0cc8885314ddb34b97c44193624db75fa4cc6388e54a075e36ac0ce1c9510  google/pubsub/v1/schema.proto\n")
+        let files = sources(".")?
+        assert files.len() == 7
+        for f in files {
+            assert !f.source.contains("import \"google/api/")
+        }
+    }
+    provide { std.sys.MemFs } {
+        // SHA-256("abc"), FIPS 180-2 test vector.
+        std.sys.Fs.make_dir_all("m/proto")?
+        std.sys.write_text("m/proto/SHA256SUMS", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.proto\n")?
+        std.sys.write_text("m/proto/a.proto", "abc")?
+        assert sources("m")?.len() == 1
+        std.sys.write_text("m/proto/a.proto", "abd")?
+        let flipped: Option<Vec<proto.gen.SourceFile>> = try sources("m")
+        assert flipped.is_none()
+    }
+}
+
+test "bindings route table covers every rule" {
+    let routes = bloopsub.api.gen.routes()
+    assert routes.len() == 34
+    let update = bloopsub.api.wire.Route { service: "Publisher", rpc: "UpdateTopic", verb: "PATCH", template: "/v1/{topic.name=projects/*/topics/*}", body: "*" }
+    assert routes.contains(update)
+    let paths: Set<str> = Set.new()
+    for m in google.pubsub.v1.PUBLISHER_METHODS { paths.insert(m.path.clone()) }
+    for m in google.pubsub.v1.SUBSCRIBER_METHODS { paths.insert(m.path.clone()) }
+    for m in google.pubsub.v1.SCHEMA_SERVICE_METHODS { paths.insert(m.path.clone()) }
+    for r in routes {
+        assert paths.contains("/google.pubsub.v1.${r.service}/${r.rpc}")
+    }
+}
+
+test "bindings regeneration is byte identical" {
+    provide { std.sys.Host } {
+        let generated = generate(".")?
+        let expected: Set<str> = Set.new()
+        for g in generated {
+            assert std.sys.Fs.read_text(g.output_path)? == g.content
+            expected.insert(g.output_path.clone())
+        }
+        let committed = committed_outputs("api/gen")?
+        assert committed.len() == expected.len()
+        for path in committed {
+            assert expected.contains(path)
+        }
+    }
+}
+
+test "bindings json round trips captured goldens" {
+    provide { std.sys.Host } {
+        let reg = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+        let cases: Vec<(str, str)> = [
+            ("google.pubsub.v1.Topic", "create-topic"),
+            ("google.pubsub.v1.Subscription", "create-subscription"),
+            ("google.pubsub.v1.ListTopicsResponse", "list-topics"),
+            ("google.pubsub.v1.ListTopicsResponse", "list-topics-empty"),
+            ("google.pubsub.v1.PublishResponse", "publish"),
+            ("google.pubsub.v1.PullResponse", "pull"),
+            ("google.pubsub.v1.PullResponse", "pull-escapes"),
+        ]
+        for (type_name, name) in cases {
+            let golden = std.sys.Fs.read_text("tests/compat/testdata/java/$name.json")?
+            let bin = reg.from_json(type_name, golden)?
+            assert reg.to_json(type_name, bin)? == golden
+        }
+        let sub_text = std.sys.Fs.read_text("tests/compat/testdata/java/create-subscription.json")?
+        let sub = google.pubsub.v1.Subscription.decode(reg.from_json("google.pubsub.v1.Subscription", sub_text)?, proto.Options.standard())?
+        assert sub.ack_deadline_seconds == 20
+        assert sub.push_config.is_some()
+        assert sub.dead_letter_policy.is_some()
+        if sub.dead_letter_policy is .Some(p) { assert p.max_delivery_attempts == 5 }
+        assert sub.retry_policy.is_some()
+        if sub.retry_policy is .Some(p) { assert p.maximum_backoff.is_some(); if p.maximum_backoff is .Some(b) { assert b.seconds == 600 } }
+        assert reg.to_json("google.pubsub.v1.Subscription", google.pubsub.v1.Subscription.encode(sub))? == sub_text
+    }
+}
+
+test "bindings json rejects unknown field and accepts snake case" {
+    let reg = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let sub = google.pubsub.v1.Subscription.decode(reg.from_json("google.pubsub.v1.Subscription", "{\"ack_deadline_seconds\": 10}")?, proto.Options.standard())?
+    assert sub.ack_deadline_seconds == 10
+    let unknown = try reg.from_json("google.pubsub.v1.Subscription", "{\"bogus\": 1}")
+    assert unknown.err() == .Some(bloopsub.api.wire.JsonError.UnknownField { name: "bogus" })
+    let bad = try reg.from_json("google.pubsub.v1.PubsubMessage", "{\"data\": \"%%%\"}")
+    assert bad.err() == .Some(bloopsub.api.wire.JsonError.BadValue { field: "data" })
+    let msg = google.pubsub.v1.PubsubMessage.decode(reg.from_json("google.pubsub.v1.PubsubMessage", "{\"data\": \"aGk_\", \"orderingKey\": \"k\"}")?, proto.Options.standard())?
+    assert msg.data == [104u8, 105u8, 63u8]
+    assert msg.ordering_key == "k"
+    let schema = google.pubsub.v1.Schema.decode(reg.from_json("google.pubsub.v1.Schema", "{\"type\": 2}")?, proto.Options.standard())?
+    assert reg.to_json("google.pubsub.v1.Schema", google.pubsub.v1.Schema.encode(schema))? == "{\n  \"type\": \"AVRO\"\n}\n"
+}

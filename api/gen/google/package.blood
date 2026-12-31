@@ -1,0 +1,7 @@
+Package {
+    name: "google.pubsub"
+    caps: []
+    deps: [
+        Dep { name: "proto", source: .Blood }
+    ]
+}

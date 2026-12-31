@@ -1,0 +1,83 @@
+namespace bloopsub.tests.compat
+
+pub fn live_target() -> Option<std.sys.SocketAddr> needs { std.sys.Env } fails { std.Malformed } {
+    target(std.sys.Env.var("PUBSUB_TEST_ENDPOINT"), std.sys.Env.var("PUBSUB_TEST_REQUIRED") == .Some("1"))?
+}
+
+pub fn rest(addr: std.sys.SocketAddr, verb: http.Method, path: str, body: str) -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.new(verb, "http://${addr.text()}/v1/$path")
+        .with_timeout(http.ClientTimeout { total_ms: 5000 })
+        .with_json_body(body)
+    http.Client.execute(req)?
+}
+
+@derive(std.Json)
+priv struct PublishReceipt {
+    messageIds: Vec<str>
+}
+
+priv fn check_wake(addr: std.sys.SocketAddr, stream: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.test.Asserts, http.Client }
+    fails { http.ClientError, grpc.Status, proto.Error, NotFound, std.json.Bad } {
+    let project = "projects/demo-${std.sys.Clock.now()}"
+    let topic = "$project/topics/events"
+    let sub = "$project/subscriptions/reader"
+    assert rest(addr, .Put, topic, "{}")?.status == 200
+    assert rest(addr, .Put, sub, "{\"topic\":\"$topic\"}")?.status == 200
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let path = if stream { google.pubsub.v1.SUBSCRIBER_STREAMING_PULL.path } else { google.pubsub.v1.SUBSCRIBER_PULL.path }
+    let (tx, rx) = ch.open_call(path, grpc.CallOptions.default().with_timeout_ms(2500), .Open)?
+    defer ch.release(rx)
+    if stream {
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 10 }
+        ch.send(tx, req.encode())?
+    } else {
+        let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 1 }
+        ch.send_last(tx, req.encode())?
+    }
+    let list = google.pubsub.v1.ListTopicsRequest { project }
+    let reply = ch.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, list.encode(), grpc.CallOptions.default())?
+    assert google.pubsub.v1.ListTopicsResponse.decode(reply.payload, proto.Options {})?.topics[0].name == topic
+    std.sys.Clock.sleep(std.time.nanos(300_000_000))
+    let start = std.sys.Clock.now()
+    let response = rest(addr, .Post, "$topic:publish", "{\"messages\":[{\"data\":\"aGk=\"}]}")?
+    assert response.status == 200
+    let data = ch.recv(rx)? ?? fail NotFound {}
+    assert std.sys.Clock.now() - start < 2_000_000_000
+    let messages = if stream {
+        google.pubsub.v1.StreamingPullResponse.decode(data, proto.Options {})?.received_messages
+    } else {
+        google.pubsub.v1.PullResponse.decode(data, proto.Options {})?.received_messages
+    }
+    assert messages.len() == 1
+    let ids = std.json.decode<PublishReceipt>(text_of(response))?.messageIds
+    assert ids.len() == 1 && !ids[0].is_empty()
+    let message = messages[0].message ?? fail NotFound {}
+    assert message.data == std.bytes.of_str("hi") && message.message_id == ids[0]
+    assert del_ack(mut ch, sub, [messages[0].ack_id.clone()]).is_none()
+}
+
+test "transport idle stream wakes on REST publish" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_wake(addr, true)? }
+    }
+}
+
+test "transport unary pull waits for publish" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) { check_wake(addr, false)? }
+    }
+}
+
+test "transport unknown method is unimplemented" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let e = (try ch.unary("/google.pubsub.v1.Publisher/Nope", [], grpc.CallOptions.default())).err() ?? fail NotFound {}
+            assert e.code == .Unimplemented
+        }
+    }
+}

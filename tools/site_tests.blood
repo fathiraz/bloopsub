@@ -1,0 +1,64 @@
+namespace bloopsub.tools.site
+
+test "site renders without JavaScript" {
+    let page = layout("Guide", "docs/guide.html", "<h1>Read</h1>", ["docs/guide.md"])
+    assert page.contains("<main") && page.contains("<h1>Read</h1>") && !page.contains("<script")
+    assert page.contains("../style.css")
+}
+
+test "site resolves nested links and anchors" {
+    let pages: Map<str, str> = Map.new()
+    pages.insert("docs/guide.html", "<h1 id=\"usage\">Usage</h1>")
+    assert check_link("docs/adr/engine.html", "../guide.html#usage", pages)
+    assert !check_link("docs/adr/engine.html", "../guide.html#absent", pages)
+    assert !check_link("docs/adr/engine.html", "../missing.html", pages)
+    assert !check_link("index.html", "../docs/guide.html", pages)
+}
+
+test "site lists every doc and the skill" {
+    let listing = index_text(["docs/intro.md", "docs/research/test.md"])
+    for path in ["docs/intro.html", "docs/research/test.html", "skills/bloopsub/SKILL.md"] { assert listing.contains(path) }
+}
+
+test "site honors reduced motion" {
+    provide { std.sys.Host } {
+        let css = std.sys.Fs.read_text("assets/style.css")?
+        let at = css.find("@media (prefers-reduced-motion: no-preference)")?
+        assert !css[..at].contains("transition: transform") && css[at..].contains("transition: transform")
+    }
+}
+
+test "site rejects stale launch numbers" {
+    let readme = "before\n<!-- launch:start -->\nwrong\n<!-- launch:end -->\nafter"
+    assert (try checked_readme(readme, "correct", false)).is_err()
+    assert checked_readme(readme, "correct", true)? == readme.replace("wrong", "correct")
+}
+
+test "site copies the installable skill exactly" {
+    provide { std.sys.Host } {
+        let skill = std.sys.Fs.read_text("skills/bloopsub/SKILL.md")?
+        assert skill.starts_with("---\nname: bloopsub\ndescription: ")
+        assert valid_skill(skill)
+        assert !valid_skill("# no frontmatter")
+    }
+}
+
+test "site offers an opt-in launch film with a poster and text description" {
+    let section = launch_film()
+    assert section.contains("<video controls playsinline preload=\"none\"")
+    assert section.contains("poster=\"assets/launch-poster.webp\"") && section.contains("src=\"assets/launch-film.mp4\"")
+    assert section.contains("three subscriptions") && !section.contains("autoplay")
+    assert section.contains("src=\"assets/launch-captions.vtt\"") && section.contains("kind=\"captions\"")
+    assert section.contains("48 seconds")
+}
+
+test "site leads with the verified HTTP startup comparison" {
+    let data = Launch {
+        recorded: "test", host: "fixture", versions: "fixture", binary_sha256: "fixture", method: "fixture",
+        rows: [Row { label: "HTTP 200", unit: "ms", java: 1155.5382085, blood: .Some(5.473771) }]
+    }
+    let proof = startup_message(data)?
+    assert proof.contains("211× faster startup")
+    assert proof.contains("</a> 5.47 ms for bloopsub") && proof.contains("1155.54 ms for Java")
+    assert proof.contains("first HTTP 200") && proof.contains("#measured-on-loopback")
+}

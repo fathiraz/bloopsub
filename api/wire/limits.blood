@@ -1,0 +1,8 @@
+namespace bloopsub.api.wire
+
+/// The largest gRPC message or REST body accepted, and the tuned transport limit.
+pub const MAX_MESSAGE_BYTES: u64 = 33_554_432
+
+pub fn options() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_MESSAGE_BYTES, max_unknown_bytes: MAX_MESSAGE_BYTES }
+}

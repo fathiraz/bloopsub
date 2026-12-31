@@ -1,0 +1,224 @@
+namespace bloopsub.tests.benchmark
+
+priv const READY_NS: u64 = 10_000_000_000
+priv const WORK_NS: u64 = 300_000_000_000
+/// Above this the default channel's outbound queue is too small.
+priv const LARGE: u64 = 2_097_152
+
+@derive(Copy)
+priv struct Load {
+    messages: u64
+    bytes: u64
+    batch: u64
+}
+
+priv const SMOKE: Load = Load { messages: 100, bytes: 1024, batch: 10 }
+priv const FINITE: Load = Load { messages: 1000, bytes: 1024, batch: 100 }
+
+priv fn check_load(l: Load) fails { Invalid } {
+    if l.messages == 0 || l.bytes < 8 || l.batch == 0 || l.batch > 1000 || l.messages % l.batch != 0 {
+        fail Invalid { reason: "invalid workload" }
+    }
+}
+
+priv fn in_time(deadline: u64) needs { std.sys.Clock } fails { Invalid } {
+    if std.sys.Clock.now() >= deadline { fail Invalid { reason: "deadline exceeded" } }
+}
+
+/// Deterministic filler shared by every message of one size.
+priv fn template(bytes: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes)
+    for i in 0..std.num.min(bytes, 251) { out.push(i.to_u8()) }
+    while out.len() < bytes {
+        let more = out.slice(0, std.num.min(out.len(), bytes - out.len()))
+        out.append_copy(more)
+    }
+    out
+}
+
+priv fn payload(base: Vec<u8>, index: u64) -> Vec<u8> {
+    let out = base.clone()
+    out.put_u64_be(0, index)
+    out
+}
+
+priv fn index_of(base: Vec<u8>, data: [u8]) -> Option<u64> {
+    if data.len() != base.len() || !std.bytes.eq(data[8..], base.view_of()[8..]) { return .None }
+    .Some(std.bytes.load_u64_be(data, 0))
+}
+
+/// Tracks messages `first..first + count` from publish to ack.
+priv struct Tally {
+    base: Vec<u8>
+    first: u64
+    count: u64
+    ids: Vec<str> = []
+    known: std.Set<str> = std.Set.new()
+    seen: Vec<bool>
+    acked: u64 = 0
+}
+
+priv fn tally(base: Vec<u8>, first: u64, count: u64) -> Tally {
+    Tally { base: base.clone(), first, count, seen: Vec.filled(count, false) }
+}
+
+priv fn expect_ids(mut t: Tally, ids: [str]) fails { Invalid } {
+    for id in ids {
+        if t.ids.len() == t.count || !t.known.insert(id.clone()) { fail Invalid { reason: "unexpected message ID" } }
+        t.ids.push(id.clone())
+    }
+}
+
+/// Returns the position of a delivery that matches what was published.
+priv fn accept(mut t: Tally, rm: google.pubsub.v1.ReceivedMessage) -> u64 fails { Invalid } {
+    let m = rm.message ?? fail Invalid { reason: "delivery without a message" }
+    let index = index_of(t.base, m.data) ?? fail Invalid { reason: "malformed payload" }
+    if index < t.first || index - t.first >= t.ids.len() { fail Invalid { reason: "unknown message" } }
+    let at = index - t.first
+    if t.ids[at] != m.message_id { fail Invalid { reason: "payload under another ID" } }
+    if t.seen[at] { fail Invalid { reason: "duplicate delivery" } }
+    if rm.ack_id.is_empty() { fail Invalid { reason: "empty ack ID" } }
+    t.seen[at] = true
+    at
+}
+
+priv fn settled(t: Tally) fails { Invalid } {
+    if t.acked != t.count { fail Invalid { reason: "${t.acked} of ${t.count} messages acknowledged" } }
+}
+
+priv fn send_batch(mut ch: grpc.Channel, addr: std.sys.SocketAddr, topic: str, mut t: Tally, n: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    let messages: Vec<google.pubsub.v1.PubsubMessage> = []
+    for i in 0..n { messages.push(google.pubsub.v1.PubsubMessage { data: payload(t.base, t.first + t.ids.len() + i) }) }
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone(), messages }.encode()
+    let reply = if req.len() > LARGE {
+        let (code, body) = bloopsub.tests.compat.wire_call(addr, .Some(req)) catch { _ => fail Invalid { reason: "large publish failed" } }
+        if code != "0" || body.len() < 5 { fail Invalid { reason: "large publish status $code" } }
+        body.slice(5, body.len())
+    } else {
+        rpc(mut ch, google.pubsub.v1.PUBLISHER_PUBLISH, req)?
+    }
+    let ids = google.pubsub.v1.PublishResponse.decode(reply, proto.Options {})?.message_ids
+    if ids.len() != n { fail Invalid { reason: "publish returned ${ids.len()} of $n IDs" } }
+    expect_ids(mut t, ids)?
+}
+
+/// Pulls and acknowledges everything published so far, noting each arrival.
+priv fn collect(mut ch: grpc.Channel, sub: str, mut t: Tally, max: u64, deadline: u64, mut arrived: Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    let req = google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: max.to_i32(), return_immediately: true }.encode()
+    let opts = proto.Options { max_message_bytes: bloopsub.api.wire.MAX_MESSAGE_BYTES }
+    while t.acked < t.ids.len() {
+        in_time(deadline)?
+        let msgs = google.pubsub.v1.PullResponse.decode(rpc(mut ch, google.pubsub.v1.SUBSCRIBER_PULL, req)?, opts)?.received_messages
+        if msgs.is_empty() { fail Invalid { reason: "empty pull with messages outstanding" } }
+        let now = std.sys.Clock.now()
+        let acks: Vec<str> = []
+        for rm in msgs {
+            arrived[accept(mut t, rm)?] = now
+            acks.push(rm.ack_id.clone())
+        }
+        let n = acks.len()
+        ack(mut ch, sub, acks)?
+        t.acked += n
+    }
+}
+
+priv struct Trip {
+    publish_ns: u64
+    total_ns: u64
+    latencies: Vec<u64>
+}
+
+/// Creates a topic and subscription, runs `body`, and always removes both.
+priv fn with_pair<T>(mut ch: grpc.Channel, project: str, body: (mut grpc.Channel, str, str) -> T fails E) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { E, grpc.Status } {
+    let topic = "$project/topics/load"
+    let sub = "$project/subscriptions/load"
+    make_topic(mut ch, topic)?
+    defer { drop_topic(mut ch, topic) ?? () }
+    make_sub(mut ch, sub, topic)?
+    defer { drop_sub(mut ch, sub) ?? () }
+    body(mut ch, topic, sub)?
+}
+
+priv fn round_trip(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str, l: Load, deadline: u64) -> Trip
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    check_load(l)?
+    with_pair(mut ch, project, { ch, topic, sub =>
+        let t = tally(template(l.bytes), 0, l.messages)
+        let sent: Vec<u64> = []
+        let start = std.sys.Clock.now()
+        for _ in 0..(l.messages / l.batch) {
+            in_time(deadline)?
+            send_batch(mut ch, addr, topic, mut t, l.batch)?
+            let now = std.sys.Clock.now()
+            for _ in 0..l.batch { sent.push(now) }
+        }
+        let publish_ns = std.sys.Clock.now() - start
+        let arrived = Vec.filled<u64>(l.messages, 0)
+        collect(mut ch, sub, mut t, l.batch, deadline, mut arrived)?
+        let total_ns = std.sys.Clock.now() - start
+        settled(t)?
+        let latencies: Vec<u64> = []
+        for i in 0..l.messages { latencies.push(arrived[i] - sent[i]) }
+        Trip { publish_ns, total_ns, latencies }
+    })?
+}
+
+/// Settles one batch at a time. Returns the messages settled wholly inside
+/// the window after `warm` and the time that window lasted.
+priv fn sustain(mut ch: grpc.Channel, addr: std.sys.SocketAddr, project: str, l: Load, warm: u64, window: u64) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, Invalid } {
+    check_load(l)?
+    with_pair(mut ch, project, { ch, topic, sub =>
+        let base = template(l.bytes)
+        let open = std.sys.Clock.now() + warm
+        let close = open + window
+        let done: u64 = 0
+        let first: u64 = 0
+        let now = std.sys.Clock.now()
+        while now < close {
+            let t = tally(base, first, l.batch)
+            let arrived = Vec.filled<u64>(l.batch, 0)
+            send_batch(mut ch, addr, topic, mut t, l.batch)?
+            collect(mut ch, sub, mut t, l.batch, close + WORK_NS, mut arrived)?
+            settled(t)?
+            let end = std.sys.Clock.now()
+            if now >= open && end <= close { done += l.batch }
+            first += l.batch
+            now = end
+        }
+        (done, window)
+    })?
+}
+
+/// Waits for the first successful ListTopics and returns how long it took.
+priv fn await_ready(addr: std.sys.SocketAddr, limit: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Invalid } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < limit {
+        // The gRPC client backs off for about a second after a refused connection.
+        if (try free_port(addr)).is_err() && (try probe(addr)).is_ok() { return std.sys.Clock.now() - start }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Invalid { reason: "not ready in time" }
+}
+
+priv fn probe(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let ch = bloopsub.tests.compat.connect(addr)?
+    defer grpc.Channel.close(move ch)
+    call(mut ch, google.pubsub.v1.PUBLISHER_LIST_TOPICS, google.pubsub.v1.ListTopicsRequest { project: "projects/demo-ready" }.encode())?
+}
+
+/// Gives a cold JVM time to compile before the first measured trial.
+priv fn warm_up(addr: std.sys.SocketAddr, span: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Invalid } {
+    let done: Option<(u64, u64)> = try {
+        let ch = bloopsub.tests.compat.connect(addr)?
+        defer grpc.Channel.close(move ch)
+        sustain(mut ch, addr, fresh("warm"), SMOKE, span, 0)?
+    }
+    if done.is_none() { fail Invalid { reason: "warm-up failed" } }
+}

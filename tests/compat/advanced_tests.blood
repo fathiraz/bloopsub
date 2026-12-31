@@ -1,0 +1,534 @@
+namespace bloopsub.tests.compat
+
+priv const AD_REC: str = r#"{"type":"record","name":"R","fields":[{"name":"text","type":"string"}]}"#
+priv const AD_MSG: str = r#"{"text":"a"}"#
+
+priv fn ad_def(def: str) -> Option<google.pubsub.v1.Schema> {
+    .Some(google.pubsub.v1.Schema { r#type: .Avro, definition: def.clone() })
+}
+
+priv fn ad_create(p: str, id: str, def: str) -> Vec<u8> {
+    google.pubsub.v1.CreateSchemaRequest { parent: p.clone(), schema_id: id.clone(), schema: ad_def(def) }.encode()
+}
+
+priv fn ad_commit(name: str, def: str) -> Vec<u8> {
+    google.pubsub.v1.CommitSchemaRequest { name: name.clone(), schema: ad_def(def) }.encode()
+}
+
+priv fn ad_get(name: str) -> Vec<u8> { google.pubsub.v1.GetSchemaRequest { name: name.clone() }.encode() }
+priv fn ad_del(name: str) -> Vec<u8> { google.pubsub.v1.DeleteSchemaRequest { name: name.clone() }.encode() }
+
+priv fn ad_back(name: str, rev: str) -> Vec<u8> {
+    google.pubsub.v1.RollbackSchemaRequest { name: name.clone(), revision_id: rev.clone() }.encode()
+}
+
+priv fn ad_schema(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> google.pubsub.v1.Schema
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    google.pubsub.v1.Schema.decode(send(mut ch, method, body)?, proto.Options {})?
+}
+
+priv fn ad_check(p: str, spec: google.pubsub.v1.ValidateMessageRequest_SchemaSpec, enc: google.pubsub.v1.Encoding, data: [u8]) -> Vec<u8> {
+    google.pubsub.v1.ValidateMessageRequest { parent: p.clone(), schema_spec: .Some(spec.clone()), encoding: enc, message: data.to_vec() }.encode()
+}
+
+priv fn ad_revs(mut ch: grpc.Channel, name: str, size: i32, token: str) -> google.pubsub.v1.ListSchemaRevisionsResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error } {
+    let req = google.pubsub.v1.ListSchemaRevisionsRequest { name: name.clone(), page_size: size, page_token: token.clone() }
+    google.pubsub.v1.ListSchemaRevisionsResponse.decode(send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMA_REVISIONS, req.encode())?, proto.Options {})?
+}
+
+test "compat schema lifecycle and revisions" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let name = "$p/schemas/events"
+            let create = google.pubsub.v1.SCHEMA_SERVICE_CREATE_SCHEMA
+            let get = google.pubsub.v1.SCHEMA_SERVICE_GET_SCHEMA
+            let commit = google.pubsub.v1.SCHEMA_SERVICE_COMMIT_SCHEMA
+            let back = google.pubsub.v1.SCHEMA_SERVICE_ROLLBACK_SCHEMA
+            let drop = google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA_REVISION
+            let one = ad_schema(mut ch, create, ad_create(p, "events", AD_REC))?
+            assert one.name == name && one.definition == AD_REC && one.revision_id.len() == 8 && one.revision_create_time.is_some()
+            assert code(mut ch, create, ad_create(p, "events", AD_REC)) == .AlreadyExists
+            assert code(mut ch, create, ad_create(p, "events", "x")) == .InvalidArgument
+            assert code(mut ch, create, ad_create(p, "", AD_REC)) == .InvalidArgument
+            assert code(mut ch, drop, ad_del(name)) == .InvalidArgument
+            let two = ad_schema(mut ch, commit, ad_commit(name, r#""int""#))?
+            assert two.revision_id != one.revision_id
+            assert code(mut ch, commit, ad_commit("$p/schemas/none", AD_REC)) == .NotFound
+            assert ad_schema(mut ch, get, ad_get(name))? == two
+            assert ad_schema(mut ch, get, ad_get("$name@${one.revision_id}"))? == one
+            assert code(mut ch, get, ad_get("$name@00000000")) == .NotFound
+            let basic = ad_schema(mut ch, get, google.pubsub.v1.GetSchemaRequest { name: name.clone(), r#view: .Basic }.encode())?
+            assert basic.definition.is_empty() && basic.revision_id == two.revision_id
+            assert code(mut ch, back, ad_back(name, "")) == .InvalidArgument
+            assert code(mut ch, back, ad_back(name, "00000000")) == .NotFound
+            let three = ad_schema(mut ch, back, ad_back(name, one.revision_id))?
+            assert three.definition == AD_REC && three.revision_id != one.revision_id
+            let first = ad_revs(mut ch, name, 2, "")?
+            assert first.schemas == [one.clone(), two.clone()] && !first.next_page_token.is_empty()
+            let rest_page = ad_revs(mut ch, name, 2, first.next_page_token)?
+            assert rest_page.schemas == [three.clone()] && rest_page.next_page_token.is_empty()
+            let bad = google.pubsub.v1.ListSchemaRevisionsRequest { name: name.clone(), page_token: "bad" }
+            assert code(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMA_REVISIONS, bad.encode()) == .InvalidArgument
+            assert code(mut ch, drop, ad_del(name)) == .NotFound
+            assert ad_schema(mut ch, drop, ad_del("$name@${two.revision_id}"))? == two
+            let other = ad_schema(mut ch, create, ad_create(p, "alpha", AD_REC))?
+            let list = google.pubsub.v1.ListSchemasRequest { parent: p.clone(), page_size: 1 }
+            let page1 = google.pubsub.v1.ListSchemasResponse.decode(send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_LIST_SCHEMAS, list.encode())?, proto.Options {})?
+            assert page1.schemas == [other] && page1.next_page_token == name
+            for _ in 0..18 { let _ = send(mut ch, commit, ad_commit(name, AD_REC))? }
+            assert code(mut ch, commit, ad_commit(name, AD_REC)) == .ResourceExhausted
+            assert code(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA, ad_del(name)) == .Ok
+            assert code(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA, ad_del(name)) == .NotFound
+            assert code(mut ch, get, ad_get(name)) == .NotFound
+        }
+    }
+}
+
+test "compat schema validation" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let check = google.pubsub.v1.SCHEMA_SERVICE_VALIDATE_SCHEMA
+            let verify = google.pubsub.v1.SCHEMA_SERVICE_VALIDATE_MESSAGE
+            let good = google.pubsub.v1.ValidateSchemaRequest { parent: p.clone(), schema: ad_def(AD_REC) }
+            assert code(mut ch, check, good.encode()) == .Ok
+            assert code(mut ch, check, google.pubsub.v1.ValidateSchemaRequest { parent: p.clone() }.encode()) == .InvalidArgument
+            let pb = google.pubsub.v1.ValidateSchemaRequest { parent: p.clone(), schema: .Some(google.pubsub.v1.Schema { r#type: .ProtocolBuffer, definition: "message M {}" }) }
+            let e = (try send(mut ch, check, pb.encode())).err() ?? fail NotFound {}
+            assert e.code == .Unimplemented && e.message == "Protocol buffer support not implemented in emulator"
+            let wide = r#"{"type":"record","name":"W","namespace":"ns","fields":[{"name":"n","type":"long"},{"name":"f","type":"double"},{"name":"b","type":"boolean"},{"name":"y","type":"bytes"},{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}},{"name":"x","type":{"type":"fixed","name":"X","size":2}},{"name":"l","type":{"type":"array","items":"int"}},{"name":"m","type":{"type":"map","values":["null","W"]}}]}"#
+            let spec: google.pubsub.v1.ValidateMessageRequest_SchemaSpec = .Schema(google.pubsub.v1.Schema { r#type: .Avro, definition: wide })
+            let value = r#"{"n":5,"f":1.5,"b":true,"y":"ab","e":"B","x":"xy","l":[1,2],"m":{"k":null}}"#
+            assert code(mut ch, verify, ad_check(p, spec, .Json, std.bytes.of_str(value))) == .Ok
+            assert code(mut ch, verify, ad_check(p, spec, .Json, std.bytes.of_str(value.replace("\"B\"", "\"C\"")))) == .InvalidArgument
+            let bin = std.enc.hex_decode_vec("0a000000000000f83f010461620278790402040002026b0000")?
+            assert code(mut ch, verify, ad_check(p, spec, .Binary, bin)) == .Ok
+            assert code(mut ch, verify, ad_check(p, spec, .Binary, bin.view_of()[0..10])) == .InvalidArgument
+            assert code(mut ch, verify, ad_check(p, spec, .Unspecified, bin)) == .InvalidArgument
+            let name = "$p/schemas/events"
+            assert code(mut ch, verify, ad_check(p, .Name(name.clone()), .Json, std.bytes.of_str(AD_MSG))) == .NotFound
+            let one = ad_schema(mut ch, google.pubsub.v1.SCHEMA_SERVICE_CREATE_SCHEMA, ad_create(p, "events", AD_REC))?
+            let _ = send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_COMMIT_SCHEMA, ad_commit(name, r#""int""#))?
+            assert code(mut ch, verify, ad_check(p, .Name(name.clone()), .Json, std.bytes.of_str(AD_MSG))) == .InvalidArgument
+            assert code(mut ch, verify, ad_check(p, .Name("$name@${one.revision_id}"), .Json, std.bytes.of_str(AD_MSG))) == .Ok
+            assert code(mut ch, verify, ad_check(p, .Name("$name@00000000"), .Json, std.bytes.of_str(AD_MSG))) == .NotFound
+        }
+    }
+}
+
+test "compat schema rest routes" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let p = fresh_project()
+            let name = "$p/schemas/events"
+            let def = r#"{"type":"AVRO","definition":"\"int\""}"#
+            assert rest(addr, .Post, "$p/schemas:validate", "{'schema':$def}")?.status == 200
+            let made = text_of(rest(addr, .Post, "$p/schemas?schemaId=events", def)?)
+            let doc = std.json.Doc.parse(made)?
+            let rev = (doc.root().get("revisionId") ?? fail NotFound {}).as_str() ?? fail NotFound {}
+            assert made.contains(name) && made.contains("\"revisionCreateTime\"")
+            assert text_of(rest(addr, .Get, name, "")?) == made
+            assert !text_of(rest(addr, .Get, "$name?view=BASIC", "")?).contains("definition")
+            assert rest(addr, .Post, "$name:commit", "{'schema':$def}")?.status == 200
+            assert text_of(rest(addr, .Get, "$name@$rev", "")?) == made
+            assert text_of(rest(addr, .Get, "$name:listRevisions?pageSize=1", "")?).contains("nextPageToken")
+            assert text_of(rest(addr, .Get, "$p/schemas", "")?).contains(name)
+            assert rest(addr, .Post, "$name:rollback", "{'revisionId':'$rev'}")?.status == 200
+            assert rest(addr, .Post, "$p/schemas:validateMessage", "{'name':'$name','encoding':'JSON','message':'MQ=='}")?.status == 200
+            assert rest(addr, .Post, "$p/schemas:validateMessage", "{'schema':$def,'encoding':'JSON','message':'e30='}")?.status == 400
+            assert text_of(rest(addr, .Delete, "$name@$rev:deleteRevision", "")?) == made
+            assert rest(addr, .Delete, name, "")?.status == 200
+            assert rest(addr, .Get, name, "")?.status == 404
+        }
+    }
+}
+
+priv fn ad_topic(name: str, schema: str, enc: google.pubsub.v1.Encoding, first: str, last: str) -> google.pubsub.v1.Topic {
+    let s = google.pubsub.v1.SchemaSettings { schema: schema.clone(), encoding: enc, first_revision_id: first.clone(), last_revision_id: last.clone() }
+    google.pubsub.v1.Topic { name: name.clone(), schema_settings: .Some(s) }
+}
+
+priv fn ad_patch(t: google.pubsub.v1.Topic, path: str) -> Vec<u8> {
+    google.pubsub.v1.UpdateTopicRequest { topic: .Some(t.clone()), update_mask: .Some(google.protobuf.FieldMask { paths: path.split(",") }) }.encode()
+}
+
+priv fn ad_batch(topic: str, texts: [str]) -> Vec<u8> {
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone() }
+    for t in texts { req.messages.push(pol_msg(t, [("googclient_schemaname", "mine")])) }
+    req.encode()
+}
+
+priv fn ad_attr(m: google.pubsub.v1.ReceivedMessage, key: str) -> str {
+    let out = ""
+    if m.message is .Some(msg) {
+        for a in msg.attributes { if a.key == key { out = a.value.clone() } }
+    }
+    out
+}
+
+priv fn ad_settings(mut ch: grpc.Channel, topic: str) -> google.pubsub.v1.SchemaSettings
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    let req = google.pubsub.v1.GetTopicRequest { topic: topic.clone() }
+    google.pubsub.v1.Topic.decode(send(mut ch, google.pubsub.v1.PUBLISHER_GET_TOPIC, req.encode())?, proto.Options {})?.schema_settings ?? fail NotFound {}
+}
+
+test "compat schema topic attachment and publish validation" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let name = "$p/schemas/events"
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            let make = google.pubsub.v1.PUBLISHER_CREATE_TOPIC
+            let update = google.pubsub.v1.PUBLISHER_UPDATE_TOPIC
+            let publish = google.pubsub.v1.PUBLISHER_PUBLISH
+            let r1 = ad_schema(mut ch, google.pubsub.v1.SCHEMA_SERVICE_CREATE_SCHEMA, ad_create(p, "events", r#""int""#))?.revision_id.clone()
+            let r2 = ad_schema(mut ch, google.pubsub.v1.SCHEMA_SERVICE_COMMIT_SCHEMA, ad_commit(name, r#""long""#))?.revision_id.clone()
+            let r3 = ad_schema(mut ch, google.pubsub.v1.SCHEMA_SERVICE_COMMIT_SCHEMA, ad_commit(name, r#""string""#))?.revision_id.clone()
+            assert code(mut ch, make, ad_topic(topic, "", .Json, "", "").encode()) == .InvalidArgument
+            assert code(mut ch, make, ad_topic(topic, name, .Unspecified, "", "").encode()) == .InvalidArgument
+            assert code(mut ch, make, ad_topic(topic, "bad", .Json, "", "").encode()) == .NotFound
+            assert code(mut ch, make, ad_topic(topic, name, .Json, "00000000", "").encode()) == .NotFound
+            assert code(mut ch, make, ad_topic(topic, name, .Json, r3, r1).encode()) == .InvalidArgument
+            let _ = send(mut ch, make, ad_topic(topic, name, .Json, r1, r2).encode())?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), filter: r#"attributes.googclient_schemaencoding = "JSON""# })?
+            let e = (try send(mut ch, publish, ad_batch(topic, ["1", r#""x""#]))).err() ?? fail NotFound {}
+            assert e.code == .InvalidArgument && e.message == "Could not parse message"
+            let _ = del_immediate(mut ch, sub, 5, 0)?
+            let _ = send(mut ch, publish, ad_batch(topic, ["1", "2"]))?
+            let _ = send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA_REVISION, ad_del("$name@$r2"))?
+            let _ = send(mut ch, publish, ad_batch(topic, ["3"]))?
+            assert ad_settings(mut ch, topic)?.last_revision_id == "_deleted-schema-revision_"
+            let got = del_immediate(mut ch, sub, 5, 3)?
+            assert ad_attr(got[0], "googclient_schemaname") == name && ad_attr(got[0], "googclient_schemaencoding") == "JSON"
+            assert ad_attr(got[0], "googclient_schemarevisionid") == "_deleted-schema-revision_"
+            assert ad_attr(got[2], "googclient_schemarevisionid") == r1
+            assert code(mut ch, update, ad_patch(google.pubsub.v1.Topic { name: topic.clone() }, "message_retention_duration")) == .NotFound
+            let _ = send(mut ch, update, ad_patch(ad_topic(topic, "", .Json, r3, ""), "schema_settings.first_revision_id,schema_settings.last_revision_id"))?
+            let now = ad_settings(mut ch, topic)?
+            assert now.first_revision_id == r3 && now.last_revision_id.is_empty() && now.schema == name
+            assert code(mut ch, publish, ad_batch(topic, ["4"])) == .InvalidArgument
+            let _ = send(mut ch, publish, ad_batch(topic, [r#""x""#]))?
+            let _ = send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_DELETE_SCHEMA, ad_del(name))?
+            let _ = send(mut ch, google.pubsub.v1.SCHEMA_SERVICE_CREATE_SCHEMA, ad_create(p, "events", r#""int""#))?
+            let gone = ad_settings(mut ch, topic)?
+            assert gone.schema == "_deleted-schema_" && gone.first_revision_id == "_deleted-schema-revision_"
+            assert code(mut ch, publish, ad_batch(topic, ["5"])) == .NotFound
+            let late = del_immediate(mut ch, sub, 5, 1)?
+            assert ad_attr(late[0], "googclient_schemaname") == "_deleted-schema_"
+            assert ad_attr(late[0], "googclient_schemarevisionid") == "_deleted-schema-revision_"
+            let _ = send(mut ch, update, ad_patch(ad_topic(topic, name, .Binary, "", ""), "schema_settings"))?
+            let _ = del_publish(mut ch, topic, [google.pubsub.v1.PubsubMessage { data: [2] }])?
+            let _ = send(mut ch, update, ad_patch(ad_topic(topic, name, .Json, "", ""), "schema_settings.schema,schema_settings.encoding"))?
+            assert code(mut ch, publish, ad_batch(topic, ["6"])) == .Ok
+            let _ = send(mut ch, update, ad_patch(google.pubsub.v1.Topic { name: topic.clone() }, "schema_settings"))?
+            assert code(mut ch, publish, ad_batch(topic, ["anything"])) == .Ok
+        }
+    }
+}
+
+priv fn ad_has(hay: [u8], needle: str) -> bool { std.bytes.rfind(hay, std.bytes.of_str(needle)).is_some() }
+
+/// "ok", or which failure kinds the exactly-once details name, followed by the indexes of `ids` they list.
+priv fn ad_once(mut ch: grpc.Channel, sub: str, ids: Vec<str>, secs: i32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = if secs < 0 {
+        try send(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone(), ack_ids: ids.clone() }.encode())
+    } else {
+        try send(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE, google.pubsub.v1.ModifyAckDeadlineRequest { subscription: sub.clone(), ack_ids: ids.clone(), ack_deadline_seconds: secs }.encode())
+    }
+    let .Err(e) = r else { return "ok" }
+    let d = e.details_wire() ?? []
+    if e.code != .InvalidArgument || !e.message.is_empty() || !ad_has(d, "type.googleapis.com/google.rpc.ErrorInfo")
+        || !ad_has(d, "EXACTLY_ONCE_ACKID_FAILURE") || !ad_has(d, "pubsub.googleapis.com") { return "other ${e.message}" }
+    let out = ""
+    if ad_has(d, "PERMANENT_FAILURE_INVALID_ACK_ID") { out.push("invalid") }
+    if ad_has(d, "TRANSIENT_FAILURE_UNORDERED_ACK_ID") { out.push("unordered") }
+    for i in 0..ids.len() {
+        if ad_has(d, ids[i]) { out.push(" $i") }
+    }
+    out
+}
+
+priv fn ad_ids(msgs: Vec<google.pubsub.v1.ReceivedMessage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs { out.push(m.ack_id.clone()) }
+    out
+}
+
+priv fn ad_frame(mut ch: grpc.Channel, rx: grpc.CallReceiver) -> google.pubsub.v1.StreamingPullResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, proto.Error, NotFound } {
+    google.pubsub.v1.StreamingPullResponse.decode(ch.recv(rx)? ?? fail NotFound {}, proto.Options {})?
+}
+
+test "compat exactly once acks and deadline changes" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/once"
+            create_topic(mut ch, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_exactly_once_delivery: true })?
+            for t in ["a", "b", "c"] { let _ = rp_pub(mut ch, topic, t)? }
+            let ids = ad_ids(del_immediate(mut ch, sub, 5, 3)?)
+            assert ad_once(mut ch, sub, [ids[0].clone()], 30) == "ok"
+            assert ad_once(mut ch, sub, [ids[0].clone(), ids[0].clone()], -1) == "ok"
+            assert ad_once(mut ch, sub, [ids[0].clone(), ids[1].clone()], -1) == "invalid 0"
+            assert ad_once(mut ch, sub, [ids[1].clone()], 30) == "invalid 0"
+            assert ad_once(mut ch, sub, [ids[1].clone(), ids[2].clone()], 0) == "invalid 0"
+            let again = ad_ids(del_immediate(mut ch, sub, 5, 1)?)
+            let off = google.pubsub.v1.Subscription { name: sub.clone() }
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, rp_patch(off, "enable_exactly_once_delivery"))?
+            assert ad_once(mut ch, sub, [ids[0].clone()], -1) == "ok"
+            off.enable_exactly_once_delivery = true
+            let _ = send(mut ch, google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION, rp_patch(off, "enable_exactly_once_delivery"))?
+            assert ad_once(mut ch, sub, [ids[0].clone(), again[0].clone()], -1) == "invalid 0"
+        }
+    }
+}
+
+test "compat exactly once ordered acks" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/once"
+            create_topic(mut ch, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_exactly_once_delivery: true, enable_message_ordering: true })?
+            let batch: Vec<google.pubsub.v1.PubsubMessage> = []
+            for t in ["a1", "a2", "a3", "b1", "b2"] {
+                batch.push(google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(t), ordering_key: t[0..1].clone() })
+            }
+            let _ = del_publish(mut ch, topic, batch)?
+            let by: Map<str, str> = Map.new()
+            for m in del_immediate(mut ch, sub, 10, 5)? { by.insert(pol_data(m)?, m.ack_id.clone()) }
+            let a1 = by.lookup("a1") ?? ""
+            let a2 = by.lookup("a2") ?? ""
+            let a3 = by.lookup("a3") ?? ""
+            let b1 = by.lookup("b1") ?? ""
+            let b2 = by.lookup("b2") ?? ""
+            assert ad_once(mut ch, sub, [a2.clone(), a1.clone(), b1.clone()], -1) == "unordered 0 1"
+            assert ad_once(mut ch, sub, [a1.clone(), a3.clone()], -1) == "unordered 1"
+            assert ad_once(mut ch, sub, [a1.clone(), a2.clone()], -1) == "invalid 0"
+            assert ad_once(mut ch, sub, [b2.clone(), a3.clone()], -1) == "ok"
+        }
+    }
+}
+
+test "compat exactly once stream confirmations" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/once"
+            create_topic(mut ch, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_exactly_once_delivery: true })?
+            let _ = rp_pub(mut ch, topic, "a")?
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 30 }))?
+            let first = ad_frame(mut ch, rx)?
+            assert (first.subscription_properties ?? fail NotFound {}).exactly_once_delivery_enabled
+            let a = first.received_messages[0].ack_id.clone()
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest { ack_ids: [a.clone()] }.encode())?
+            observe_until(std.sys.Clock.now() + 300_000_000)
+            let _ = rp_pub(mut ch, topic, "b")?
+            let second = ad_frame(mut ch, rx)?
+            let quiet = second.acknowledge_confirmation ?? google.pubsub.v1.StreamingPullResponse_AcknowledgeConfirmation {}
+            assert quiet.ack_ids.is_empty() && quiet.invalid_ack_ids.is_empty()
+            let b = second.received_messages[0].ack_id.clone()
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest { ack_ids: [a.clone()], modify_deadline_ack_ids: [a.clone(), b.clone()], modify_deadline_seconds: [0, 0] }.encode())?
+            let third = ad_frame(mut ch, rx)?
+            let acks = third.acknowledge_confirmation ?? fail NotFound {}
+            let mods = third.modify_ack_deadline_confirmation ?? fail NotFound {}
+            assert acks.invalid_ack_ids == [a.clone()] && mods.invalid_ack_ids == [a] && mods.ack_ids == [b]
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+        }
+    }
+}
+
+priv fn ad_error(mut ch: grpc.Channel, method: proto.MethodDesc, body: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try send(mut ch, method, body)) is .Err(e) { e.message.clone() } else { "ok" }
+}
+
+priv fn ad_udf(n: u64) -> Vec<google.pubsub.v1.MessageTransform> {
+    Vec.filled(n, google.pubsub.v1.MessageTransform { transform: .Some(.JavascriptUdf(google.pubsub.v1.JavaScriptUDF { function_name: "f", code: "x" })) })
+}
+
+test "compat config ingestion and transforms" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            let cases: Vec<(str, str)> = [
+                ("{}", "No ingestion source provided"),
+                ("{'awsKinesis':{}}", "Missing required fields for AwsKinesis ingestion settings: stream_arn, consumer_arn, aws_role_arn, gcp_service_account"),
+                ("{'cloudStorage':{}}", "Missing required fields for CloudStorage ingestion settings: bucket, input_format"),
+                ("{'azureEventHubs':{}}", "Missing required fields for AzureEventHubs ingestion settings: resource_group, namespace, event_hub, client_id, tenant_id, subscription_id, gcp_service_account"),
+                ("{'awsMsk':{'topic':'t'}}", "Missing required fields for AwsMsk ingestion settings: cluster_arn, aws_role_arn, gcp_service_account"),
+                ("{'confluentCloud':{}}", "Missing required fields for ConfluentCloud ingestion settings: bootstrap_server, cluster_id, topic, identity_pool_id, gcp_service_account"),
+                ("{'cloudStorage':{'textFormat':{'delimiter':'ab'}}}", "must be a single character. Delimiter provided: ab"),
+            ]
+            for (src, want) in cases {
+                let r = rest(addr, .Put, topic, "{'ingestionDataSourceSettings':$src}")?
+                assert r.status == 400 && text_of(r).contains(want)
+            }
+            let made = text_of(rest(addr, .Put, topic, "{'ingestionDataSourceSettings':{'cloudStorage':{'bucket':'b','textFormat':{}}}}")?)
+            assert made.contains(r#""delimiter": "\n""#)
+            let update = google.pubsub.v1.PUBLISHER_UPDATE_TOPIC
+            let patch = google.pubsub.v1.Topic { name: topic.clone(), message_transforms: ad_udf(6) }
+            assert ad_error(mut ch, update, ad_patch(patch, "message_transforms")) == "The request exceeds the maximum number of enabled message transforms. Maximum enabled transforms: 5. Enabled transforms: 6"
+            patch.message_transforms[5].disabled = true
+            let _ = send(mut ch, update, ad_patch(patch, "message_transforms"))?
+            let ai = google.pubsub.v1.MessageTransform { transform: .Some(.AiInference(google.pubsub.v1.AIInference {})) }
+            patch.message_transforms = [ai.clone()]
+            assert ad_error(mut ch, update, ad_patch(patch, "message_transforms")) == "The value for endpoint is missing."
+            ai.transform = .Some(.AiInference(google.pubsub.v1.AIInference { endpoint: "e" }))
+            patch.message_transforms = [ai.clone(), ai]
+            assert ad_error(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, patch.encode()) == "The request exceeds the maximum number of enabled AIInference message transforms. Maximum enabled AIInference transforms: 1. Enabled AIInference transforms: 2"
+            let cleared = google.pubsub.v1.Topic.decode(send(mut ch, update, ad_patch(google.pubsub.v1.Topic { name: topic.clone() }, "message_transforms,ingestion_data_source_settings"))?, proto.Options {})?
+            assert cleared.message_transforms.is_empty() && cleared.ingestion_data_source_settings.is_none()
+            let s = google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), message_transforms: ad_udf(6) }
+            assert code(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, s.encode()) == .InvalidArgument
+            s.message_transforms = ad_udf(1)
+            rp_sub(mut ch, s)?
+            let supdate = google.pubsub.v1.SUBSCRIBER_UPDATE_SUBSCRIPTION
+            let got = google.pubsub.v1.Subscription.decode(send(mut ch, supdate, rp_patch(google.pubsub.v1.Subscription { name: sub.clone() }, "message_transforms"))?, proto.Options {})?
+            assert got.message_transforms.is_empty()
+            for f in ["name", "detached"] {
+                assert ad_error(mut ch, supdate, rp_patch(s, f)) == "Invalid update_mask provided in the UpdateSubscriptionRequest: the $f field in the Subscription is not mutable."
+            }
+            assert ad_error(mut ch, supdate, rp_patch(s, "expiration_policy")) == "Updating the expiration_policy field is currently unsupported in the Pub/Sub Emulator."
+            let _ = rp_pub(mut ch, topic, "a")?
+            assert rp_drain(mut ch, sub, 1)? == "a"
+        }
+    }
+}
+
+test "compat config echo-only fields leave delivery alone" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let t = google.pubsub.v1.Topic { name: topic.clone(), kms_key_name: "k", satisfies_pzs: true,
+                message_storage_policy: .Some(google.pubsub.v1.MessageStoragePolicy { allowed_persistence_regions: ["r"], enforce_in_transit: true }),
+                tags: [google.pubsub.v1.Topic_TagsEntry { key: "a", value: "b" }] }
+            assert google.pubsub.v1.Topic.decode(send(mut ch, google.pubsub.v1.PUBLISHER_CREATE_TOPIC, t.encode())?, proto.Options {})? == t
+            let base = google.pubsub.v1.Subscription { name: "$p/subscriptions/one", topic: topic.clone() }
+            let bq = base.clone()
+            bq.bigquery_config = .Some(google.pubsub.v1.BigQueryConfig { table: "p.d.t", write_metadata: true })
+            let gcs = base.clone()
+            gcs.name = "$p/subscriptions/two"
+            gcs.cloud_storage_config = .Some(google.pubsub.v1.CloudStorageConfig { bucket: "b", filename_prefix: "p", max_duration: rp_secs(300), max_bytes: 1000 })
+            let misc = base.clone()
+            misc.name = "$p/subscriptions/three"
+            misc.expiration_policy = .Some(google.pubsub.v1.ExpirationPolicy { ttl: rp_secs(86400) })
+            misc.analytics_hub_subscription_info = .Some(google.pubsub.v1.Subscription_AnalyticsHubSubscriptionInfo { listing: "l" })
+            let all = [bq, gcs, misc]
+            for s in all {
+                let got = google.pubsub.v1.Subscription.decode(send(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SUBSCRIPTION, s.encode())?, proto.Options {})?
+                assert got.bigquery_config == s.bigquery_config && got.cloud_storage_config == s.cloud_storage_config
+                assert got.expiration_policy == s.expiration_policy && got.analytics_hub_subscription_info == s.analytics_hub_subscription_info
+            }
+            let _ = rp_pub(mut ch, topic, "a")?
+            for s in all { assert rp_drain(mut ch, s.name, 1)? == "a" }
+        }
+    }
+}
+
+test "compat config detach and IAM are unsupported" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            create_topic(mut ch, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), detached: true })?
+            let detach = google.pubsub.v1.DetachSubscriptionRequest { subscription: sub.clone() }.encode()
+            assert ad_error(mut ch, google.pubsub.v1.PUBLISHER_DETACH_SUBSCRIPTION, detach) == "Method google.pubsub.v1.Publisher/DetachSubscription is unimplemented"
+            assert rest(addr, .Post, "$sub:detach", "{}")?.status == 501
+            assert ad_error(mut ch, google.pubsub.v1.SUBSCRIBER_PULL, google.pubsub.v1.PullRequest { subscription: sub.clone(), max_messages: 1 }.encode()) == "Subscription is detached."
+            assert ad_error(mut ch, google.pubsub.v1.SUBSCRIBER_ACKNOWLEDGE, google.pubsub.v1.AcknowledgeRequest { subscription: sub.clone() }.encode()) == "Subscription is detached."
+            assert ad_error(mut ch, google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE, google.pubsub.v1.ModifyAckDeadlineRequest { subscription: sub.clone() }.encode()) == "Subscription is detached"
+            assert ad_error(mut ch, google.pubsub.v1.SUBSCRIBER_SEEK, rp_at(sub, rp_time(0))) == "Subscription is detached."
+            assert ad_error(mut ch, google.pubsub.v1.SUBSCRIBER_CREATE_SNAPSHOT, rp_snap_req("$p/snapshots/saved", sub)) == "Subscription is detached."
+            assert !text_of(rest(addr, .Get, "$topic/subscriptions", "")?).contains(sub)
+            for m in ["GetIamPolicy", "SetIamPolicy", "TestIamPermissions"] {
+                // Every IAM request carries its resource in field 1, like GetTopicRequest.
+                let path = "/google.iam.v1.IAMPolicy/$m"
+                let body = google.pubsub.v1.GetTopicRequest { topic: topic.clone() }.encode()
+                let e = (try ch.unary(path, body, grpc.CallOptions.default())).err() ?? fail NotFound {}
+                assert e.code == .Unimplemented
+                let bad = (try ch.unary(path, [], grpc.CallOptions.default())).err() ?? fail NotFound {}
+                assert bad.code == .InvalidArgument && bad.message == "Invalid [topics, subscriptions] name: (name=)"
+            }
+            for r in [topic.clone(), sub.clone()] {
+                let got = rest(addr, .Get, "$r:getIamPolicy", "")?
+                assert got.status == 501 && text_of(got) == r#"{"error":{"code":501,"status":"UNIMPLEMENTED"}}"#
+                assert rest(addr, .Post, "$r:setIamPolicy", "{}")?.status == 501
+                assert rest(addr, .Post, "$r:testIamPermissions", "{}")?.status == 501
+            }
+            assert rest(addr, .Get, "$p/snapshots/saved:getIamPolicy", "")?.status == 400
+            assert rest(addr, .Post, "$p/snapshots/saved:setIamPolicy", "{}")?.status == 404
+        }
+    }
+}
+
+test "compat transport chunked request body" {
+    provide { std.sys.Host } {
+        if live_target()? is .Some(addr) {
+            let topic = "${fresh_project()}/topics/events"
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer { std.sys.Net.close(move fd) ?? () }
+            std.sys.Net.send(fd, std.bytes.of_str("PUT /v1/$topic HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n{\"labels\"\r\nc\r\n:{\"k\":\"v\"}} \r\n0\r\n\r\n"))?
+            let rx = std.bytes.Bytes.new()
+            let out = ""
+            while !out.contains("\"k\": \"v\"") && std.sys.Net.recv_upto(fd, mut rx, 4096)? > 0 {
+                out = rx.to_str()?
+                if out.contains("\r\n") && !out.starts_with("HTTP/1.1 200") { break }
+            }
+            assert out.starts_with("HTTP/1.1 200") && out.contains(topic) && out.contains("\"k\": \"v\"")
+        }
+    }
+}
+
+test "compat transport stream ping" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            create_topic(mut ch, topic)?
+            del_create_sub(mut ch, sub, topic)?
+            let (tx, rx) = st_open(mut ch, .Some(google.pubsub.v1.StreamingPullRequest { subscription: sub.clone(), stream_ack_deadline_seconds: 30, protocol_version: 1 }))?
+            assert ad_frame(mut ch, rx)?.received_messages.is_empty()
+            ch.send(tx, google.pubsub.v1.StreamingPullRequest {}.encode())?
+            assert ad_frame(mut ch, rx)?.received_messages.is_empty()
+            let id = rp_pub(mut ch, topic, "a")?
+            let _ = st_one(mut ch, rx, id)?
+            st_half_close(mut ch, tx, rx)?
+            ch.release(rx)
+        }
+    }
+}

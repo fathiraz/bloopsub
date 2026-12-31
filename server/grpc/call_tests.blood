@@ -1,0 +1,38 @@
+namespace bloopsub.server.rpc
+
+test "rpc parked Pull releases raw frame" {
+    let topic = "projects/demo-test/topics/events"
+    let sub = "projects/demo-test/subscriptions/reader"
+    let b = bloopsub.broker.Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: topic.clone() })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: sub.clone(), topic })?
+    let h = grpc.request_headers(google.pubsub.v1.SUBSCRIBER_PULL.path, "http", "localhost", grpc.CallOptions.default(), 0)?
+    let call = Call.open(h, 0)?
+    let req = google.pubsub.v1.PullRequest { subscription: sub, max_messages: 1 }
+    let frame = grpc.frame_message(req.encode(), .Identity, limits())?
+    provide { std.sys.Clock.Fixed } { assert call.feed(mut b, frame, true)?.is_none() }
+    assert call.waiter.is_some()
+    assert call.request.is_none()
+}
+
+priv fn gzip_publish(mut b: bloopsub.broker.Broker, topic: str, total: u64) -> Option<grpc.Code>
+    needs { std.sys.Clock } fails { grpc.Status } {
+    let opts = grpc.CallOptions.default().with_compression(.Gzip)
+    let call = Call.open(grpc.request_headers(google.pubsub.v1.PUBLISHER_PUBLISH.path, "http", "localhost", opts, 0)?, 0)?
+    let req = google.pubsub.v1.PublishRequest { topic: topic.clone() }
+    // Both length prefixes are four-byte varints at this size.
+    req.messages = [google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(total - req.encoded_len() - 10, 0x61) }]
+    let frame = grpc.frame_message(req.encode(), .Gzip, limits())?
+    call.feed(mut b, frame, true) catch { err => return .Some(err.code) }
+    .None
+}
+
+test "rpc publish limit applies after gzip decompression" {
+    provide { std.sys.Clock.Fixed } {
+        let topic = "projects/demo-test/topics/events"
+        let b = bloopsub.broker.Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: topic.clone() })?
+        assert gzip_publish(mut b, topic, 11_000_001)? == .Some(.ResourceExhausted)
+        assert gzip_publish(mut b, topic, 11_000_000)?.is_none()
+    }
+}

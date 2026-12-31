@@ -1,0 +1,179 @@
+namespace bloopsub.broker
+
+pub fn local_listener(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(v) => v.octets()[0] == 127,
+        .V6(v) => v.text() == "::1",
+    }
+}
+
+/// Pin localhost ourselves. A callback never consults DNS or an HTTP proxy.
+pub fn callback_addr(url: str) -> (str, u16) fails { bloopsub.api.wire.Status } {
+    let bad = bloopsub.api.wire.Status { code: .InvalidArgument, message: "Unsupported push_endpoint" }
+    if url.len() > 8192 || url.contains("#") { fail bad }
+    let parsed = std.url.parse_view(url) ?? fail bad
+    let port = parsed.port ?? 80
+    let host = std.text.lower(parsed.host)
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") || port == 0 || host.contains("%") || !parsed.userinfo.is_empty() || (url.len() < 8 || url.byte(7) == '@') { fail bad }
+    if parsed.path.contains("[") || parsed.path.contains("]") { fail bad }
+    // The URL parser accepts bytes and escapes the HTTP request line rejects.
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' { fail bad }
+        if b == '%' && (i + 2 >= url.len() || !std.text.is_ascii_hexdigit(url.byte(i + 1)) || !std.text.is_ascii_hexdigit(url.byte(i + 2))) { fail bad }
+    }
+    if host == "localhost" { return ("127.0.0.1", port) }
+    let addr = std.sys.SocketAddr.parse("${host}:${port}") ?? fail bad
+    if !local_listener(addr) { fail bad }
+    (addr.ip().text(), port)
+}
+
+priv fn validate_push(b: Broker, config: Option<google.pubsub.v1.PushConfig>) fails { bloopsub.api.wire.Status } {
+    if config is .Some(p) {
+        if p.push_endpoint.is_empty() { return }
+        if !b.push_allowed { fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Push requires a loopback listener" } }
+        let (ip, port) = callback_addr(p.push_endpoint)?
+        if !b.push_self.is_empty() && "$ip:$port" == b.push_self {
+            fail bloopsub.api.wire.Status { code: .InvalidArgument, message: "Unsupported push_endpoint" }
+        }
+    }
+}
+
+priv fn normalize_target(b: Broker, policy: Option<google.pubsub.v1.DeadLetterPolicy>)
+    -> Option<google.pubsub.v1.DeadLetterPolicy> fails { bloopsub.api.wire.Status } {
+    let .Some(input) = policy else { return .None }
+    let p = input.clone()
+    if !b.topics.contains(p.dead_letter_topic) {
+        fail bloopsub.api.wire.Status { code: .NotFound, message: "Dead letter topic not found" }
+    }
+    if p.max_delivery_attempts == 0 { p.max_delivery_attempts = 5 }
+    let n = p.max_delivery_attempts
+    if n < 5 || n > 100 {
+        let direction = if n < 5 { "small" } else { "large" }
+        let bound = if n < 5 { "minimum value is 5" } else { "maximum value is 100" }
+        fail bloopsub.api.wire.Status { code: .OutOfRange, message: "The value for max_delivery_attempts is too $direction. You passed $n in the request, but the $bound." }
+    }
+    .Some(move p)
+}
+
+pub fn Broker.modify_push(mut b: Broker, name: str, config: Option<google.pubsub.v1.PushConfig>) fails { bloopsub.api.wire.Status } {
+    let _ = b.get_subscription(name)?
+    let patch = google.pubsub.v1.Subscription { name: name.clone(), push_config: config.clone() }
+    let _ = b.update_subscription(google.pubsub.v1.UpdateSubscriptionRequest {
+        subscription: .Some(move patch), update_mask: .Some(google.protobuf.FieldMask { paths: ["push_config"] }),
+    })?
+}
+
+pub struct Push {
+    pub seq: u64
+    pub config: google.pubsub.v1.PushConfig
+    pub sub: str
+    pub msg: google.pubsub.v1.PubsubMessage
+}
+
+priv fn push_ready(mut b: Broker, name: str) {
+    if b.pushing.contains(name) { return }
+    let .Some(s) = b.subs.get_view(name) else { return }
+    if s.push_config is .Some(p) {
+        if !p.push_endpoint.is_empty() { let _ = b.push_ready.insert(name.clone()) }
+    }
+}
+
+/// A configuration change cancels the old delivery without consuming an attempt.
+priv fn reset_push(mut b: Broker, name: str) {
+    let _ = b.push_ready.remove(name)
+    if b.pushing.remove(name) is .Some(seq) {
+        if detach_lease(mut b, seq, true) is .Some(lease) {
+            if b.queues.remove(name) is .Some(q) {
+                q.push_front(lease.msg_id)
+                b.queues.insert(name.clone(), move q)
+            }
+        }
+    }
+    b.forward_left = b.held.len()
+    mark_ready(mut b, name)
+}
+
+pub fn Broker.next_push(mut b: Broker, now_ns: u64) -> Option<Push> {
+    let _ = b.expire(now_ns)
+    if !deadline_has_capacity(b.deadlines, 1) { return .None }
+    while b.push_ready.len() > 0 {
+        let name = b.push_ready.items_view()[0].clone()
+        let _ = b.push_ready.remove(name)
+        let .Some(s) = b.subs.get_view(name) else { continue }
+        let .Some(config) = s.push_config.clone() else { continue }
+        let req = google.pubsub.v1.PullRequest { subscription: name.clone(), max_messages: 1 }
+        let .Ok(batch) = try lease_batch(mut b, req, now_ns, .None) else { continue }
+        if batch.received_messages.is_empty() { continue }
+        let .Some(msg) = batch.received_messages[0].message.clone() else { continue }
+        b.pushing.insert(name.clone(), b.lease_seq)
+        return .Some(Push { seq: b.lease_seq, config, sub: name, msg })
+    }
+    .None
+}
+
+pub fn Broker.push_active(b: Broker, seq: u64) -> bool {
+    let .Some(lease) = b.leases.get_view(seq) else { return false }
+    b.pushing.lookup(lease.sub) == .Some(seq)
+}
+
+pub fn Broker.finish_push(mut b: Broker, seq: u64, accepted: bool, now_ns: u64) {
+    let _ = b.expire(now_ns)
+    if b.push_active(seq) { release_lease(mut b, seq, accepted, true, true, now_ns) }
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    subscription: str
+    message: Payload
+}
+
+@derive(std.Json)
+priv struct Payload {
+    messageId: str
+    message_id: str
+    publishTime: str
+    publish_time: str
+    data: str
+    attributes: Map<str, str>
+}
+
+pub fn envelope(sub: str, m: google.pubsub.v1.PubsubMessage) -> str {
+    let t = m.publish_time.clone() ?? google.protobuf.Timestamp {}
+    let stamp = bloopsub.api.wire.timestamp_text(t.seconds, t.nanos) ?? ""
+    let attrs: Map<str,str> = Map.new()
+    for a in m.attributes { attrs.insert(a.key.clone(), a.value.clone()) }
+    std.json.encode(Envelope { subscription: sub.clone(), message: Payload {
+        messageId: m.message_id.clone(), message_id: m.message_id.clone(),
+        publishTime: stamp.clone(), publish_time: stamp,
+        data: std.enc.base64_str(m.data, .Standard), attributes: attrs,
+    } })
+}
+
+pub fn check_metadata(cfg: google.pubsub.v1.PushConfig, sub: str, m: google.pubsub.v1.PubsubMessage) fails { bloopsub.api.wire.Status } {
+    let size = sub.len() + cfg.push_endpoint.len() + m.ordering_key.len()
+    for a in m.attributes { size += a.key.len() + a.value.len() + 4 }
+    if size > 8192 { fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Push metadata too large" } }
+}
+
+priv fn check_push_size(cfg: google.pubsub.v1.PushConfig, sub: str, m: google.pubsub.v1.PubsubMessage) fails { bloopsub.api.wire.Status } {
+    if cfg.push_endpoint.is_empty() { return }
+    if m.encoded_len() + 256 > PULL_SINGLE_BYTES {
+        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Push message too large" }
+    }
+    if cfg.wrapper is .Some(.NoWrapper(opts)) {
+        if opts.write_metadata { check_metadata(cfg, sub, m)? }
+        return
+    }
+    // Only serialize during preflight if worst-case JSON escaping could exceed 32 MiB.
+    if 6 * (sub.len() + m.encoded_len()) + 512 > 33_554_432 && envelope(sub, m).len() > 33_554_432 {
+        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Push envelope too large" }
+    }
+}
+
+priv fn check_backlog(b: Broker, name: str, cfg: google.pubsub.v1.PushConfig) fails { bloopsub.api.wire.Status } {
+    if cfg.push_endpoint.is_empty() { return }
+    for id in backlog(b, name) {
+        if b.messages.get_view(id) is .Some(item) { check_push_size(cfg, name, item.message)? }
+    }
+}

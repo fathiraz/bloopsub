@@ -1,0 +1,5 @@
+# Keep checkout-specific exclusions in .git/info/exclude.
+/target/
+/.ports/
+/.agents/
+/docs/superpowers/

@@ -1,0 +1,98 @@
+namespace bloopsub.server
+
+priv fn push_ok(status: u16) -> bool { status == 200 || status == 201 || status == 204 }
+
+priv const PUSH_LIMIT: u64 = 4
+
+priv fn metadata_header(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    if k.starts_with("x-goog-") || k.starts_with("proxy-") { return false }
+    for reserved in ["host","connection","authorization","content-length","content-type","content-encoding","transfer-encoding","expect","upgrade","te","trailer","cookie","keep-alive","origin","referer","user-agent"] {
+        if k == reserved { return false }
+    }
+    true
+}
+
+priv fn post(p: bloopsub.broker.Push) -> http.ClientRequest fails { http.InvalidHeader, bloopsub.api.wire.Status } {
+    let m = p.msg
+    let req = http.ClientRequest.post(p.config.push_endpoint).with_timeout(http.ClientTimeout { total_ms: 2000 })
+    if p.config.wrapper is .Some(.NoWrapper(opts)) {
+        req.headers.set("Content-Type", "application/x-www-form-urlencoded")?
+        if opts.write_metadata {
+            bloopsub.broker.check_metadata(p.config, p.sub, m)?
+            let t = m.publish_time.clone() ?? google.protobuf.Timestamp {}
+            let stamp = bloopsub.api.wire.timestamp_text(t.seconds, t.nanos) ?? ""
+            req.headers.set("x-goog-pubsub-message-id", m.message_id)?
+            req.headers.set("x-goog-pubsub-subscription-name", p.sub)?
+            req.headers.set("x-goog-pubsub-publish-time", stamp)?
+            if !m.ordering_key.is_empty() { req.headers.set("x-goog-ordering-key", m.ordering_key)? }
+            for a in m.attributes {
+                if metadata_header(a.key) { req.headers.set(a.key, a.value)? }
+            }
+        }
+        return req.with_bytes_body(m.data.clone())
+    }
+    req.with_json_body(bloopsub.broker.envelope(p.sub, m))
+}
+
+priv fn push_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: true, allow_private_ips: true, max_in_flight: .Some(PUSH_LIMIT),
+        max_idle_total: 0, max_head_bytes: 8192,
+    }
+}
+
+priv fn submit(mut client: http.ClientReactorCore, p: bloopsub.broker.Push, now: u64) -> Option<http.ReactorTicket>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let (ip, _) = bloopsub.broker.callback_addr(p.config.push_endpoint) ?? return .None
+    let req = post(p) ?? return .None
+    let prepared = push_config().prepare_request(move req, .None, [ip]) ?? return .None
+    let ticket = client.submit_open(move prepared, now) ?? return .None
+    .Some(ticket)
+}
+
+priv fn complete(mut active: Map<u64,http.ReactorTicket>, mut b: bloopsub.broker.Broker, slot: u32, gen: u32, ok: bool, now: u64) {
+    for seq in active.keys_view().to_vec() {
+        let .Some(t) = active.lookup(seq) else { continue }
+        if t.slot == slot && t.gen == gen {
+            let _ = active.remove(seq)
+            b.finish_push(seq, ok, now)
+            return
+        }
+    }
+}
+
+priv fn pump(mut client: http.ClientReactorCore, mut active: Map<u64,http.ReactorTicket>, mut b: bloopsub.broker.Broker, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if active.len() > 0 {
+        for seq in active.keys_view() {
+            if !b.push_active(seq) {
+                if active.lookup(seq) is .Some(ticket) { let _ = client.submit_cancel(ticket, now) }
+            }
+        }
+        if (try client.poll_once(.Some(0))).is_err() { return }
+        let events = client.take_events()
+        Vec.drain_with<http.ReactorEvent>(move events, |move ev: http.ReactorEvent| {
+            match move ev {
+                .Opened { slot, gen, response } => {
+                    let (code, _, handle) = http.OpenedResponse.into_parts(move response)
+                    let closed = try client.submit_close(move handle, .Abort, now)
+                    complete(mut active, mut b, slot, gen, closed.is_ok() && push_ok(code), now)
+                },
+                .OpenFailed { slot, gen, .. } => complete(mut active, mut b, slot, gen, false, now),
+                .ReadDone { .. } => (),
+                .ReadFailed { .. } => (),
+                .Closed { .. } => (),
+            }
+        })
+    }
+    b.forward_dead_letters()
+    for _ in 0..(PUSH_LIMIT - active.len()) {
+        let .Some(p) = b.next_push(now) else { break }
+        if submit(mut client, p, now) is .Some(ticket) {
+            active.insert(p.seq, ticket)
+        } else {
+            b.finish_push(p.seq, false, now)
+        }
+    }
+}

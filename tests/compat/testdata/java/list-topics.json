@@ -1,0 +1,11 @@
+{
+  "topics": [{
+    "name": "projects/demo-golden/topics/dlq"
+  }, {
+    "name": "projects/demo-golden/topics/events",
+    "labels": {
+      "env": "test",
+      "team": "core"
+    }
+  }]
+}

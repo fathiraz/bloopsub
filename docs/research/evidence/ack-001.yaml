@@ -1,0 +1,32 @@
+id: ACK-001
+status: verified_in_part
+recorded_on: '2026-11-26'
+reference:
+  manifest: manifest.yaml
+  sdk_version: '594.0.1'
+  emulator_version: '0.8.38'
+  image_digest: sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+  proto_commit: 25fb8ea2d4bfa8fd41e24b28029e34a4adc35db0
+setup: Same pinned loopback emulator and raw generated gRPC clients as pub-001.yaml. Each invalid-ID case uses two subscriptions with real, distinct leases for the same payload.
+observations:
+  invalid_ids:
+    request: Try empty ID list, one empty ID, 'not-ack', an actual ID from the other subscription, and mixed valid/empty IDs in either order. Run for ACK and ModifyAckDeadline(0).
+    result: INVALID_ARGUMENT for each; no delivery was released. A subsequent valid nack confirmed both original leases remained active.
+  modification_range:
+    request: Modify a live lease with -1, 601, 600, 1 and 0 seconds in succession.
+    result: -1 returned INVALID_ARGUMENT; the rest, including 601, returned OK. The probe verifies 601 acceptance, not its actual duration.
+  nack_and_stale_replacement:
+    request: Nack with deadline 0 and pull again. Use the old ACK ID with both ACK and deadline 0, then nack the new lease and pull again. ACK the latest delivery, then repeat ACK and deadline 0 with that ID.
+    result: Redelivery used the same message ID and a different ACK ID. Old and consumed IDs returned OK but did not release or modify the replacement lease; a valid nack of that lease still redelivered.
+  deleted_topic:
+    request: Publish 'first' and 'second', lease one, then delete the topic. Try Publish while the topic is absent; nack the old lease, pull and ACK the two old messages. Recreate the topic, attach a fresh subscription, and publish 'new'.
+    result: Publish while absent returned NOT_FOUND. The surviving subscription could nack, pull and ACK old messages. The fresh subscription received 'new' and the old subscription received nothing from the recreated topic.
+  deleted_subscription:
+    request: Delete a subscription with queued and leased data. Try Pull, ACK and deadline modification while absent. Recreate under the same name, pull, then publish and lease a new message. Repeat changes with the old lease ID; verify the current lease can still be nacked and redelivered.
+    result: All three calls while absent returned NOT_FOUND. Recreated subscription started empty. Old IDs returned OK without altering the current lease.
+  timing_and_expiry:
+    request: Set live leases to one second; wait four seconds and verify an untouched control redelivers. Before pulling the other two subscriptions, ACK one old ID and set the other's deadline to 60 seconds. Separately shorten a five-second lease to two seconds from the modification call, and update a subscription's default from 10 to 20 seconds while its first delivery is leased.
+    result: Both calls on expired IDs returned OK; immediate Pull was empty after both calls even though the untouched control redelivered. The shortened lease was not deliverable shortly before its new deadline and was deliverable afterward. The existing lease expired within the original 10-second window plus the two-second observation allowance after changing the default.
+    limitation: Immediate Pull establishes suppression in the observed window, not permanent removal or the exact time to another delivery.
+normalization: Compare canonical status, observed lease effects and message identity. Compare old message membership after topic deletion without pinning order. Do not compare literal message IDs or ACK IDs.
+confidence: High for listed requests. Timing checks and unknown ID forms are separate from these observations.
