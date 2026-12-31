@@ -226,6 +226,35 @@ pub fn invoke(mut b: bloopsub.broker.Broker, rpc: str, data: [u8], path: Option<
     }
 }
 
+/// Follows the 5-byte message envelopes in the raw request bytes. The decoder keeps its partial
+/// message private, so this is how a call knows what it is holding, whatever the compression.
+@derive(Copy)
+priv struct Held {
+    seen: u64 = 0 // envelope bytes of the current message read so far, 0 to 5
+    left: u64 = 0 // body bytes the current message still needs
+    held: u64 = 0 // bytes of the unfinished message
+}
+
+priv fn Held.track(mut h: Held, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        if h.seen < 5 {
+            // Byte 0 is the compression flag; bytes 1 to 4 are the big-endian body length.
+            if h.seen > 0 { h.left = h.left * 256 + data[at].to_u64() }
+            h.seen += 1
+            h.held += 1
+            at += 1
+            if h.seen == 5 && h.left == 0 { h.seen = 0; h.held = 0 }
+        } else {
+            let take = std.num.min(h.left, data.len() - at)
+            h.left -= take
+            h.held += take
+            at += take
+            if h.left == 0 { h.seen = 0; h.held = 0 }
+        }
+    }
+}
+
 pub struct Call {
     pub method: proto.MethodDesc
     pub deadline: u64
@@ -234,6 +263,7 @@ pub struct Call {
     pub started: bool = false
     priv decoder: grpc.Deframer
     priv request: Option<Vec<u8>> = .None
+    priv wire: Held = Held {}
 }
 
 pub fn Call.open(headers: Vec<http.H2Field>, now: u64) -> Call fails { grpc.Status } {
@@ -244,8 +274,16 @@ pub fn Call.open(headers: Vec<http.H2Field>, now: u64) -> Call fails { grpc.Stat
     Call { method: desc, deadline, decoder: grpc.Deframer.new(head.encoding, limits()) }
 }
 
+/// Request bytes this call is holding: an unfinished message, and a decoded unary request that
+/// waits for the client to half-close.
+pub fn Call.buffered(call: Call) -> u64 {
+    let request: u64 = if call.request is .Some(r) { r.len() } else { 0 }
+    call.wire.held + request
+}
+
 pub fn Call.feed(mut call: Call, mut b: bloopsub.broker.Broker, data: [u8], end: bool)
     -> Option<Vec<u8>> needs { std.sys.Clock } fails { grpc.Status } {
+    call.wire.track(data)
     let frames: Vec<Vec<u8>> = []
     call.decoder.feed(data, mut frames)?
     if end { call.decoder.finish()? }

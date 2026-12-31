@@ -36,3 +36,42 @@ test "rpc publish limit applies after gzip decompression" {
         assert gzip_publish(mut b, topic, 11_000_000)?.is_none()
     }
 }
+
+priv fn publish_call(move opts: grpc.CallOptions) -> Call fails { grpc.Status } {
+    Call.open(grpc.request_headers(google.pubsub.v1.PUBLISHER_PUBLISH.path, "http", "localhost", move opts, 0)?, 0)?
+}
+
+test "rpc call counts the wire bytes its decoder holds" {
+    provide { std.sys.Clock.Fixed } {
+        let b = bloopsub.broker.Broker.new()
+        let call = publish_call(grpc.CallOptions.default())?
+        assert call.buffered() == 0
+        // An envelope that declares a 100,000-byte message (0x000186A0), cut in the middle of the envelope.
+        assert call.feed(mut b, [0, 0, 1], false)?.is_none()
+        assert call.buffered() == 3
+        assert call.feed(mut b, [0x86, 0xA0], false)?.is_none()
+        assert call.buffered() == 5
+        assert call.feed(mut b, Vec.filled<u8>(20_000, 7), false)?.is_none()
+        assert call.buffered() == 20_005
+    }
+}
+
+test "rpc call holds a decoded request until the client half-closes" {
+    provide { std.sys.Clock.Fixed } {
+        let b = bloopsub.broker.Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/demo-test/topics/events" })?
+        let call = publish_call(grpc.CallOptions.default().with_compression(.Gzip))?
+        let req = google.pubsub.v1.PublishRequest { topic: "projects/demo-test/topics/events" }
+        req.messages = [google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(3_000, 0x61) }]
+        let frame = grpc.frame_message(req.encode(), .Gzip, limits())?
+        // Gzip makes the wire frame much smaller than the payload, so the count must follow the wire bytes.
+        let half = frame.len() / 2
+        assert call.feed(mut b, frame[0..half], false)?.is_none()
+        assert call.buffered() == half
+        assert call.feed(mut b, frame[half..frame.len()], false)?.is_none()
+        // The message is complete, but a unary call keeps its request until END_STREAM.
+        assert call.buffered() == req.encoded_len()
+        assert call.feed(mut b, [], true)?.is_some()
+        assert call.buffered() == 0
+    }
+}
