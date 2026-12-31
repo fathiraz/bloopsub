@@ -33,6 +33,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [ "v$(cat version.txt)" = "$RELEASE_TAG" ] || { echo "tag $RELEASE_TAG does not match version.txt $(cat version.txt)" >&2; exit 1; }
           bash .github/scripts/ci.sh
           mkdir -p target/dist
           cp target/bloopsub "target/dist/bloopsub-$RELEASE_TAG-$PLATFORM"
@@ -63,14 +64,19 @@ jobs:
           mac="bloopsub-$RELEASE_TAG-macos-arm64"
           linux="bloopsub-$RELEASE_TAG-linux-x86_64"
           sha256sum "$mac" "$linux" > SHA256SUMS
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "bloopsub $RELEASE_TAG" \
-              --notes "Native binaries for macOS arm64 and Linux x86-64. Verify the download with SHA256SUMS before running it. See LICENSE and NOTICE in the tagged source for licenses."
-          fi
+          state=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$state" in
+            none)
+              gh release create "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
+                --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "bloopsub $RELEASE_TAG" \
+                --notes "Native binaries for macOS arm64 and Linux x86-64. Verify the download with SHA256SUMS before running it. See LICENSE and NOTICE in the tagged source for licenses." ;;
+            true)
+              gh release upload "$RELEASE_TAG" "$mac" "$linux" SHA256SUMS \
+                --repo "$GITHUB_REPOSITORY" --clobber ;;
+            *)
+              echo "$RELEASE_TAG is already public; its assets are never replaced" >&2
+              exit 1 ;;
+          esac
           # Download what was uploaded and check it against the checksums before the release goes public.
           check=$(mktemp -d)
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$check" \
