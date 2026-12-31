@@ -314,6 +314,7 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
             slot,
         })
         ordering_acquire(mut b, generation, okey)
+        ordering_leased(mut b, generation, chosen_ids[i])
         add_sub_lease(mut b, request.subscription, seq)
     }
     if stream_id is .Some(sid) {
