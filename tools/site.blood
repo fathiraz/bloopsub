@@ -16,7 +16,7 @@ priv fn documents(dir: str, mut docs: Vec<str>) needs { std.sys.Fs } fails { std
 priv fn web(path: str) -> str { path.replace(".md", ".html") }
 
 priv fn index_text(docs: [str]) -> str {
-    let out = "# bloopsub\n\nA Google Pub/Sub emulator written in Blood.\n\n- [Agent skill]($SKILL)\n"
+    let out = "# bloopsub\n\nLocal Pub/Sub for development. Keep your SDK, project ID, and emulator host, and run without a JVM.\n\n- [Agent skill]($SKILL)\n"
     for doc in docs { out.push("- [${doc}](${web(doc)})\n") }
     out
 }
@@ -146,7 +146,7 @@ priv fn landing(text: str, data: Launch, mut pages: Map<str, str>) -> str
     <section class="hero">
       <div class="hero-copy">
         <h1>Pub/Sub on <span>localhost.</span></h1>
-        <p>A Google Pub/Sub emulator written in Blood. Switch from Java and keep your SDK, project ID and emulator endpoint.</p>
+        <p>Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and run without a JVM.</p>
         <div class="hero-actions">
           <a class="button" href="#install">Install bloopsub</a>
           <a class="film-link" href="#film"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M5 3l8 5-8 5z" fill="currentColor"/></svg>Watch the film</a>

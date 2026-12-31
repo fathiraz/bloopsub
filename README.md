@@ -1,12 +1,12 @@
 # bloopsub
 
-A Google Pub/Sub emulator written in Blood.
+Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and run without a JVM.
 
 [Documentation](docs/compatibility.md) · [Feature coverage](docs/features-gap.md) · [Benchmarks](docs/feature-benchmark.md) · [Releases](https://github.com/fathiraz/bloopsub/releases)
 
-[![A walking red droplet names the measured wins and sends an order to three subscriptions. Watch the launch film.](assets/launch-poster.webp)](https://fathiraz.github.io/bloopsub/#film)
+https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c
 
-[Watch the 56-second launch film](assets/launch-film.mp4) · [How it was made](assets/README.md)
+[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
 
 Run a local publish and delivery loop with your existing SDK. One native executable serves gRPC and REST on the same socket. It starts with an empty broker and needs no credentials or JVM.
 

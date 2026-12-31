@@ -57,6 +57,28 @@ test "site offers an opt-in launch film with a poster and text description" {
     assert section.contains("56 seconds")
 }
 
+test "site hero uses the local Pub/Sub pitch" {
+    let data = Launch {
+        recorded: "test", host: "fixture", versions: "fixture", binary_sha256: "fixture", method: "fixture",
+        rows: [Row { label: "HTTP 200", unit: "ms", java: 1155.5382085, blood: .Some(5.473771) }]
+    }
+    provide { std.sys.Host } {
+        let pages: Map<str, str> = Map.new()
+        let home = landing("## Measured\n", data, mut pages)?
+        assert home.contains("Local Pub/Sub for development")
+        assert home.contains("Keep your SDK, project ID, and emulator host")
+    }
+}
+
+test "readme plays the launch film from a GitHub attachment" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        assert readme.contains("https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c")
+        assert readme.contains("https://fathiraz.github.io/bloopsub/")
+        assert !readme.contains("Watch the 56-second launch film")
+    }
+}
+
 test "launch captions carry the spoken script" {
     provide { std.sys.Host } {
         let captions = std.sys.Fs.read_text("assets/launch-captions.vtt")?
