@@ -1,0 +1,215 @@
+name: Blood Upgrade
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: blood-upgrade
+  cancel-in-progress: false
+
+jobs:
+  check-and-pr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check latest anomalyco/blood release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' workspace.blood | head -n 1)
+          [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "could not parse current toolchain" >&2; exit 1; }
+          latest_tag=$(gh api repos/anomalyco/blood/releases/latest --jq '.tag_name')
+          latest="${latest_tag#v}"
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected latest tag: $latest_tag" >&2; exit 1; }
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          branch="chore/upgrade-blood-$latest"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if [[ "$latest" == "$current" ]]; then
+            echo "Already on Blood $current."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          open_count=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq 'length')
+          if [[ "$open_count" != "0" ]]; then
+            echo "Open PR already exists for $branch."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            echo "Branch $branch already exists on origin; skipping."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install latest Blood (linux-x86_64)
+        if: steps.check.outputs.needed == 'true'
+        id: install
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/releases/download/v$LATEST"
+          archive="blood-$LATEST-linux-x86_64.tar.gz"
+          dest="$RUNNER_TEMP/blood-$LATEST"
+          mkdir -p "$dest"
+          cd "$dest"
+          expected_digest=$(gh api "repos/anomalyco/blood/releases/tags/v$LATEST" \
+            --jq '.assets[] | select(.name == "SHA256SUMS.txt") | .digest // empty')
+          expected_sha="${expected_digest#sha256:}"
+          curl --retry 3 -fsSLO "$url/SHA256SUMS.txt"
+          curl --retry 3 -fsSLO "$url/$archive"
+          sums_sha=$(shasum -a 256 SHA256SUMS.txt | awk '{print $1}')
+          if [[ -n "$expected_sha" && "$sums_sha" != "$expected_sha" ]]; then
+            echo "SHA256SUMS.txt digest mismatch: got $sums_sha expected $expected_sha" >&2
+            exit 1
+          fi
+          awk -v file="$archive" '$2 == file {print; count++} END {exit count != 1}' SHA256SUMS.txt > selected
+          shasum -a 256 -c selected
+          tar -xzf "$archive"
+          ./blood --version
+          echo "sums_sha=$sums_sha" >> "$GITHUB_OUTPUT"
+          echo "$dest" >> "$GITHUB_PATH"
+
+      - name: Bump pins, update lockfile, and verify
+        if: steps.check.outputs.needed == 'true'
+        id: bump
+        env:
+          CURRENT: ${{ steps.check.outputs.current }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          SUMS_SHA: ${{ steps.install.outputs.sums_sha }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          BLOOD_TOOLCHAIN: local
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -euo pipefail
+          git checkout -b "$BRANCH"
+
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          cur = os.environ["CURRENT"]
+          lat = os.environ["LATEST"]
+          sums_sha = os.environ["SUMS_SHA"]
+          cur_esc = re.escape(cur)
+          lat_esc = re.escape(lat)
+
+          def replace_if_exists(rel, old, new):
+              p = pathlib.Path(rel)
+              if not p.exists():
+                  return
+              txt = p.read_text()
+              if old in txt:
+                  p.write_text(txt.replace(old, new))
+
+          replace_if_exists("workspace.blood", f'toolchain: "{cur}"', f'toolchain: "{lat}"')
+          replace_if_exists("NOTICE", f"Blood {cur}", f"Blood {lat}")
+          replace_if_exists("api/gen/README.md", f"Blood {cur}", f"Blood {lat}")
+          replace_if_exists("docs/compatibility.md", f"Blood {cur}", f"Blood {lat}")
+          replace_if_exists(
+              "README.md",
+              f"Install [Blood {cur}](https://github.com/anomalyco/blood/releases/tag/v{cur})",
+              f"Install [Blood {lat}](https://github.com/anomalyco/blood/releases/tag/v{lat})",
+          )
+          replace_if_exists("SECURITY.md", f"Blood `{cur}`", f"Blood `{lat}`")
+
+          action = pathlib.Path(".github/actions/blood/action.yml")
+          atxt = action.read_text()
+          atxt = atxt.replace(f"Blood {cur}", f"Blood {lat}")
+          atxt = atxt.replace(f"version={cur}", f"version={lat}")
+          atxt = re.sub(
+              r'echo "[0-9a-f]{64}  SHA256SUMS\.txt"',
+              f'echo "{sums_sha}  SHA256SUMS.txt"',
+              atxt,
+          )
+          atxt = atxt.replace(f"^blood {cur_esc}( |$)", f"^blood {lat_esc}( |$)")
+          action.write_text(atxt)
+          PY
+
+          report="$RUNNER_TEMP/upgrade-report.md"
+          failed=false
+          {
+            echo "Automated bump from Blood \`$CURRENT\` to \`$LATEST\` (release: https://github.com/anomalyco/blood/releases/tag/v$LATEST)."
+            echo ""
+            echo "Historical benchmark records are left untouched."
+            echo ""
+            echo "### Checks"
+          } > "$report"
+
+          run_step() {
+            local label="$1"
+            shift
+            local log="$RUNNER_TEMP/step.log"
+            if "$@" >"$log" 2>&1; then
+              echo "- \`$label\` → pass" >> "$report"
+              return 0
+            else
+              echo "- \`$label\` → fail" >> "$report"
+              failed=true
+              {
+                echo ""
+                echo "<details><summary>$label output</summary>"
+                echo ""
+                echo '```text'
+                tail -n 60 "$log"
+                echo '```'
+                echo "</details>"
+              } >> "$report"
+              return 1
+            fi
+          }
+
+          if run_step "blood pkg update" blood pkg update; then
+            blood rewrite --to "$LATEST" --from "$CURRENT" --apply --allow-dirty >"$RUNNER_TEMP/rewrite.log" 2>&1 || true
+            if ! blood --frozen run bloopsub.tools.bindings.main -- check >/dev/null 2>&1; then
+              run_step "bindings write" blood --frozen run bloopsub.tools.bindings.main -- write || true
+            fi
+            run_step "blood --frozen check" blood --frozen check || true
+            run_step "blood --frozen lint" blood --frozen lint || true
+            run_step "bindings check" blood --frozen run bloopsub.tools.bindings.main -- check || true
+            run_step "site build" blood --frozen run bloopsub.tools.site.main || true
+            run_step "blood --frozen test" blood --frozen test || true
+            mkdir -p target
+            run_step "release build" blood --frozen build bloopsub.app.main --release -o target/bloopsub || true
+          fi
+
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Commit, push, and open PR
+        if: steps.check.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          FAILED: ${{ steps.bump.outputs.failed }}
+        run: |
+          set -euo pipefail
+          rm -rf target
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No changes produced."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: upgrade Blood toolchain and packages to $LATEST"
+          git push -u origin "$BRANCH"
+          draft_flag=()
+          if [[ "$FAILED" == "true" ]]; then
+            draft_flag+=(--draft)
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "chore: upgrade Blood toolchain and packages to $LATEST" \
+            --body-file "$RUNNER_TEMP/upgrade-report.md" \
+            "${draft_flag[@]}"
