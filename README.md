@@ -4,7 +4,7 @@ Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and
 
 [Documentation](docs/compatibility.md) · [Feature coverage](docs/features-gap.md) · [Benchmarks](docs/feature-benchmark.md) · [Releases](https://github.com/fathiraz/bloopsub/releases)
 
-https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c
+https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
 
 [Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
 
