@@ -17,6 +17,17 @@ pub fn bind(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { 
     Listener { socket, bound, local: bloopsub.broker.local_listener(addr), self_addr: "${addr.ip().text()}:$bound" }
 }
 
+// shortcut: below the default macOS fd soft limit of 256, make configurable if someone needs more
+pub const MAX_CLIENTS: u64 = 200
+/// A half-sent request, or queued output the peer does not read, may hold a connection this long.
+pub const STALL_NS: u64 = 60_000_000_000
+
+@derive(Copy)
+pub struct Limits {
+    pub max_clients: u64 = MAX_CLIENTS
+    pub stall_ns: u64 = STALL_NS
+}
+
 priv fn blocked(err: std.sys.IoError) -> bool {
     match err.kind {
         .WouldBlock => true,
@@ -26,19 +37,27 @@ priv fn blocked(err: std.sys.IoError) -> bool {
 }
 
 priv fn ready(fd: std.os.Fd, mut c: Conn, readable: bool, mut state: State) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // Output queued after a long idle starts its own stall clock, not one from the last write.
+    if c.tx.is_empty() { c.last_tx = now }
     if readable {
         let n = std.sys.Net.recv_upto(fd, mut c.rx, 65_536) catch { err => return blocked(err) }
         if n == 0 { return false }
+        c.last_rx = now
         c.receive(mut state)
     }
     if !c.tx.is_empty() {
         let n = std.sys.Net.send_from(fd, c.tx, 0) catch { err => return blocked(err) }
         if n == 0 { return false }
+        c.last_tx = now
         c.tx.consume(n)
         if c.tx.is_empty() && !c.rx.is_empty() && !c.closing { c.receive(mut state) }
     }
     (!c.closing || c.pending() || !c.tx.is_empty()) && c.rx.len() <= bloopsub.api.wire.MAX_MESSAGE_BYTES + http.MAX_HEAD
 }
+
+/// How often the loop looks for stalled connections.
+priv const SWEEP_NS: u64 = 1_000_000_000
 
 priv fn close_clients(mut clients: Map<u64, Conn>) needs { std.sys.Net } {
     for key in clients.keys_view() {
@@ -49,6 +68,11 @@ priv fn close_clients(mut clients: Map<u64, Conn>) needs { std.sys.Net } {
 
 /// Tokens are unique across descriptor reuse, including stale events in the same poll batch.
 pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
+    run_with(move l, stop, Limits {})?
+}
+
+pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
     let Listener { socket, local, self_addr, .. } = move l
     let listener = std.os.into_raw(move socket)
@@ -68,6 +92,7 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
     let read = std.sys.Interest.of(.Readable)
     std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 0 }, read)?
     let token: u64 = 0
+    let next_sweep: u64 = 0
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     while !stop.load(std.sync.Ordering.Acquire) {
         let before = std.sys.Clock.now()
@@ -88,13 +113,20 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
                     let next = try std.sys.Net.accept_nonblocking(server)
                     let _ = std.os.into_raw(move server)
                     let .Ok(client) = next else { break }
-                    token += 1
                     let raw = std.os.into_raw(move client)
+                    if clients.len() >= limits.max_clients {
+                        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                        continue
+                    }
+                    token += 1
                     if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, read)).is_err() {
                         std.sys.Net.close(std.os.from_raw(raw)) ?? ()
                         continue
                     }
-                    clients.insert(token, Conn.new(raw))
+                    let fresh = Conn.new(raw)
+                    fresh.last_rx = before
+                    fresh.last_tx = before
+                    clients.insert(token, move fresh)
                 }
                 continue
             }
@@ -112,6 +144,17 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
             }
         }
         let now = std.sys.Clock.now()
+        if now >= next_sweep {
+            next_sweep = now + SWEEP_NS
+            for key in clients.keys_view().to_vec() {
+                let .Some(current) = clients.get_view(key) else { continue }
+                if !current.stalled(now, limits.stall_ns) { continue }
+                let .Some(c) = clients.remove(key) else { continue }
+                c.disconnect(mut state.broker)
+                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+                std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+            }
+        }
         let _ = state.broker.expire(now)
         pump(mut client, mut active, mut state.broker, now)
         let ids = state.broker.take_ready()
@@ -120,6 +163,7 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
             if !current.pending() { continue }
             let .Some(c) = clients.remove(key) else { continue }
             let was_empty = c.tx.is_empty()
+            if was_empty { c.last_tx = now }
             if (try c.wake(mut state, ids, now)).is_err() {
                 c.disconnect(mut state.broker)
                 std.sys.Poll.deregister(mut poll, c.fd) ?? ()

@@ -477,3 +477,155 @@ test "server streaming pull is not capped by cumulative small requests" {
         assert c.pending()
     }
 }
+
+test "server conn is stalled by a half-sent request" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        c.rx.push_str("POST /v1/$TOPIC:publish HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+        c.receive(mut state)
+        assert !c.rx.is_empty() && c.tx.is_empty()
+        c.last_rx = 1_000
+        assert !c.stalled(1_000 + STALL_NS, STALL_NS)
+        assert c.stalled(1_000 + STALL_NS + 1, STALL_NS)
+    }
+}
+
+test "server conn is stalled by a half-sent gRPC message" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let _ = incoming_at(mut client, mut c, "/google.pubsub.v1.Publisher/Publish", partial_frame(100_000, 20_000).view_of())?
+        c.receive(mut state)
+        c.tx.clear()
+        assert c.pending()
+        c.last_rx = 1_000
+        assert !c.stalled(1_000 + STALL_NS, STALL_NS)
+        assert c.stalled(1_000 + STALL_NS + 1, STALL_NS)
+    }
+}
+
+test "server conn with a parked pull is not stalled" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let body = "{\"maxMessages\":1}"
+        c.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        c.receive(mut state)
+        assert c.pending() && c.rx.is_empty() && c.tx.is_empty()
+        assert !c.stalled(10 * STALL_NS, STALL_NS)
+    }
+}
+
+test "server conn with an open streaming pull is not stalled" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let _ = incoming(mut client, mut c, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?)?
+        c.receive(mut state)
+        c.tx.clear()
+        assert state.broker.waiter_count() == 1
+        assert !c.stalled(10 * STALL_NS, STALL_NS)
+    }
+}
+
+test "server conn that never reads is stalled" {
+    let c = Conn.new(-1)
+    c.tx.push_str("HTTP/1.1 200 OK\r\n")
+    c.last_tx = 500
+    assert !c.stalled(500 + STALL_NS, STALL_NS)
+    assert c.stalled(500 + STALL_NS + 1, STALL_NS)
+}
+
+/// True when the server closes `fd` within `ns`. Polls without blocking, so a server that never closes fails the test.
+priv fn closed_within(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            err => {
+                if blocked(err) {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                }
+                return true
+            },
+        }
+        if n == 0 { return true }
+    }
+    false
+}
+
+/// A keep-alive `GET /healthz` on `fd` answered with 200.
+priv fn healthy(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Net.send(fd, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return false }
+        let text = rx.to_str()?
+        if text.ends_with("\r\n\r\n") { return text.starts_with("HTTP/1.1 200 OK\r\n") }
+    }
+}
+
+test "server refuses clients past the cap" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let served = std.sync.Atomic.new<u64>(0)
+        let refused = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                // A reply proves each of the two admitted clients is registered before the third connects.
+                let first = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move first) ?? () }
+                let second = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move second) ?? () }
+                if (healthy(first) ?? false) && (healthy(second) ?? false) { let _ = served.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let third = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move third) ?? () }
+                if closed_within(third, 2_000_000_000)? { let _ = refused.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if (healthy(first) ?? false) && (healthy(second) ?? false) { let _ = served.fetch_add(1, std.sync.Ordering.AcqRel) }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
+            run_with(move l, stop, Limits { max_clients: 2, stall_ns: STALL_NS })?
+        }
+        assert refused.load(std.sync.Ordering.Acquire) == 1
+        assert served.load(std.sync.Ordering.Acquire) == 2
+    }
+}
+
+test "server closes a stalled half-request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let closed = std.sync.Atomic.new<u64>(0)
+        let later = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let fd = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move fd) ?? () }
+                std.sys.Net.send(fd, b"POST /v1/projects/demo-srv/topics/events:publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{")?
+                if closed_within(fd, 5_000_000_000)? { let _ = closed.fetch_add(1, std.sync.Ordering.AcqRel) }
+                // Closing the stalled connection leaves the server answering others.
+                let after = exchange(port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") ?? ""
+                if after.starts_with("HTTP/1.1 200 OK\r\n") { let _ = later.fetch_add(1, std.sync.Ordering.AcqRel) }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
+            run_with(move l, stop, Limits { max_clients: 200, stall_ns: 300_000_000 })?
+        }
+        assert closed.load(std.sync.Ordering.Acquire) == 1
+        assert later.load(std.sync.Ordering.Acquire) == 1
+    }
+}
