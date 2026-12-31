@@ -1,10 +1,14 @@
 namespace bloopsub.server
 
+/// Request bytes one connection may hold for unfinished calls: two maximum-size messages.
+priv const INBOUND_LIMIT: u64 = 2 * bloopsub.api.wire.MAX_MESSAGE_BYTES
+
 pub struct Conn {
     pub fd: i32
     pub rx: std.bytes.Bytes
     pub tx: std.bytes.Bytes
     pub closing: bool = false
+    pub inbound_limit: u64 = INBOUND_LIMIT
     priv calls: Map<u32, bloopsub.server.rpc.Call> = Map.new()
     priv bodies: Map<u32, Request> = Map.new()
     priv waiting: Map<u32, Wait> = Map.new()
@@ -159,6 +163,18 @@ priv fn send_rpc(mut c: Conn, mut h: http.H2Conn, stream: u32, mut call: bloopsu
     h.send_data(stream, payload, false, mut c.tx)?
 }
 
+/// Request bytes this connection holds for calls and REST bodies that have not finished.
+priv fn buffered(c: Conn) -> u64 {
+    let total: u64 = 0
+    for stream in c.calls.keys_view() {
+        if c.calls.get_view(stream) is .Some(call) { total += call.buffered() }
+    }
+    for stream in c.bodies.keys_view() {
+        if c.bodies.get_view(stream) is .Some(req) { total += req.body.len() }
+    }
+    total
+}
+
 priv fn cancel(mut c: Conn, stream: u32, mut b: bloopsub.broker.Broker) {
     if c.calls.remove(stream) is .Some(call) {
         if call.waiter is .Some(id) { b.close_waiter(id) }
@@ -264,6 +280,11 @@ priv fn receive_h2(mut c: Conn, mut h: http.H2Conn, mut state: State) needs { st
             .Data { stream, bytes, end_stream } => {
                 h.release_stream_capacity(stream, bytes.len(), mut c.tx)?
                 process(mut c, mut h, stream, bytes, end_stream, mut state)?
+                // This frame is the only thing that grew the total, so its stream is the one over the limit.
+                if buffered(c) > c.inbound_limit {
+                    h.reset(stream, .EnhanceYourCalm, mut c.tx)
+                    cancel(mut c, stream, mut state.broker)
+                }
             },
             .Trailers { stream, .. } => process(mut c, mut h, stream, [], true, mut state)?,
             .Reset { stream, .. } => cancel(mut c, stream, mut state.broker),

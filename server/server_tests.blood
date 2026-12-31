@@ -155,14 +155,18 @@ test "server routes h2c rest and grpc on one connection" {
 priv const TOPIC: str = "projects/demo-srv/topics/events"
 priv const SUB: str = "projects/demo-srv/subscriptions/reader"
 
-priv fn incoming(mut client: http.H2Conn, mut c: Conn, bytes: [u8]) -> u32 fails { http.H2Error, http.BadUrl } {
-    let url = http.parse_url("http://127.0.0.1:8085/google.pubsub.v1.Subscriber/StreamingPull")?
+priv fn incoming_at(mut client: http.H2Conn, mut c: Conn, path: str, bytes: [u8]) -> u32 fails { http.H2Error, http.BadUrl } {
+    let url = http.parse_url("http://127.0.0.1:8085$path")?
     let req = http.H2Message.request(.Post, url)?
     req.headers.push(http.H2Field.new("content-type", "application/grpc"))
     req.headers.push(http.H2Field.new("te", "trailers"))
     let id = client.open_stream(req.headers, false, mut c.rx)?
     client.send_data(id, bytes, false, mut c.rx)?
     id
+}
+
+priv fn incoming(mut client: http.H2Conn, mut c: Conn, bytes: [u8]) -> u32 fails { http.H2Error, http.BadUrl } {
+    incoming_at(mut client, mut c, "/google.pubsub.v1.Subscriber/StreamingPull", bytes)?
 }
 
 test "server cancel releases waiter" {
@@ -387,5 +391,89 @@ test "server refuses a Content-Length at the u64 limit" {
         c.rx.push_str("PUT /v1/$TOPIC HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n")
         c.receive(mut state)
         assert c.closing && c.tx.to_str()?.starts_with("HTTP/1.1 4")
+    }
+}
+
+/// A gRPC envelope that declares `declared` body bytes, with only `sent` bytes of the whole frame present.
+priv fn partial_frame(declared: u32, sent: u64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(0)
+    frame.push_u32_be(declared)
+    frame.push_bytes(Vec.filled<u8>(sent - 5, 1))
+    frame
+}
+
+/// The streams the server reset. Reading `c.tx` also hands the client the server's window updates.
+priv fn resets(mut client: http.H2Conn, mut c: Conn) -> Vec<u32> fails { http.H2Error } {
+    let ids: Vec<u32> = []
+    let at: u64 = 0
+    loop {
+        let next = client.receive_stream(c.tx, mut at, mut c.rx)?
+        let .Some(event) = next else { break }
+        match move event {
+            .Reset { stream, .. } => ids.push(stream),
+            _ => (),
+        }
+    }
+    c.tx.consume(at)
+    ids
+}
+
+test "server caps buffered request bytes per connection" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        c.inbound_limit = 30_000
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        // Two unary calls that each declare 100,000 bytes and have sent 20,000 of them.
+        let first = incoming_at(mut client, mut c, "/google.pubsub.v1.Publisher/Publish", partial_frame(100_000, 20_000).view_of())?
+        let second = incoming_at(mut client, mut c, "/google.pubsub.v1.Publisher/Publish", partial_frame(100_000, 20_000).view_of())?
+        c.receive(mut state)
+        // The second pushes the connection past 30,000: only that stream is reset, the first keeps its place.
+        assert resets(mut client, mut c)? == [second]
+        assert !c.closing
+        assert c.pending()
+        assert buffered(c) == 20_000
+        assert first != second
+    }
+}
+
+test "server counts a decoded unary request until the client half-closes" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let c = Conn.new(-1)
+        c.inbound_limit = 30_000
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        // Complete 20,000-byte messages whose streams stay open: nothing has consumed them yet.
+        let _ = incoming_at(mut client, mut c, "/google.pubsub.v1.Publisher/Publish", partial_frame(19_995, 20_000).view_of())?
+        let second = incoming_at(mut client, mut c, "/google.pubsub.v1.Publisher/Publish", partial_frame(19_995, 20_000).view_of())?
+        c.receive(mut state)
+        assert resets(mut client, mut c)? == [second]
+        assert buffered(c) == 19_995
+    }
+}
+
+test "server streaming pull is not capped by cumulative small requests" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        c.inbound_limit = 30_000
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let init = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let id = incoming(mut client, mut c, grpc.frame_message(init.encode(), .Identity, grpc.EnvelopeLimits {})?)?
+        c.receive(mut state)
+        assert state.broker.waiter_count() == 1
+        // 200 KB of empty stream controls, in slices that rarely end on a message boundary.
+        let slice = Vec.filled<u8>(997, 0)
+        for _ in 0..200 {
+            client.send_data(id, slice, false, mut c.rx)?
+            c.receive(mut state)
+            assert resets(mut client, mut c)?.is_empty()
+            assert buffered(c) < 5
+        }
+        assert state.broker.waiter_count() == 1
+        assert c.pending()
     }
 }
