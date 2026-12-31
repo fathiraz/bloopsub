@@ -64,7 +64,7 @@ test "site hero uses the local Pub/Sub pitch" {
     }
     provide { std.sys.Host } {
         let pages: Map<str, str> = Map.new()
-        let home = landing("## Measured\n", data, mut pages)?
+        let home = landing("## Install\n\n## Launch film\n\n## Measured on loopback\n", data, mut pages)?
         assert home.contains("Local Pub/Sub for development")
         assert home.contains("Keep your SDK, project ID, and emulator host")
     }
@@ -100,4 +100,25 @@ test "site leads with the verified HTTP startup comparison" {
     assert proof.contains("211× faster startup")
     assert proof.contains("</a> 5.47 ms for bloopsub") && proof.contains("1155.54 ms for Java")
     assert proof.contains("first HTTP 200") && proof.contains("#measured-on-loopback")
+}
+
+test "site presents Homebrew first and keeps benchmark details expandable" {
+    provide { std.sys.Host } {
+        let (source, data) = readme(false)?
+        assert source.contains("brew tap fathiraz/tap")
+        assert source.contains("brew install fathiraz/tap/bloopsub")
+        let install = source.find("## Install\n")?
+        let quick = source.find("## Quick start\n")?
+        let film = source.find("## Launch film\n")?
+        let benchmark = source.find("## Measured on loopback\n")?
+        assert install < quick && quick < film && film < benchmark
+        let pages: Map<str, str> = Map.new()
+        let home = landing(source, data, mut pages)?
+        assert home.contains("id=\"install\"") && home.contains("id=\"measured-on-loopback\"")
+        assert home.contains("<summary>Full benchmark results and methodology</summary>")
+        assert home.contains("SHA-256") && home.contains("Jar or executable")
+        assert home.contains("211× faster startup")
+        assert home.contains("docs/changelog.html")
+        assert !home.contains("github.com/user-attachments/")
+    }
 }

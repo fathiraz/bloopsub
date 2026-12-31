@@ -4,33 +4,21 @@ Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and
 
 [Documentation](docs/compatibility.md) · [Feature coverage](docs/features-gap.md) · [Benchmarks](docs/feature-benchmark.md) · [Releases](https://github.com/fathiraz/bloopsub/releases)
 
-https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c
-
-[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
-
-Run a local publish and delivery loop with your existing SDK. One native executable serves gRPC and REST on the same socket. It starts with an empty broker and needs no credentials or JVM.
-
-## Measured on loopback
-
-<!-- launch:start -->
-| Measurement | Java | bloopsub |
-|---|---:|---:|
-| HTTP 200 (ms) | 1155.54 | 5.47 |
-| gRPC ListTopics (ms) | 1008.71 | 5.73 |
-| Idle RSS (MiB) | 127.22 | 3.31 |
-| gcloud wrapper (MiB) | 69.94 | — |
-| Jar or executable (MiB) | 54.46 | 2.77 |
-
-Medians on loopback. 30 fresh starts per probe from spawn to GET /v1/projects/demo/topics returning HTTP 200 or first successful gRPC ListTopics. Java includes gcloud. Three process pairs, idle RSS after five seconds. Jar size excludes the JVM.
-
-2026-12-30T20:57:34.61449Z · Darwin arm64, Mac15,12, 8 CPUs, 16 GiB RAM, no resource limits · blood 0.0.26 (#26b18274, store vintage #33f2e756) / Google Cloud SDK 596.0.2 / pubsub-emulator 0.8.38 · SHA-256 `d0361ec8348b0f61d8ffbda5391061d5e648ade47bc8ecdcf37eefc60358b06e`
-<!-- launch:end -->
-
-[Method and raw trials](docs/feature-benchmark.md) · [Launch data](docs/research/benchmarks/launch.json)
+Run gRPC and REST on one loopback listener with an in-memory broker.
 
 ## Install
 
-For a published tag, run the following in an empty directory with curl and shasum. If the tag is unavailable, [build from source](#build-from-source).
+Homebrew on macOS arm64 or Linux x86-64.
+
+```sh
+brew tap fathiraz/tap
+brew install fathiraz/tap/bloopsub
+```
+
+<details>
+<summary>Download and verify a release binary</summary>
+
+Download in an empty directory with curl and shasum.
 
 ```sh
 set -eu
@@ -48,29 +36,70 @@ awk -v file="$name" '$2 == file {print; count++} END {exit count != 1}' SHA256SU
 shasum -a 256 -c "$name.sha256"
 chmod +x "$name"
 mv "$name" bloopsub
-./bloopsub --version
+./bloopsub --help
 ```
+
+Use `./bloopsub` in the examples below.
+
+</details>
+
+For other platforms, see [Build from source](#build-from-source).
 
 ## Quick start
 
 Start the emulator in one terminal.
 
 ```sh
-./bloopsub start --host-port=127.0.0.1:8085
+bloopsub start --host-port=127.0.0.1:8085
 ```
 
 In a second terminal, select the same listener and create a topic.
 
 ```sh
-eval "$(./bloopsub env-init --host-port=127.0.0.1:8085)"
+eval "$(bloopsub env-init --host-port=127.0.0.1:8085)"
 curl -fsS "http://$PUBSUB_EMULATOR_HOST/healthz"
 curl -fsS -X PUT "http://$PUBSUB_EMULATOR_HOST/v1/projects/demo/topics/orders" \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
+## Launch film
+
+https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c
+
+[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
+
+## Measured on loopback
+
+<!-- launch:start -->
+**211× faster startup** to the first HTTP 200 on loopback. bloopsub took 5.47 ms and Java took 1155.54 ms.
+
+<details>
+<summary>Full benchmark results and methodology</summary>
+
+| Measurement | Java | bloopsub |
+|---|---:|---:|
+| HTTP 200 (ms) | 1155.54 | 5.47 |
+| gRPC ListTopics (ms) | 1008.71 | 5.73 |
+| Idle RSS (MiB) | 127.22 | 3.31 |
+| gcloud wrapper (MiB) | 69.94 | — |
+| Jar or executable (MiB) | 54.46 | 2.77 |
+
+Medians on loopback. 30 fresh starts per probe from spawn to GET /v1/projects/demo/topics returning HTTP 200 or first successful gRPC ListTopics. Java includes gcloud. Three process pairs, idle RSS after five seconds. Jar size excludes the JVM.
+
+2026-12-30T20:57:34.61449Z · Darwin arm64, Mac15,12, 8 CPUs, 16 GiB RAM, no resource limits · blood 0.0.26 (#26b18274, store vintage #33f2e756) / Google Cloud SDK 596.0.2 / pubsub-emulator 0.8.38 · SHA-256 `d0361ec8348b0f61d8ffbda5391061d5e648ade47bc8ecdcf37eefc60358b06e`
+
+</details>
+<!-- launch:end -->
+
+[Method and raw trials](docs/feature-benchmark.md) · [Launch data](docs/research/benchmarks/launch.json)
+
 ## Switch an existing app
 
 Stop the previous emulator. Start bloopsub with the same host and port. Keep your SDK, project ID and `PUBSUB_EMULATOR_HOST` setting. Recreate topics and subscriptions before starting publishers. Use `--host-port=127.0.0.1:0` to choose a free port and give the printed address to `env-init`.
+
+## Changelog
+
+See the [version history](docs/changelog.md) and [release downloads](https://github.com/fathiraz/bloopsub/releases).
 
 ## Compatibility
 
@@ -109,7 +138,7 @@ blood --frozen build bloopsub.app.main --release -o target/bloopsub
 blood --frozen run bloopsub.tools.site.main
 ```
 
-Run `./target/bloopsub` in place of `./bloopsub` in the examples. [Benchmark instructions](tests/benchmark/README.md) describe how to refresh results.
+Run `./target/bloopsub` in place of `bloopsub` in the examples. [Benchmark instructions](tests/benchmark/README.md) describe how to refresh results.
 
 ## License
 

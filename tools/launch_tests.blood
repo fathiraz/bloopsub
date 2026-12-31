@@ -18,7 +18,7 @@ test "launch summary requires matched release evidence" {
     assert (try summary(starts, process, metrics, metrics)).is_err()
     metrics.insert("http_ready_ns", pair)
     let ok = summary(starts, process, metrics, metrics)?
-    assert launch_table(ok).contains("| HTTP 200 (ms) | 2 | 1 |")
+    assert launch_markdown(ok)?.contains("| HTTP 200 (ms) | 2 | 1 |")
     assert ok.rows[3].blood.is_none()
     process.recorded = "2026-12-30"
     assert (try summary(starts, process, metrics, metrics)).is_err()

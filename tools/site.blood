@@ -42,6 +42,7 @@ priv fn layout(title: str, path: str, content: str, docs: [str]) -> str {
             let link = std.path.relative(dir, web(item))
             let label = match item {
                 "docs/adr/0001-engine.md" => "Engine",
+                "docs/changelog.md" => "Changelog",
                 "docs/compatibility.md" => "Compatibility",
                 "docs/feature-benchmark.md" => "Benchmarks",
                 "docs/features-gap.md" => "Feature coverage",
@@ -128,19 +129,17 @@ priv fn launch_film() -> str {
 }
 
 priv fn startup_message(data: Launch) -> str fails { Invalid } {
-    let row = data.rows.get_cloned(0) ?? fail Invalid { reason: "missing HTTP startup measurement" }
-    let native = row.blood ?? fail Invalid { reason: "missing bloopsub HTTP startup median" }
-    if row.label != "HTTP 200" || row.unit != "ms" || native <= 0.0 {
-        fail Invalid { reason: "invalid HTTP startup measurement" }
-    }
-    let speedup = (row.java / native + 0.5).to_u64()
-    "<p class=\"startup-fact\"><a href=\"#measured-on-loopback\">${speedup}× faster startup</a> ${decimal(native)} ms for bloopsub and ${decimal(row.java)} ms for Java to first HTTP 200 on loopback.</p>"
+    let (java, native, speedup) = startup_comparison(data)?
+    "<p class=\"startup-fact\"><a href=\"#measured-on-loopback\">${speedup}× faster startup</a> ${decimal(native)} ms for bloopsub and ${decimal(java)} ms for Java to first HTTP 200 on loopback.</p>"
 }
 
 priv fn landing(text: str, data: Launch, mut pages: Map<str, str>) -> str
     needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
-    let start = text.find("## Measured") ?? fail Invalid { reason: "missing measurement section" }
-    let body = text[start..].clone().replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
+    let install = text.find("## Install\n") ?? fail Invalid { reason: "missing installation section" }
+    let film = text.find("## Launch film\n") ?? fail Invalid { reason: "missing launch film section" }
+    let benchmark = text.find("## Measured on loopback\n") ?? fail Invalid { reason: "missing measurement section" }
+    if !(install < film && film < benchmark) { fail Invalid { reason: "unexpected README section order" } }
+    let body = "${text[install..film]}${text[benchmark..]}".replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
     let startup = startup_message(data)?
     let hero = """
     <section class="hero">
@@ -155,10 +154,14 @@ priv fn landing(text: str, data: Launch, mut pages: Map<str, str>) -> str
       $startup
     </section>
     """
-    let terminal = "<pre class=\"terminal\"><code>$ ./bloopsub start --host-port=127.0.0.1:8085\nlistening on 127.0.0.1:8085\nINFO: Server started, listening on 8085</code></pre>"
+    let terminal = "<pre class=\"terminal\"><code>$ bloopsub start --host-port=127.0.0.1:8085\nlistening on 127.0.0.1:8085\nINFO: Server started, listening on 8085</code></pre>"
     hero.push(launch_film())
     hero.push(terminal)
-    hero.push(markdown("index.html", body, mut pages)?)
+    let html = markdown("index.html", body, mut pages)?
+    // Restore the README's disclosure elements while keeping their contents escaped.
+    hero.push(html.replace("<p>&lt;details&gt;\n&lt;summary&gt;", "<details>\n<summary>")
+        .replace("&lt;/summary&gt;</p>", "</summary>")
+        .replace("<p>&lt;/details&gt;</p>", "</details>"))
     hero
 }
 
