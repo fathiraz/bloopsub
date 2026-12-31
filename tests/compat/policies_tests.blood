@@ -271,6 +271,30 @@ test "compat ordering pull" {
     }
 }
 
+test "compat ordering keeps publish order across keys after acks" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        if live_target()? is .Some(addr) {
+            let project = del_project()
+            let topic = "$project/topics/ordered"
+            let sub = "$project/subscriptions/ordered"
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            del_create_topic(mut ch, topic)?
+            pol_create_ordered_sub(mut ch, sub, topic)?
+            let _ = del_publish(mut ch, topic, [pol_ord_msg("A1", "A"), pol_ord_msg("B1", "B"), pol_ord_msg("A2", "A"), pol_ord_msg("B2", "B")])?
+            let r1 = del_immediate(mut ch, sub, 1, 1)?
+            let r2 = del_immediate(mut ch, sub, 1, 1)?
+            assert pol_data(r1[0])? == "A1" && pol_data(r2[0])? == "B1"
+            let _ = del_immediate(mut ch, sub, 1, 0)?
+            assert del_ack(mut ch, sub, [r1[0].ack_id.clone()]).is_none()
+            assert del_ack(mut ch, sub, [r2[0].ack_id.clone()]).is_none()
+            // Acknowledged in publish order, the waiting messages of both keys come back in publish order.
+            let rest = del_immediate(mut ch, sub, 10, 2)?
+            assert pol_data(rest[0])? == "A2" && pol_data(rest[1])? == "B2"
+        }
+    }
+}
+
 test "compat ordering stream" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {

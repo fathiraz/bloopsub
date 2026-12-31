@@ -555,3 +555,30 @@ test "broker ordering returns parked messages in publish order once the key is f
         assert r3.len() == 1 && msg_text(r3[0])? == "A3"
     }
 }
+
+test "broker ordering keeps publish order across keys when parked messages return" {
+    provide { std.sys.Clock.Test } {
+        for acks in [["A1", "B1", "C1"], ["C1", "B1", "A1"], ["B1", "C1", "A1"]] {
+            let b = Broker.new()
+            let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+            let _ = b.create_subscription(google.pubsub.v1.Subscription {
+                name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+            })?
+            let _ = b.publish(google.pubsub.v1.PublishRequest {
+                topic: P_TOPIC,
+                messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("C1", "C"), ord_msg("A2", "A"), ord_msg("B2", "B"), ord_msg("C2", "C")],
+            })?
+            let leased: Map<str, str> = Map.new()
+            for _ in 0..3 {
+                for m in lease_pull_pol(mut b, P_SUB_A, 1)? { leased.insert(msg_text(m)?, m.ack_id.clone()) }
+            }
+            assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+            for label in acks {
+                b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [leased.lookup(label) ?? ""] })?
+            }
+            let rest = ""
+            for m in lease_pull_pol(mut b, P_SUB_A, 10)? { rest.push(msg_text(m)?) }
+            assert rest == "A2B2C2"
+        }
+    }
+}
