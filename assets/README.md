@@ -15,7 +15,7 @@ magick target/launch-poster.png -quality 88 target/launch-poster.webp
 
 The scene declares cuts at beat changes and caption edges so Bloodshot can verify motion within each shot.
 
-The `--foley` command writes the synchronized sound effects to `target/bloopsub-foley.wav`. Mix that file with `assets/launch-voice.wav` and the previous score bed, then mux the result with the new picture.
+The `--foley` command writes the synchronized sound effects to `target/bloopsub-foley.wav`. Leave the gaps between cues silent. Mix that file with `assets/launch-voice.wav` and the score bed, then mux the result with the new picture.
 
 ```sh
 ffmpeg -i target/bloopsub-picture.mp4 -i target/bloopsub-mix.wav \

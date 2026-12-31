@@ -404,7 +404,6 @@ priv fn sec(ms: u64) -> f64 { ms.to_f64() / 1000.0 }
 /// Render mechanical cues from the same timestamps as picture.
 priv fn foley() needs { std.sys.Fs } fails { bloodshot.Error } {
     let track = audio.sfx.Track.new(bloodshot.ms(END_MS), 48000u32)
-    track.add_room_tone(-37.0)
     track.add_anticipation_riser(1.25, 0.6, -31.0)
     track.add_cinema_impact(1.25, 99.0, -18.0)
     track.add_harmonic_tick(2.10, 282.0, -0.17, -26.0)

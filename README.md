@@ -8,7 +8,7 @@ Run gRPC and REST on one loopback listener with an in-memory broker.
 
 ## Install
 
-Homebrew on macOS arm64 or Linux x86-64.
+Install with Homebrew on Apple Silicon Macs running macOS 15 or later, or on Linux x86-64.
 
 ```sh
 brew tap fathiraz/tap
@@ -64,7 +64,7 @@ curl -fsS -X PUT "http://$PUBSUB_EMULATOR_HOST/v1/projects/demo/topics/orders" \
 
 ## Launch film
 
-https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c
+https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
 
 [Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
 

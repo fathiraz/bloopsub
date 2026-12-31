@@ -73,9 +73,16 @@ test "site hero uses the local Pub/Sub pitch" {
 test "readme plays the launch film from a GitHub attachment" {
     provide { std.sys.Host } {
         let readme = std.sys.Fs.read_text("README.md")?
-        assert readme.contains("https://github.com/user-attachments/assets/f980347c-b2b6-475a-a22c-48be74fafb9c")
+        assert readme.contains("https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6")
         assert readme.contains("https://fathiraz.github.io/bloopsub/")
         assert !readme.contains("Watch the 56-second launch film")
+    }
+}
+
+test "launch film foley leaves silence between cues" {
+    provide { std.sys.Host } {
+        let film = std.sys.Fs.read_text("assets/bloopsub_dispatch.blood")?
+        assert !film.contains("add_room_tone")
     }
 }
 
