@@ -16,11 +16,39 @@ priv fn ordering_acquire(mut b: Broker, generation: u64, key: str) {
     b.in_flight_keys.insert(slot, count)
 }
 
-priv fn ordering_release(mut b: Broker, generation: u64, key: str) {
+/// A message popped while its key is leased waits here, not in the queue, so a pull never rescans it.
+priv fn ordering_park(mut b: Broker, generation: u64, key: str, id: u64) {
+    let slot = ordering_slot(generation, key)
+    let ids = b.blocked.remove(slot) ?? []
+    ids.push(id)
+    b.blocked.insert(slot, move ids)
+}
+
+/// The last lease of a key returns the messages parked behind it to the front of the queue, in order.
+priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
     if key.is_empty() { return }
     let slot = ordering_slot(generation, key)
     let .Some(count) = b.in_flight_keys.remove(slot) else { return }
-    if count > 1 { b.in_flight_keys.insert(slot, count - 1) }
+    if count > 1 {
+        b.in_flight_keys.insert(slot, count - 1)
+        return
+    }
+    let .Some(ids) = b.blocked.remove(slot) else { return }
+    let .Some(q) = b.queues.remove(sub) else { return }
+    for i in 0..ids.len() { q.push_front(ids[ids.len() - 1 - i]) }
+    b.queues.insert(sub.clone(), move q)
+}
+
+priv fn ordering_parked(b: Broker, generation: u64) -> Vec<u64> {
+    let prefix = "$generation:"
+    let ids: Vec<u64> = []
+    for slot in b.blocked.keys_view() {
+        if !slot.starts_with(prefix) { continue }
+        if b.blocked.get_view(slot) is .Some(parked) {
+            for id in parked { ids.push(id) }
+        }
+    }
+    ids
 }
 
 priv fn ordering_clear_sub(mut b: Broker, generation: u64) {

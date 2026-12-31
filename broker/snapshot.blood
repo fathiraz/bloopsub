@@ -76,6 +76,7 @@ priv fn backlog(b: Broker, name: str) -> Vec<u64> {
             if q.get(i) is .Some(id) { ids.push(id) }
         }
     }
+    for id in ordering_parked(b, b.generations.lookup(name) ?? 0) { ids.push(id) }
     if b.sub_leases.get_view(name) is .Some(active) {
         for seq in active.items_view() {
             if b.leases.get_view(seq) is .Some(l) { ids.push(l.msg_id) }

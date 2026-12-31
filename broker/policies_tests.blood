@@ -513,3 +513,45 @@ test "broker retry backoff timers and delete cleanup" {
         assert b.attempts.is_empty()
     }
 }
+
+test "broker ordering does not rescan a blocked backlog on every pull" {
+    provide { std.sys.Host } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true, ack_deadline_seconds: 600,
+        })?
+        for chunk in 0..20 {
+            let batch: Vec<google.pubsub.v1.PubsubMessage> = []
+            for i in 0..1_000 { batch.push(ord_msg("m${chunk * 1_000 + i}", "k")) }
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: batch })?
+        }
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        let start = std.sys.Clock.now()
+        for _ in 0..2_000 { assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty() }
+        assert std.sys.Clock.now() - start < 1_000_000_000
+    }
+}
+
+test "broker ordering returns parked messages in publish order once the key is free" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("A2", "A")] })?
+        let r1 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r1.len() == 1 && msg_text(r1[0])? == "A1"
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [ord_msg("A3", "A")] })?
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [r1[0].ack_id.clone()] })?
+        let r2 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r2.len() == 1 && msg_text(r2[0])? == "A2"
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [r2[0].ack_id.clone()] })?
+        let r3 = lease_pull_pol(mut b, P_SUB_A, 1)?
+        assert r3.len() == 1 && msg_text(r3[0])? == "A3"
+    }
+}

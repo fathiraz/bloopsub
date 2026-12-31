@@ -345,3 +345,26 @@ test "broker seek leaves held transfers pending" {
         assert b.used == 0
     }
 }
+
+test "broker ordering snapshot and seek keep messages waiting behind a leased key" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let base = b.used
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: L_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: L_SUB_A, topic: L_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: L_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("A2", "A"), ord_msg("A3", "A")],
+        })?
+        assert lease_pull(mut b, L_SUB_A, 1)?.len() == 1
+        assert lease_pull(mut b, L_SUB_A, 1)?.is_empty()
+        let _ = r_snap(mut b, SNAP, L_SUB_A)?
+        r_seek(mut b, L_SUB_A, SNAP)?
+        assert r_drain(mut b, L_SUB_A)? == "A1A2A3"
+        b.delete_snapshot(SNAP)?
+        b.delete_subscription(L_SUB_A)?
+        b.delete_topic(L_TOPIC)?
+        assert b.used == base
+    }
+}
