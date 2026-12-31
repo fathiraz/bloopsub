@@ -326,6 +326,31 @@ test "compat exactly once ordered acks" {
     }
 }
 
+test "compat exactly once ordered ack without a key" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        if live_target()? is .Some(addr) {
+            let ch = connect(addr)?
+            defer grpc.Channel.close(move ch)
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/once"
+            create_topic(mut ch, topic)?
+            rp_sub(mut ch, google.pubsub.v1.Subscription { name: sub.clone(), topic: topic.clone(), enable_exactly_once_delivery: true, enable_message_ordering: true })?
+            let batch: Vec<google.pubsub.v1.PubsubMessage> = []
+            for t in ["u1", "u2"] { batch.push(google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(t) }) }
+            let _ = del_publish(mut ch, topic, batch)?
+            let by: Map<str, str> = Map.new()
+            for m in del_immediate(mut ch, sub, 10, 2)? { by.insert(pol_data(m)?, m.ack_id.clone()) }
+            let u1 = by.lookup("u1") ?? ""
+            let u2 = by.lookup("u2") ?? ""
+            // Without an ordering key both messages are delivered at once, yet Java still acknowledges them in order.
+            assert ad_once(mut ch, sub, [u2.clone()], -1) == "unordered 0"
+            assert ad_once(mut ch, sub, [u1.clone()], -1) == "ok"
+            assert ad_once(mut ch, sub, [u2.clone()], -1) == "ok"
+        }
+    }
+}
+
 test "compat exactly once stream confirmations" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
