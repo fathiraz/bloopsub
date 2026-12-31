@@ -64,17 +64,21 @@ priv fn reply_h1(mut c: Conn, reply: bloopsub.server.rest.Response, head: bool) 
     if !head { c.tx.push_str(reply.body) }
 }
 
-/// Moves decoded chunk bytes after the head into `c.chunked`, dropping their wire bytes.
-/// Returns 0, or the status that refuses the body.
-priv fn dechunk(mut c: Conn, end: u64) -> u16 {
-    let used = try { c.chunks.feed_bounded(c.rx.view_of()[end..c.rx.len()], mut c.chunked, bloopsub.api.wire.MAX_MESSAGE_BYTES)? } catch {
-        http.BadReply { .. } => return 400,
-        http.BodyTooLarge { .. } => return 413,
+/// Decodes the chunk bytes after the head at `from` into `c.chunked`. Returns 0, or the status that refuses the body,
+/// and how many wire bytes it took.
+priv fn dechunk(mut c: Conn, from: u64) -> (u16, u64) {
+    let used = try { c.chunks.feed_bounded(c.rx.view_of()[from..c.rx.len()], mut c.chunked, bloopsub.api.wire.MAX_MESSAGE_BYTES)? } catch {
+        http.BadReply { .. } => return (400, 0),
+        http.BodyTooLarge { .. } => return (413, 0),
     }
-    let left = c.rx.len() - end - used
-    c.rx.copy_within(end, end + used, left)
-    c.rx.truncate(end + left)
-    0
+    (0, used)
+}
+
+/// Drops `used` wire bytes at `from`, so a body that is still arriving is never held both encoded and decoded.
+priv fn drop_wire(mut c: Conn, from: u64, used: u64) {
+    let left = c.rx.len() - from - used
+    c.rx.copy_within(from, from + used, left)
+    c.rx.truncate(from + left)
 }
 
 priv fn h1(mut c: Conn, mut state: State) needs { std.sys.Clock } {
@@ -91,20 +95,28 @@ priv fn h1(mut c: Conn, mut state: State) needs { std.sys.Clock } {
                 return
             },
             .Whole { head, end } => {
-                let refused: u16 = if head.chunked { dechunk(mut c, off + end) } else if head.content_length > bloopsub.api.wire.MAX_MESSAGE_BYTES { 413 } else { 0 }
+                let used: u64 = 0
+                let refused: u16 = if head.chunked {
+                    let (status, taken) = dechunk(mut c, off + end)
+                    used = taken
+                    status
+                } else if head.content_length > bloopsub.api.wire.MAX_MESSAGE_BYTES { 413 } else { 0 }
                 if refused != 0 {
                     c.closing = true
                     reply_h1(mut c, bloopsub.server.rest.Response { status: refused }, false)
                     return
                 }
-                let total = if head.chunked { end } else { end + head.content_length }
-                if c.rx.len() < off + total || (head.chunked && !c.chunks.is_done()) {
+                let complete = if head.chunked { c.chunks.is_done() } else { c.rx.len() >= off + end + head.content_length }
+                if !complete {
+                    if head.chunked { drop_wire(mut c, off + end, used) }
                     if head.expect_continue && !c.continued {
                         c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
                         c.continued = true
                     }
                     return
                 }
+                // A finished chunked body stays in rx until the pass ends, like the requests before it.
+                let total = if head.chunked { end + used } else { end + head.content_length }
                 let ct: Option<str> = if (try http.header(c.rx.view_of()[off..c.rx.len()], head, "content-type")) is .Ok(span) {
                     let start = off + span.off.to_u64()
                     .Some(std.text.from_utf8_slice(c.rx.view_of()[start..start + span.len.to_u64()]) ?? "")
@@ -336,7 +348,10 @@ pub fn Conn.receive(mut c: Conn, mut state: State) needs { std.sys.Clock } {
         c.sniff = false
     }
     if std.mem.replace(mut c.h2, .None) is .Some(h) {
-        if (try receive_h2(mut c, mut h, mut state)).is_err() { c.closing = true }
+        if (try receive_h2(mut c, mut h, mut state)).is_err() {
+            c.closing = true
+            c.disconnect(mut state.broker)
+        }
         c.h2 = .Some(move h)
     } else {
         h1(mut c, mut state)
@@ -351,13 +366,20 @@ pub fn Conn.interest(c: Conn) -> std.sys.Interest {
     if c.h2.is_some() && !c.closing { write.with(.Readable) } else { write }
 }
 
+/// `n` bytes of output reached the peer. Reading resumes once it is all written, so the peer's idle time starts again then.
+pub fn Conn.sent(mut c: Conn, n: u64, now: u64) {
+    c.tx.consume(n)
+    c.last_tx = now
+    if c.tx.is_empty() { c.last_rx = now }
+}
+
 priv fn idle_for(now: u64, since: u64) -> u64 { if now > since { now - since } else { 0 } }
 
 /// True when the peer holds the connection without progress: a request that stopped arriving part
 /// way, or queued output it does not read. A parked pull or an open stream waits on the broker,
 /// not on the peer, so it is never stalled.
 pub fn Conn.stalled(c: Conn, now: u64, stall_ns: u64) -> bool {
-    let partial = buffered(c) > 0 || (!c.rx.is_empty() && c.waiting.is_empty() && c.tx.len() < 65_536)
+    let partial = buffered(c) > 0 || (!c.rx.is_empty() && c.waiting.is_empty() && c.tx.is_empty())
     if partial && idle_for(now, c.last_rx) > stall_ns { return true }
     !c.tx.is_empty() && idle_for(now, c.last_tx) > stall_ns
 }
