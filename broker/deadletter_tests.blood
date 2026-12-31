@@ -171,3 +171,34 @@ test "broker dead letter permanent holds do not stall valid transfers" {
         b.delete_subscription("projects/demo-test/subscriptions/selfloop")?
     }
 }
+
+test "broker dead letters without a subscriber cost nothing per ack" {
+    provide { std.sys.Host } {
+        let other = "projects/demo-lease/topics/other"
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: other.clone() })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: L_SUB_B, topic: other.clone() })?
+        let payload: Vec<u8> = Vec.filled(200_000, 120)
+        for _ in 0..200 {
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [google.pubsub.v1.PubsubMessage { data: payload.clone() }] })?
+            for _ in 0..5 {
+                let batch = lease_pull(mut b, L_SUB_A, 1)?
+                lease_modack(mut b, L_SUB_A, [batch[0].ack_id.clone()], 0)?
+            }
+        }
+        assert b.held.len() == 200
+        while b.has_pending_forward() { b.forward_dead_letters() }
+        let start = std.sys.Clock.now()
+        for _ in 0..1_000 {
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: other.clone(), messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("x") }] })?
+            let got = lease_pull(mut b, L_SUB_B, 1)?
+            lease_ack(mut b, L_SUB_B, [got[0].ack_id.clone()])?
+            while b.has_pending_forward() { b.forward_dead_letters() }
+        }
+        assert std.sys.Clock.now() - start < 500_000_000
+        assert b.held.len() == 200 && b.last_message == 1_200
+    }
+}
