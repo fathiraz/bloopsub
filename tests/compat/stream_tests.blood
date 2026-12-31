@@ -49,7 +49,7 @@ priv fn st_send_err_ok(mut ch: grpc.Channel, tx: grpc.CallSender, req: google.pu
 test "compat stream handshake" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -89,7 +89,7 @@ test "compat stream handshake" {
 test "compat stream inline control" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -125,7 +125,7 @@ test "compat stream inline control" {
 test "compat stream foreign ack" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let a = "$project/subscriptions/sub-0"
             let b = "$project/subscriptions/sub-1"
@@ -155,7 +155,7 @@ test "compat stream foreign ack" {
 test "compat stream ack and nack" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -193,7 +193,7 @@ test "compat stream half close before handshake" {
 test "compat stream half close with live lease" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -213,7 +213,7 @@ test "compat stream half close with live lease" {
 test "compat stream competing consumers" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let sub = "$project/subscriptions/sub-0"
             let ch = connect(addr)?
@@ -275,7 +275,7 @@ test "compat stream reconnect" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
             for same in [true, false] {
-                let project = del_project()
+                let project = fresh_project()
                 let topic = "$project/topics/delivery"
                 let sub = "$project/subscriptions/sub-0"
                 let ch = connect(addr)?
@@ -311,7 +311,7 @@ test "compat stream reconnect" {
 test "compat stream large message" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         if live_target()? is .Some(addr) {
-            let project = del_project()
+            let project = fresh_project()
             let topic = "$project/topics/delivery"
             let s1 = "$project/subscriptions/sub-0"
             let s2 = "$project/subscriptions/sub-1"
