@@ -71,14 +71,26 @@ priv fn decimal(x: f64) -> str {
     "${n / 100}.${fraction[1..]}"
 }
 
-priv fn launch_table(data: Launch) -> str {
-    let table = "| Measurement | Java | bloopsub |\n|---|---:|---:|\n"
+priv fn startup_comparison(data: Launch) -> (f64, f64, u64) fails { Invalid } {
+    let row = data.rows.get_cloned(0) ?? fail Invalid { reason: "missing HTTP startup measurement" }
+    let native = row.blood ?? fail Invalid { reason: "missing bloopsub HTTP startup median" }
+    if row.label != "HTTP 200" || row.unit != "ms" || native <= 0.0 {
+        fail Invalid { reason: "invalid HTTP startup measurement" }
+    }
+    (row.java, native, (row.java / native + 0.5).to_u64())
+}
+
+priv fn launch_markdown(data: Launch) -> str fails { Invalid } {
+    let (java, native, speedup) = startup_comparison(data)?
+    let text = "**${speedup}× faster startup** to the first HTTP 200 on loopback. bloopsub took ${decimal(native)} ms and Java took ${decimal(java)} ms.\n\n"
+    text.push("<details>\n<summary>Full benchmark results and methodology</summary>\n\n")
+    text.push("| Measurement | Java | bloopsub |\n|---|---:|---:|\n")
     for row in data.rows {
         let blood = if row.blood is .Some(x) { decimal(x) } else { "—" }
-        table.push("| ${row.label} (${row.unit}) | ${decimal(row.java)} | $blood |\n")
+        text.push("| ${row.label} (${row.unit}) | ${decimal(row.java)} | $blood |\n")
     }
-    table.push("\n${data.method}\n\n${data.recorded} · ${data.host} · ${data.versions} · SHA-256 `${data.binary_sha256}`")
-    table
+    text.push("\n${data.method}\n\n${data.recorded} · ${data.host} · ${data.versions} · SHA-256 `${data.binary_sha256}`\n\n</details>")
+    text
 }
 
 priv fn checked_readme(source: str, table: str, update: bool) -> str fails { Invalid } {
@@ -104,7 +116,7 @@ priv fn readme(update: bool) -> (str, Launch) needs { std.sys.Fs } fails { Inval
     let data = summary(s, p, times, usage)?
     let json = "${std.json.encode(data)}\n"
     let path = "$BENCH/launch.json"
-    let text = checked_readme(std.sys.Fs.read_text("README.md")?, launch_table(data), update)?
+    let text = checked_readme(std.sys.Fs.read_text("README.md")?, launch_markdown(data)?, update)?
     if update {
         std.sys.write_text(path, json)?
         std.sys.write_text("README.md", text)?
