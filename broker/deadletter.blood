@@ -62,6 +62,16 @@ priv fn forwarded_message(m: google.pubsub.v1.PubsubMessage, h: DeadLetter) -> g
     result
 }
 
+/// `publish_batch` refuses a transfer to a topic with no attached subscription, after the payload was copied.
+priv fn has_forward_subscriber(b: Broker, target: str) -> bool {
+    for name in b.subs.keys_view() {
+        if b.subs.get_view(name) is .Some(sub) {
+            if sub.topic == target && !sub.detached { return true }
+        }
+    }
+    false
+}
+
 /// Retry blocked transfers on attachment or capacity changes, never on an idle timer.
 pub fn Broker.forward_dead_letters(mut b: Broker) needs { std.sys.Clock } {
     for _ in 0..std.num.min(b.forward_left, 16) {
@@ -72,7 +82,7 @@ pub fn Broker.forward_dead_letters(mut b: Broker) needs { std.sys.Clock } {
             b.permanent_held.push(move h)
             continue
         }
-        if !b.topics.contains(h.target) {
+        if !b.topics.contains(h.target) || !has_forward_subscriber(b, h.target) {
             b.held.push_back(move h)
             continue
         }
