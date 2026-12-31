@@ -38,7 +38,7 @@ priv fn publish_batch(mut b: Broker, req: google.pubsub.v1.PublishRequest, sourc
             if now == t.seconds * 1_000_000_000 + t.nanos.to_i64() { now += 1 }
         }
     }
-    let stamp = google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }
+    let stamp = stamp_from_ns(now)
     let batch: std.VecDeque<(u64, Stored, Vec<str>)> = std.VecDeque.new()
     let wake_subs: std.Set<str> = std.Set.new()
     let response = google.pubsub.v1.PublishResponse {}

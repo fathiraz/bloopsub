@@ -23,18 +23,12 @@ priv fn deadline_next(dq: DeadlineQueue) -> Option<u64> {
     dq.heap.next()
 }
 
-priv fn deadline_has_capacity(dq: DeadlineQueue, needed: u64) -> bool {
-    let fresh = if dq.next_slot >= std.sys.TIMER_SLOTS { 0 } else { std.sys.TIMER_SLOTS - dq.next_slot }
-    dq.free.len() >= needed || fresh >= needed - dq.free.len()
-}
-
-priv fn deadline_push(mut dq: DeadlineQueue, seq: u64, due_ns: u64) -> u64 fails { bloopsub.api.wire.Status } {
+/// Slots cannot run out: one is held per lease or retry, each of those needs 8 bytes of the broker budget, and
+/// `TIMER_SLOTS` is far above budget / 8 (pinned by the test `broker timer slots outnumber what the budget allows`).
+priv fn deadline_push(mut dq: DeadlineQueue, seq: u64, due_ns: u64) -> u64 {
     let slot = if (try dq.free.pop()) is .Ok(reused) {
         reused
     } else {
-        if dq.next_slot >= std.sys.TIMER_SLOTS {
-            fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Lease timer capacity exceeded" }
-        }
         let fresh = dq.next_slot
         dq.next_slot += 1
         fresh

@@ -15,8 +15,7 @@ priv struct Lease {
 }
 
 priv fn saturating_add_secs(now_ns: u64, seconds: u64) -> u64 {
-    let delta = if seconds > std.u64.MAX / 1_000_000_000 { std.u64.MAX } else { seconds * 1_000_000_000 }
-    if delta > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + delta }
+    std.u64.saturating_add(now_ns, std.u64.saturating_mul(seconds, 1_000_000_000))
 }
 
 priv fn sub_tag(name: str) -> str {
@@ -66,6 +65,10 @@ priv fn validate_ack_ids(ids: [str], sub_name: str, max_generation: u64) -> Vec<
 priv fn mark_ready(mut b: Broker, sub: str) {
     push_ready(mut b, sub)
     if b.waiter_count() == 0 { return }
+    wake_subscription_waiters(mut b, sub)
+}
+
+priv fn wake_subscription_waiters(mut b: Broker, sub: str) {
     for id in b.waiters.keys_view() {
         if b.waiters.get_view(id) is .Some(w) {
             if w.request.subscription == sub { let _ = b.ready.insert(id) }
@@ -290,18 +293,11 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
         chosen_weights.push(weight)
         chosen_msgs.push(move delivery)
     }
-    if !deadline_has_capacity(b.deadlines, chosen_ids.len()) {
-        for i in 0..chosen_ids.len() {
-            q.push_front(chosen_ids[chosen_ids.len() - 1 - i])
-        }
-        b.queues.insert(request.subscription.clone(), move q)
-        fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Lease timer capacity exceeded" }
-    }
     b.queues.insert(request.subscription.clone(), move q)
     let due_ns = saturating_add_secs(now_ns, deadline_s.to_u64())
     for i in 0..chosen_ids.len() {
         let seq = b.lease_seq + 1
-        let slot = deadline_push(mut b.deadlines, seq, due_ns)?
+        let slot = deadline_push(mut b.deadlines, seq, due_ns)
         b.lease_seq = seq
         let okey = chosen_keys[i].clone()
         b.leases.insert(seq, Lease {

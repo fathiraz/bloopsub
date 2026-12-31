@@ -58,7 +58,7 @@ priv fn new_revision(mut b: Broker, name: str, s: google.pubsub.v1.Schema, move 
     id.push_u32_be(seq.to_u32())
     let config = google.pubsub.v1.Schema {
         name: name.clone(), r#type: .Avro, definition: s.definition.clone(), revision_id: std.enc.hex_str(id.view_of()),
-        revision_create_time: .Some(google.protobuf.Timestamp { seconds: now / 1_000_000_000, nanos: (now % 1_000_000_000).to_i32() }),
+        revision_create_time: .Some(stamp_from_ns(now)),
     }
     let cost = config.encoded_len() + avro.charge()
     reserve(mut b, cost)?
