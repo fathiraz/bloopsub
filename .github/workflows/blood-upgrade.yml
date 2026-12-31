@@ -215,6 +215,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     steps:
@@ -246,3 +247,4 @@ jobs:
             --title "chore: upgrade Blood toolchain and packages to $LATEST" \
             --body-file "$UPGRADE_DIR/upgrade-report.md" \
             "${draft_flag[@]}"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"

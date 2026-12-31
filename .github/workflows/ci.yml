@@ -3,6 +3,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Pull requests opened by workflows (release-please, the Blood upgrade) do not start
+  # pull_request runs, so those workflows start this one on the branch they push.
+  workflow_dispatch:
 
 permissions:
   contents: read
