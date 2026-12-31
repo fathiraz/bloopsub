@@ -119,6 +119,27 @@ test "compat snapshot rest routes" {
     }
 }
 
+test "compat rest seek time parsing matches Java" {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+        if live_target()? is .Some(addr) {
+            let p = fresh_project()
+            let topic = "$p/topics/events"
+            let sub = "$p/subscriptions/reader"
+            assert rest(addr, .Put, topic, "{}")?.status == 200
+            assert rest(addr, .Put, sub, "{'topic':'$topic'}")?.status == 200
+            // Java checks the shape of the text, not the calendar, so days that do not exist are accepted.
+            for t in ["2024-02-29T00:00:00Z", "2025-02-29T00:00:00Z", "2026-02-30T00:00:00Z", "2026-04-31T00:00:00Z", "1969-12-31T23:59:59Z", "2026-01-01T00:00:00+07:00"] {
+                assert rest(addr, .Post, "$sub:seek", "{\"time\":\"$t\"}")?.status == 200
+            }
+            for t in ["garbage", "", "2026-01-01", "2026-01-01T00:00:00", "0000-01-01T00:00:00Z", "10000-01-01T00:00:00Z"] {
+                assert rest(addr, .Post, "$sub:seek", "{\"time\":\"$t\"}")?.status == 400
+            }
+            assert rest(addr, .Post, "$sub:seek", "{\"time\":123}")?.status == 400
+            assert rest(addr, .Post, "$sub:seek", "{}")?.status == 400
+        }
+    }
+}
+
 priv fn rp_time(s: i64) -> google.protobuf.Timestamp { google.protobuf.Timestamp { seconds: s } }
 
 test "compat seek to snapshot replays original messages" {
