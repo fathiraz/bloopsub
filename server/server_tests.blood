@@ -233,6 +233,21 @@ test "server HTTP pull survives a fragmented body and wakes on publish" {
     }
 }
 
+test "server disconnect releases an h1 parked pull" {
+    provide { std.sys.Clock.Fixed } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let c = Conn.new(-1)
+        let body = "{\"maxMessages\":1}"
+        c.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        c.receive(mut state)
+        assert c.pending() && state.broker.waiter_count() == 1
+        c.disconnect(mut state.broker)
+        assert state.broker.waiter_count() == 0
+    }
+}
+
 test "server bounds pipelined responses and resumes buffered requests" {
     let c = Conn.new(-1)
     let state = State {}
