@@ -95,7 +95,7 @@ priv fn detach_lease(mut b: Broker, seq: u64, cancel_timer: bool) -> Option<Leas
     let .Some(lease) = b.leases.remove(seq) else { return .None }
     if cancel_timer { deadline_cancel(mut b.deadlines, lease.slot) }
     if lease.stream is .Some(sid) { release_stream_credit(mut b, sid, lease.msg_bytes) }
-    ordering_release(mut b, lease.generation, lease.ordering_key)
+    ordering_release(mut b, lease.sub, lease.generation, lease.ordering_key)
     remove_sub_lease(mut b, lease.sub, seq)
     .Some(move lease)
 }
@@ -248,14 +248,14 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
     let chosen_keys: Vec<str> = []
     let chosen_weights: Vec<u64> = []
     let chosen_msgs: Vec<google.pubsub.v1.ReceivedMessage> = []
-    let skipped: Vec<u64> = []
     let wire_bytes: u64 = 0
     let credit_bytes: u64 = 0
     while chosen_msgs.len() < limit {
         let .Some(id) = q.pop_front() else { break }
         let .Some(item) = b.messages.get_view(id) else { continue }
         if ordered && ordering_is_blocked(b, generation, item.message.ordering_key) {
-            skipped.push(id)
+            let key = item.message.ordering_key.clone()
+            ordering_park(mut b, generation, key, id)
             continue
         }
         let weight = if stream_id.is_some() { item.message.encoded_len() } else { 0 }
@@ -276,7 +276,6 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
         let size = wire_entry_bytes(delivery)
         if chosen_msgs.is_empty() && size > PULL_SINGLE_BYTES {
             q.push_front(id)
-            for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
             b.queues.insert(request.subscription.clone(), move q)
             fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "message exceeds the Pull response limit" }
         }
@@ -295,11 +294,9 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
         for i in 0..chosen_ids.len() {
             q.push_front(chosen_ids[chosen_ids.len() - 1 - i])
         }
-        for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
         b.queues.insert(request.subscription.clone(), move q)
         fail bloopsub.api.wire.Status { code: .ResourceExhausted, message: "Lease timer capacity exceeded" }
     }
-    for i in 0..skipped.len() { q.push_front(skipped[skipped.len() - 1 - i]) }
     b.queues.insert(request.subscription.clone(), move q)
     let due_ns = saturating_add_secs(now_ns, deadline_s.to_u64())
     for i in 0..chosen_ids.len() {

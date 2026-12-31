@@ -37,6 +37,7 @@ pub struct Broker {
     priv leases: Map<u64, Lease> = Map.new()
     priv sub_leases: Map<str, std.Set<u64>> = Map.new()
     priv in_flight_keys: Map<str, u64> = Map.new()
+    priv blocked: Map<str, Vec<u64>> = Map.new()
     priv held: std.VecDeque<DeadLetter> = std.VecDeque.new()
     priv permanent_held: Vec<DeadLetter> = []
     priv forward_left: u64 = 0
