@@ -49,8 +49,7 @@ priv fn ready(fd: std.os.Fd, mut c: Conn, readable: bool, mut state: State) -> b
     if !c.tx.is_empty() {
         let n = std.sys.Net.send_from(fd, c.tx, 0) catch { err => return blocked(err) }
         if n == 0 { return false }
-        c.last_tx = now
-        c.tx.consume(n)
+        c.sent(n, now)
         if c.tx.is_empty() && !c.rx.is_empty() && !c.closing { c.receive(mut state) }
     }
     (!c.closing || c.pending() || !c.tx.is_empty()) && c.rx.len() <= bloopsub.api.wire.MAX_MESSAGE_BYTES + http.MAX_HEAD

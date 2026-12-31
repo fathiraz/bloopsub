@@ -674,36 +674,92 @@ test "server stream send error keeps the connection" {
     }
 }
 
+/// Parks an h1 pull, queues `queued` copies of `request` behind it, resolves the pull and drains the buffer.
+/// Returns how many replies were written and how long the drain took in nanoseconds.
+priv fn pipelined_drain(request: str, queued: u64) -> (u64, u64)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, http.H2Error, std.Malformed } {
+    let state = State {}
+    let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+    let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+    let c = Conn.new(-1)
+    let body = "{\"maxMessages\":1}"
+    c.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    c.receive(mut state)
+    assert c.pending()
+    for _ in 0..queued { c.rx.push_str(request) }
+    c.receive(mut state)
+    assert c.pending() && c.tx.is_empty()
+    let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hi") }
+    let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+    let ids = state.broker.take_ready()
+    let start = std.sys.Clock.now()
+    c.wake(mut state, ids, start)?
+    let answered: u64 = c.tx.to_str()?.split("HTTP/1.1 ").len() - 1
+    for _ in 0..500 {
+        if c.rx.is_empty() { break }
+        c.tx.clear()
+        c.receive(mut state)
+        answered += c.tx.to_str()?.split("HTTP/1.1 ").len() - 1
+    }
+    assert c.rx.is_empty()
+    (answered, std.sys.Clock.now() - start)
+}
+
 test "server drains pipelined requests in linear time" {
     provide { std.sys.Host } {
+        // 100,000 small requests wait behind the parked pull.
+        let (answered, elapsed) = pipelined_drain("GET /healthz HTTP/1.1\r\nHost: demo\r\n\r\n", 100_000)?
+        assert answered == 100_001
+        assert elapsed < 2_000_000_000
+    }
+}
+
+test "server drains pipelined chunked requests in linear time" {
+    provide { std.sys.Host } {
+        let (answered, elapsed) = pipelined_drain("POST /healthz HTTP/1.1\r\nHost: demo\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 100_000)?
+        assert answered == 100_001
+        assert elapsed < 4_000_000_000
+    }
+}
+
+test "server conn that is writing out pipelined replies is not stalled" {
+    let c = Conn.new(-1)
+    // Complete requests wait in rx while part of the earlier replies is still unsent.
+    c.rx.push_str("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    c.tx.push_bytes(Vec.filled<u8>(30_000, 0x61))
+    c.last_rx = 0
+    c.last_tx = 10 * STALL_NS
+    assert !c.stalled(10 * STALL_NS + 1, STALL_NS)
+}
+
+test "server conn restarts the peer's idle time once its output is fully sent" {
+    let c = Conn.new(-1)
+    c.tx.push_str("12345")
+    c.last_rx = 0
+    c.last_tx = 0
+    c.sent(2, 1_000)
+    // Output is left, so the server is still not reading.
+    assert c.tx.len() == 3 && c.last_tx == 1_000 && c.last_rx == 0
+    c.sent(3, 2_000)
+    assert c.tx.is_empty() && c.last_tx == 2_000 && c.last_rx == 2_000
+}
+
+test "server connection error releases every stream's broker state" {
+    provide { std.sys.Clock.Fixed } {
         let state = State {}
         let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
         let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
         let c = Conn.new(-1)
-        let body = "{\"maxMessages\":1}"
-        c.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut c.rx)
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let _ = incoming(mut client, mut c, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?)?
         c.receive(mut state)
-        assert c.pending()
-        // 100,000 small requests wait behind the parked pull.
-        let queued: u64 = 100_000
-        for _ in 0..queued { c.rx.push_str("GET /healthz HTTP/1.1\r\nHost: demo\r\n\r\n") }
+        assert state.broker.waiter_count() == 1
+        // A DATA frame on stream 0 is a connection error.
+        c.rx.push_bytes([0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
         c.receive(mut state)
-        assert c.pending() && c.tx.is_empty()
-        let msg = google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("hi") }
-        let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
-        let ids = state.broker.take_ready()
-        let start = std.sys.Clock.now()
-        c.wake(mut state, ids, start)?
-        let answered: u64 = c.tx.to_str()?.split("HTTP/1.1 200 OK\r\n").len() - 1
-        for _ in 0..500 {
-            if c.rx.is_empty() { break }
-            c.tx.clear()
-            c.receive(mut state)
-            answered += c.tx.to_str()?.split("HTTP/1.1 200 OK\r\n").len() - 1
-        }
-        let elapsed = std.sys.Clock.now() - start
-        assert c.rx.is_empty()
-        assert answered == queued + 1
-        assert elapsed < 2_000_000_000
+        assert c.closing
+        assert state.broker.waiter_count() == 0
+        assert !c.pending()
     }
 }
