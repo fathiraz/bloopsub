@@ -9,6 +9,8 @@ pub struct Conn {
     pub tx: std.bytes.Bytes
     pub closing: bool = false
     pub inbound_limit: u64 = INBOUND_LIMIT
+    pub last_rx: u64 = 0
+    pub last_tx: u64 = 0
     priv calls: Map<u32, bloopsub.server.rpc.Call> = Map.new()
     priv bodies: Map<u32, Request> = Map.new()
     priv waiting: Map<u32, Wait> = Map.new()
@@ -326,6 +328,17 @@ pub fn Conn.interest(c: Conn) -> std.sys.Interest {
     if c.tx.is_empty() { return std.sys.Interest.of(.Readable) }
     let write = std.sys.Interest.of(.Writable)
     if c.h2.is_some() && !c.closing { write.with(.Readable) } else { write }
+}
+
+priv fn idle_for(now: u64, since: u64) -> u64 { if now > since { now - since } else { 0 } }
+
+/// True when the peer holds the connection without progress: a request that stopped arriving part
+/// way, or queued output it does not read. A parked pull or an open stream waits on the broker,
+/// not on the peer, so it is never stalled.
+pub fn Conn.stalled(c: Conn, now: u64, stall_ns: u64) -> bool {
+    let partial = buffered(c) > 0 || (!c.rx.is_empty() && c.waiting.is_empty() && c.tx.len() < 65_536)
+    if partial && idle_for(now, c.last_rx) > stall_ns { return true }
+    !c.tx.is_empty() && idle_for(now, c.last_tx) > stall_ns
 }
 
 pub fn Conn.pending(c: Conn) -> bool { !c.waiting.is_empty() || !c.calls.is_empty() }
