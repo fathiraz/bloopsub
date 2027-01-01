@@ -135,7 +135,7 @@ test "site landing shows each terminal screenshot with a description and ships t
         let (source, data) = readme(false)?
         let pages: Map<str, str> = Map.new()
         let home = landing(source, data, mut pages)?
-        for shot in ["table", "publish", "peek", "save"] {
+        for shot in ["table", "filter", "palette", "light", "publish", "peek", "save"] {
             let path = "assets/tui-$shot.png"
             assert std.sys.Fs.exists(path)?
             assert MEDIA.to_vec().contains(path)
