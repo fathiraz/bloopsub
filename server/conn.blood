@@ -1,6 +1,7 @@
 namespace bloopsub.server
 
 /// Request bytes one connection may hold for unfinished calls: two maximum-size messages.
+// shortcut: up to MAX_CLIENTS (200) connections may each hold this much, about 12.5 GiB in the worst case, add a shared byte budget if untrusted or many heavy clients ever connect
 priv const INBOUND_LIMIT: u64 = 2 * bloopsub.api.wire.MAX_MESSAGE_BYTES
 
 pub struct Conn {
