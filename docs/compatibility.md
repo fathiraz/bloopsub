@@ -2,7 +2,7 @@
 
 ## Running Bloopsub
 
-Build with Blood 0.0.28, Clang 16+ and the packages pinned in `package.lock`.
+Build with Blood 0.0.30, Clang 16+ and the packages pinned in `package.lock`.
 
 ```sh
 blood pkg fetch
