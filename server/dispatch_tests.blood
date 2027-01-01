@@ -32,3 +32,15 @@ test "dispatch health is exact" {
     assert classify(false, false, "GET", "//healthz", .None) == .NotFound
     assert classify(false, false, "GET", "/h%65althz", .None) == .NotFound
 }
+
+test "dispatch classifies the stats path" {
+    assert classify(false, false, "GET", "/bloopsub/stats?project=demo", .None) == .Stats
+    assert classify(true, false, "GET", "/bloopsub/stats", .None) == .Stats
+    assert classify(false, true, "GET", "/bloopsub/stats?project=demo", .None) == .Stats
+    assert classify(false, false, "POST", "/bloopsub/stats", .None) == .MethodNotAllowed { allow: "GET" }
+    assert classify(false, false, "HEAD", "/bloopsub/stats", .None) == .MethodNotAllowed { allow: "GET" }
+    assert classify(false, false, "GET", "/bloopsub/stats/", .None) == .NotFound
+    assert classify(false, false, "GET", "/bloopsub/stat", .None) == .NotFound
+    // Under /v1 it is an unknown REST route, never the stats route.
+    assert classify(false, false, "GET", "/v1/bloopsub/stats", .None) == .Rest
+}

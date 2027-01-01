@@ -6,6 +6,12 @@ Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and
 
 Run gRPC and REST on one loopback listener with an in-memory broker.
 
+## Launch film
+
+https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
+
+[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
+
 ## Install
 
 Install with Homebrew on Apple Silicon Macs running macOS 15 or later, or on Linux x86-64.
@@ -62,11 +68,53 @@ curl -fsS -X PUT "http://$PUBSUB_EMULATOR_HOST/v1/projects/demo/topics/orders" \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
-## Launch film
+## Start from a saved setup
 
-https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
+Keep your topics and subscriptions in one JSON file and bloopsub creates them before it serves anything.
 
-[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
+```sh
+bloopsub start --setup setup.json
+```
+
+```json
+{
+  "topics": [{"name": "projects/demo/topics/orders"}],
+  "subscriptions": [{
+    "name": "projects/demo/subscriptions/orders-worker",
+    "topic": "projects/demo/topics/orders",
+    "ackDeadlineSeconds": 30
+  }]
+}
+```
+
+Each entry is the REST JSON of the resource, with its full name. Topics are created first, so the order in the file does not matter. If an entry is invalid, bloopsub prints `bloopsub: setup FILE: <entry>: <reason>`, exits 1 and serves nothing. The Java emulator has no such flag.
+
+## Browse from a terminal
+
+`bloopsub-tui` lists the subscriptions of a project with their backlog, publishes a message to a subscription's topic and peeks at its messages. It works against any Pub/Sub emulator.
+
+```sh
+blood --frozen build bloopsub.tui.main --release -o target/bloopsub-tui
+target/bloopsub-tui --host-port 127.0.0.1:8085 --project demo
+```
+
+`--host-port` and `--project` default to `PUBSUB_EMULATOR_HOST` and `PUBSUB_PROJECT_ID`. Keys: up and down select, `r` refreshes, `p` publishes, `k` peeks, `s` saves the setup, `q` quits. The table refreshes every two seconds.
+
+![bloopsub-tui listing the three subscriptions of project demo-shop with their kind, ack deadline, backlog, filter and dead-letter topic, and the same table marked out of date after the server stopped](assets/tui-table.png)
+
+`p` opens a box for the text, publishes it to the topic of the selected subscription and shows the message ID the server returned.
+
+![bloopsub-tui with the publish box open and the text order 1007 paid typed in, then the table after sending with the line published to orders: message 9](assets/tui-publish.png)
+
+`k` peeks: it pulls up to ten messages and hands them straight back unacknowledged, but each peek counts as a delivery attempt, so on a subscription with a dead-letter policy the tool asks first.
+
+![bloopsub-tui asking whether to peek at a subscription that has a dead-letter topic, then listing the eight messages it peeked at](assets/tui-peek.png)
+
+`bloopsub-tui save setup.json --project demo` writes every topic and subscription of the project to a file without opening the screen, and the `s` key does the same after asking for the file name (and asks again before it replaces a file that exists). A project that `start --setup` would refuse, for example a subscription whose topic was deleted, is not saved: the command says which entry is the problem. The file is the one `start --setup` reads: saving, starting with it and saving again gives the same file, byte for byte. A subscription whose topic lives in another project is saved, but `--setup` refuses it unless that topic is in the file too, and schemas are not saved.
+
+![bloopsub-tui asking for a file name to save the setup to, confirming that the setup of demo-shop was saved, and asking whether to replace a file that already exists](assets/tui-save.png)
+
+The backlog column comes from bloopsub's [stats route](docs/compatibility.md) and shows `-` against the Java emulator. See [ADR 0002](docs/adr/0002-extras.md) for why this is a separate binary.
 
 ## Measured on loopback
 
@@ -95,7 +143,7 @@ Medians on loopback. 30 fresh starts per probe from spawn to GET /v1/projects/de
 
 ## Switch an existing app
 
-Stop the previous emulator. Start bloopsub with the same host and port. Keep your SDK, project ID and `PUBSUB_EMULATOR_HOST` setting. Recreate topics and subscriptions before starting publishers. Use `--host-port=127.0.0.1:0` to choose a free port and give the printed address to `env-init`.
+Stop the previous emulator. Start bloopsub with the same host and port. Keep your SDK, project ID and `PUBSUB_EMULATOR_HOST` setting. Recreate topics and subscriptions before starting publishers, or list them in a file and start with `--setup`. Use `--host-port=127.0.0.1:0` to choose a free port and give the printed address to `env-init`.
 
 ## Changelog
 

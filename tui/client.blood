@@ -1,0 +1,157 @@
+namespace bloopsub.tui
+
+/// A failure as one line for the screen.
+@derive(Eq, Show)
+pub struct Reason { pub message: str }
+
+/// The answer to one RPC that failed, as one line for the screen.
+pub fn why(s: grpc.Status) -> str {
+    if s.message.is_empty() { "the call failed" } else { s.message.clone() }
+}
+
+pub fn connect(addr: std.sys.SocketAddr) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+    fails { grpc.Status } {
+    let config = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
+        .with_private_ips()
+        .with_connect_timeout_ms(2000)
+        .with_default_timeout_ms(5000)
+    grpc.Channel.open(move config)?
+}
+
+priv fn decoded(e: proto.Error) -> grpc.Status { grpc.Status.internal("the server sent a message that does not decode") }
+
+/// Every subscription of `project`, across all pages.
+pub fn subscriptions(mut ch: grpc.Channel, project: str) -> Vec<google.pubsub.v1.Subscription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    pages<google.pubsub.v1.Subscription, grpc.Status>({ token => {
+        let request = google.pubsub.v1.ListSubscriptionsRequest { project: "projects/$project", page_size: 100, page_token: token.clone() }
+        let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS.path, google.pubsub.v1.ListSubscriptionsRequest.encode(request), grpc.CallOptions.default())?
+        let page = google.pubsub.v1.ListSubscriptionsResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+        (page.subscriptions.clone(), page.next_page_token.clone())
+    } })?
+}
+
+/// Every topic of `project`, across all pages.
+pub fn topics(mut ch: grpc.Channel, project: str) -> Vec<google.pubsub.v1.Topic>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    pages<google.pubsub.v1.Topic, grpc.Status>({ token => {
+        let request = google.pubsub.v1.ListTopicsRequest { project: "projects/$project", page_size: 100, page_token: token.clone() }
+        let reply = ch.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, google.pubsub.v1.ListTopicsRequest.encode(request), grpc.CallOptions.default())?
+        let page = google.pubsub.v1.ListTopicsResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+        (page.topics.clone(), page.next_page_token.clone())
+    } })?
+}
+
+/// The setup file for every topic and subscription of `project`.
+pub fn saved_setup(addr: std.sys.SocketAddr, project: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let setup = bloopsub.api.wire.Setup { topics: topics(mut ch, project)?, subscriptions: subscriptions(mut ch, project)? }
+    verify_setup(setup) catch { e => fail grpc.Status.failed_precondition("not saved, start would refuse ${e.entry}: ${e.reason}") }
+    let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    bloopsub.api.wire.setup_to_json(registry, setup) catch { e => fail grpc.Status.internal("cannot write ${e.entry}: ${e.reason}") }
+}
+
+/// Publishes `text` to `topic` and returns the message ID the server gave it.
+pub fn publish(mut ch: grpc.Channel, topic: str, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let request = google.pubsub.v1.PublishRequest {
+        topic: topic.clone(), messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(text) }],
+    }
+    let reply = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, google.pubsub.v1.PublishRequest.encode(request), grpc.CallOptions.default())?
+    let done = google.pubsub.v1.PublishResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+    if done.message_ids.is_empty() { fail grpc.Status.internal("the server returned no message ID") }
+    done.message_ids[0].clone()
+}
+
+/// What one unary call returned: the encoded reply, or why it failed.
+pub enum Reply { Bytes(Vec<u8>), Failed(grpc.Status) }
+
+/// Pulls up to `plan.max_messages` messages and hands every one of them straight back (deadline 0): the
+/// messages are shown, never acknowledged. Returns each message's text.
+pub fn peek(mut ch: grpc.Channel, name: str, plan: PeekPlan) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    peek_with({ path, bytes => {
+        let sent = try ch.unary(path, bytes, grpc.CallOptions.default())
+        match sent {
+            .Ok(reply) => Reply.Bytes(reply.payload.clone()),
+            .Err(e) => Reply.Failed(e),
+        }
+    } }, name, plan)?
+}
+
+/// The steps of `peek` over any way of making one unary call (the method path and the encoded request in, the
+/// encoded reply out). The only methods it ever calls are Pull and ModifyAckDeadline, which a test can check
+/// without a server.
+pub fn peek_with(call: |str, Vec<u8>| -> Reply, name: str, plan: PeekPlan) -> Vec<str> fails { grpc.Status } {
+    let request = google.pubsub.v1.PullRequest { subscription: name.clone(), return_immediately: true, max_messages: plan.max_messages }
+    let pulled = call(google.pubsub.v1.SUBSCRIBER_PULL.path, google.pubsub.v1.PullRequest.encode(request))
+    let .Bytes(payload) = pulled else { fail pulled_failure(pulled) }
+    let got = google.pubsub.v1.PullResponse.decode(payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+    let ids: Vec<str> = []
+    let shown: Vec<str> = []
+    for m in got.received_messages {
+        ids.push(m.ack_id.clone())
+        if m.message is .Some(body) { shown.push(std.text.from_utf8(body.data) ?? "(binary)") }
+    }
+    if !ids.is_empty() {
+        let handed = call(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, google.pubsub.v1.ModifyAckDeadlineRequest.encode(peek_handback(name, ids)))
+        if handed is .Failed(e) { fail e }
+    }
+    shown
+}
+
+priv fn pulled_failure(r: Reply) -> grpc.Status {
+    if r is .Failed(e) { e.clone() } else { grpc.Status.internal("the pull returned no reply") }
+}
+
+/// How long one stats request may take, and the most of an answer that is kept.
+pub const STATS_BUDGET_NS: u64 = 2_000_000_000
+priv const STATS_MAX_BYTES: u64 = 1_048_576
+
+/// `/bloopsub/stats` of the server, or none when it is not bloopsub, not reachable, answers anything else or
+/// does not finish answering within `STATS_BUDGET_NS`.
+pub fn stats(addr: std.sys.SocketAddr, project: str) -> Option<Vec<(str, u64)>> needs { std.sys.Net, std.sys.Clock } {
+    stats_within(addr, project, STATS_BUDGET_NS)
+}
+
+pub fn stats_within(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> Option<Vec<(str, u64)>>
+    needs { std.sys.Net, std.sys.Clock } {
+    let answer = fetch_stats(addr, project, budget_ns) ?? ""
+    stats_answer(answer)
+}
+
+priv fn would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn fetch_stats(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let due = std.sys.Clock.now() + budget_ns
+    let fd = std.sys.Net.connect(addr, .Some(timespec_of(budget_ns)))?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, std.bytes.of_str("GET ${stats_target(project)} HTTP/1.1\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n"))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = try std.sys.Net.recv_upto(fd, mut rx, 4096)
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                // A server that keeps the connection open after its answer (the Java emulator) never sends EOF.
+                if rx.len() > STATS_MAX_BYTES || answer_complete(rx.to_str() ?? "") { break }
+            },
+            .Err(err) => {
+                if !would_block(err) { fail err }
+                if std.sys.Clock.now() >= due { return "" }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+        }
+    }
+    rx.to_str()?
+}

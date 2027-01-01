@@ -1,5 +1,5 @@
 Workspace {
-    members: ["api", "api/gen/google", "broker", "server", "app", "tools", "tests"]
+    members: ["api", "api/gen/google", "broker", "server", "app", "tools", "tests", "tui"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -1,0 +1,31 @@
+namespace bloopsub.app
+
+/// `entry|reason` for a setup file that is refused, `ok` for one that is applied.
+priv fn loaded(path: str) -> str needs { std.sys.Fs } {
+    let b = bloopsub.broker.Broker.new()
+    load_setup(path, mut b) catch {
+        bloopsub.api.wire.SetupError { entry, reason } => return "$entry|$reason",
+    }
+    "ok"
+}
+
+test "app setup file that cannot be read is refused without an entry" {
+    provide { std.sys.MemFs } {
+        assert loaded("missing.json") == "|cannot read the file"
+    }
+}
+
+test "app setup file is read and applied" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("setup.json", "{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"}]}")?
+        let b = bloopsub.broker.Broker.new()
+        load_setup("setup.json", mut b)?
+        assert b.get_topic("projects/demo-set/topics/alpha")?.name == "projects/demo-set/topics/alpha"
+    }
+}
+
+test "app setup failure line names the file, and the entry when there is one" {
+    assert setup_failure("a.json", bloopsub.api.wire.SetupError { entry: "projects/demo-set/topics/alpha", reason: "Topic already exists" })
+        == "bloopsub: setup a.json: projects/demo-set/topics/alpha: Topic already exists"
+    assert setup_failure("a.json", bloopsub.api.wire.SetupError { entry: "", reason: "not valid JSON" }) == "bloopsub: setup a.json: not valid JSON"
+}

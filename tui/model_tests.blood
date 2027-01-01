@@ -1,0 +1,164 @@
+namespace bloopsub.tui
+
+priv fn sub(name: str) -> google.pubsub.v1.Subscription {
+    google.pubsub.v1.Subscription { name: name.clone(), topic: "projects/demo-tui/topics/events", ack_deadline_seconds: 10 }
+}
+
+priv fn stats_of(name: str, backlog: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    out.push((name.clone(), backlog))
+    out
+}
+
+test "tui rows show a dash for backlog when there is no stats route" {
+    let subs = [sub("projects/demo-tui/subscriptions/worker")]
+    let shown = rows(subs, .None)
+    assert shown.len() == 1
+    assert shown[0].name == "worker"
+    assert shown[0].full == "projects/demo-tui/subscriptions/worker"
+    assert shown[0].topic == "projects/demo-tui/topics/events"
+    assert shown[0].backlog == "-"
+}
+
+test "tui rows show backlog, ack deadline, filter and dead-letter target" {
+    let pull = sub("projects/demo-tui/subscriptions/worker")
+    pull.filter = "attributes.kind = \"a\""
+    pull.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy {
+        dead_letter_topic: "projects/demo-tui/topics/dead", max_delivery_attempts: 5,
+    })
+    let pushed = sub("projects/demo-tui/subscriptions/hook")
+    pushed.push_config = .Some(google.pubsub.v1.PushConfig { push_endpoint: "http://127.0.0.1:9/x" })
+    let shown = rows([pull, pushed], .Some(stats_of("projects/demo-tui/subscriptions/worker", 7)))
+    assert shown[0].delivery == "pull" && shown[0].ack_seconds == 10
+    assert shown[0].filter == "attributes.kind = \"a\""
+    assert shown[0].dead_letter == "dead"
+    assert shown[0].backlog == "7"
+    assert shown[1].delivery == "push" && shown[1].dead_letter == "" && shown[1].filter == ""
+    // A subscription the stats do not list has no number to show.
+    assert shown[1].backlog == "-"
+}
+
+test "tui parses the stats body and ignores anything else" {
+    let body = "{\"subscriptions\":[{\"name\":\"projects/demo-tui/subscriptions/a\",\"backlog\":3},{\"name\":\"projects/demo-tui/subscriptions/b\",\"backlog\":0}]}"
+    let got = parse_stats(body) ?? []
+    assert got.len() == 2 && got[0].0 == "projects/demo-tui/subscriptions/a" && got[0].1 == 3 && got[1].1 == 0
+    assert (parse_stats("{\"subscriptions\":[]}") ?? []).is_empty()
+    assert parse_stats("").is_none()
+    assert parse_stats("not json").is_none()
+    assert parse_stats("{\"error\":{\"code\":404}}").is_none()
+    assert parse_stats("{\"subscriptions\":[{\"name\":\"x\"}]}").is_none()
+}
+
+test "tui peek warns on a dead-letter subscription and not otherwise" {
+    let plain = sub("projects/demo-tui/subscriptions/worker")
+    let dead = sub("projects/demo-tui/subscriptions/worker")
+    dead.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-tui/topics/dead", max_delivery_attempts: 5 })
+    let shown = rows([plain, dead], .None)
+    assert !peek_plan(shown[0]).warn_dead_letter
+    assert peek_plan(shown[0]).max_messages == 10
+    assert peek_plan(shown[1]).warn_dead_letter
+}
+
+test "tui peek hands messages back with deadline 0 and acks nothing" {
+    let request = peek_handback("projects/demo-tui/subscriptions/worker", ["id-1", "id-2"])
+    assert request.subscription == "projects/demo-tui/subscriptions/worker"
+    assert request.ack_deadline_seconds == 0
+    assert request.ack_ids.len() == 2 && request.ack_ids[0] == "id-1"
+}
+
+test "tui refresh keeps the last table when a poll fails" {
+    let first = Table.settle(Table {}, .Some(rows([sub("projects/demo-tui/subscriptions/worker")], .None)), "")
+    assert first.rows.len() == 1 && first.stale == ""
+    let failed = Table.settle(first, .None, "cannot reach 127.0.0.1:8085")
+    assert failed.rows.len() == 1 && failed.rows[0].name == "worker"
+    assert failed.stale == "cannot reach 127.0.0.1:8085"
+    let back = Table.settle(failed, .Some(rows([], .None)), "")
+    assert back.rows.is_empty() && back.stale == ""
+}
+
+test "tui takes the body after the headers of an http answer" {
+    assert body_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") == "{}"
+    assert body_of("HTTP/1.1 404 Not Found\r\n\r\n") == ""
+    assert body_of("no headers at all") == ""
+}
+
+test "tui target accepts an address or localhost and refuses a name" {
+    assert target("127.0.0.1:8085")?.text() == "127.0.0.1:8085"
+    assert target("localhost:8085")?.text() == "127.0.0.1:8085"
+    for bad in ["", "localhost", "example.com:80", "127.0.0.1:0", "127.0.0.1"] {
+        assert (try target(bad)).is_err()
+    }
+}
+
+test "tui an http answer is complete once its body has the announced length" {
+    // The Java emulator answers its 404 with a lowercase header and keeps the connection open.
+    assert answer_complete("HTTP/1.1 404 Not Found\r\ncontent-length: 10\r\n\r\nNot Found\n")
+    assert answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    assert !answer_complete("HTTP/1.1 404 Not Found\r\ncontent-length: 10\r\n\r\nNot Found")
+    assert !answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n")
+    // Without a length the only end is the close of the connection.
+    assert !answer_complete("HTTP/1.1 200 OK\r\n\r\n{}")
+    assert answer_complete("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+}
+
+priv fn page(items: [str], next: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    for x in items { out.push(x.clone()) }
+    (out, next.clone())
+}
+
+test "tui paging walks every page and stops when no token is left" {
+    // Three pages: "" -> "p2" -> "p3" -> "".
+    let seen: Vec<str> = []
+    let all = pages<str, std.tasks.NoError>({ token => {
+        seen.push(token.clone())
+        if token == "" { page(["a", "b"], "p2") } else if token == "p2" { page(["c"], "p3") } else { page(["d", "e"], "") }
+    } })
+    assert all.len() == 5 && all[0] == "a" && all[4] == "e"
+    assert seen.len() == 3 && seen[1] == "p2" && seen[2] == "p3"
+    let one = pages<str, std.tasks.NoError>({ _ => page([], "") })
+    assert one.is_empty()
+}
+
+test "tui short names survive non-ASCII characters before the last slash" {
+    let odd = google.pubsub.v1.Subscription { name: "projects/dé-ééééééééééééé/subscriptions/x", topic: "projects/dé/topics/é" }
+    let shown = rows([odd], .None)
+    assert shown[0].name == "x"
+    assert peek_plan(shown[0]).max_messages == 10
+}
+
+test "tui a saved setup that start would refuse is refused with the entry named" {
+    let topic = google.pubsub.v1.Topic { name: "projects/demo-tui/topics/orders" }
+    let fine = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/fine", topic: "projects/demo-tui/topics/orders" }
+    let orphan = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/orphan", topic: "_deleted-topic_" }
+    let ok = bloopsub.api.wire.Setup { topics: [topic.clone()], subscriptions: [fine.clone()] }
+    assert (try verify_setup(ok)).is_ok()
+    let bad = bloopsub.api.wire.Setup { topics: [topic.clone()], subscriptions: [fine.clone(), orphan.clone()] }
+    let refused = try verify_setup(bad)
+    assert refused is .Err(e) && e.entry.contains("orphan")
+}
+
+test "tui a stats answer counts only when its status is 200" {
+    let body = "{\"subscriptions\":[{\"name\":\"projects/demo-tui/subscriptions/a\",\"backlog\":3}]}"
+    let ok = stats_answer("HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+    assert ok is .Some(list) && list.len() == 1 && list[0].1 == 3
+    // An error page or a proxy answer that happens to hold the same JSON is not the server's stats.
+    assert stats_answer("HTTP/1.1 404 Not Found\r\ncontent-length: ${body.len()}\r\n\r\n$body").is_none()
+    assert stats_answer("HTTP/1.1 502 Bad Gateway\r\n\r\n$body").is_none()
+    assert stats_answer("HTTP/1.1 200 OK\r\n\r\nnot json").is_none()
+    assert stats_answer("").is_none()
+}
+
+test "tui the project goes into the stats request percent-encoded" {
+    assert stats_target("demo-a_1.b~c") == "/bloopsub/stats?project=demo-a_1.b~c"
+    assert stats_target("a+b") == "/bloopsub/stats?project=a%2Bb"
+    assert stats_target("a&b=c%d e") == "/bloopsub/stats?project=a%26b%3Dc%25d%20e"
+    assert stats_target("d\u{e9}") == "/bloopsub/stats?project=d%C3%A9"
+}
+
+test "tui a time budget becomes a timespec for the connect" {
+    let t = timespec_of(2_500_000_000)
+    assert t.sec == 2 && t.nsec == 500_000_000
+    let zero = timespec_of(0)
+    assert zero.sec == 0 && zero.nsec == 0
+}

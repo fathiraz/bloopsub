@@ -22,3 +22,7 @@ ffmpeg -i target/bloopsub-picture.mp4 -i target/bloopsub-mix.wav \
   -map 0:v -map 1:a -c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k \
   -movflags +faststart target/launch-film.mp4
 ```
+
+## Terminal screenshots
+
+`tui-table.png`, `tui-publish.png`, `tui-peek.png` and `tui-save.png` show `bloopsub-tui` against a bloopsub server started with `--setup` from a synthetic `demo-shop` setup: three topics, three subscriptions and a few messages such as `order 1001 paid`. Each frame is a capture of the real screen in a terminal, with its colors, cropped to the text, drawn at twice the size on the terminal's own background. The blank rows between the table and a box are dropped, and the frames of one picture run in the order the keys were pressed. Nothing in them comes from a real project.

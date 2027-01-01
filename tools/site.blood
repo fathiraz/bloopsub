@@ -107,7 +107,8 @@ priv fn markdown(page: str, source: str, mut pages: Map<str, str>) -> str
 priv const FILM: str = "assets/launch-film.mp4"
 priv const POSTER: str = "assets/launch-poster.webp"
 priv const CAPTIONS: str = "assets/launch-captions.vtt"
-priv const MEDIA: [str; 3] = [FILM, POSTER, CAPTIONS]
+priv const SHOTS: [str; 4] = ["assets/tui-table.png", "assets/tui-publish.png", "assets/tui-peek.png", "assets/tui-save.png"]
+priv const MEDIA: [str; 7] = [FILM, POSTER, CAPTIONS, SHOTS[0], SHOTS[1], SHOTS[2], SHOTS[3]]
 
 priv fn launch_film() -> str {
     """
@@ -138,8 +139,8 @@ priv fn landing(text: str, data: Launch, mut pages: Map<str, str>) -> str
     let install = text.find("## Install\n") ?? fail Invalid { reason: "missing installation section" }
     let film = text.find("## Launch film\n") ?? fail Invalid { reason: "missing launch film section" }
     let benchmark = text.find("## Measured on loopback\n") ?? fail Invalid { reason: "missing measurement section" }
-    if !(install < film && film < benchmark) { fail Invalid { reason: "unexpected README section order" } }
-    let body = "${text[install..film]}${text[benchmark..]}".replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
+    if !(film < install && install < benchmark) { fail Invalid { reason: "unexpected README section order" } }
+    let body = text[install..].clone().replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
     let startup = startup_message(data)?
     let hero = """
     <section class="hero">

@@ -50,6 +50,7 @@ main, .hero > * { min-width: 0; }
 .hero .startup-fact { max-width: 26ch; margin: 0 0 .2rem; font-size: 1rem; }
 .startup-fact a { display: block; font-size: 1.125rem; font-weight: 650; }
 .film { scroll-margin-top: 1rem; }
+main p > img { display: block; width: 100%; max-width: 46rem; height: auto; margin: .4rem 0 1.4rem; }
 .film figure { margin: 0; }
 .film video {
   background: #211513;

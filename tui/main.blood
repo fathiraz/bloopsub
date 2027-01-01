@@ -1,0 +1,147 @@
+namespace bloopsub.tui
+
+priv fn rows_now(addr: std.sys.SocketAddr, project: str) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let subs = subscriptions(mut ch, project)?
+    rows(subs, stats(addr, project))
+}
+
+/// One poll, as the message the screen takes.
+priv fn poll(addr: std.sys.SocketAddr, project: str) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let polled = try rows_now(addr, project)
+    match polled {
+        .Ok(found) => Msg.Polled { rows: found.clone(), failure: "" },
+        .Err(e) => Msg.Polled { rows: [], failure: why(e) },
+    }
+}
+
+/// Polls every two seconds until the screen closes its inbox.
+priv fn refresher(addr: std.sys.SocketAddr, project: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, terminal.TermWakeSys } {
+    loop {
+        if std.sync.Channel.send(inbox, poll(addr, project)).is_err() { break }
+        let _ = waker.wake()
+        for _ in 0..20 {
+            if std.sync.Channel.is_closed(inbox) { return }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}
+
+/// Writes the setup of `project` to `file`. The error is one line for the screen.
+priv fn save_now(addr: std.sys.SocketAddr, project: str, file: str) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.Fs } fails { Reason } {
+    let text = saved_setup(addr, project) catch { e => fail Reason { message: why(e) } }
+    std.sys.write_text(file, text) catch { _ => fail Reason { message: "cannot write $file" } }
+}
+
+priv fn said(mut s: State, line: str) { s.notes.push(line.clone()) }
+
+priv fn publish_now(addr: std.sys.SocketAddr, topic: str, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    publish(mut ch, topic, text)?
+}
+
+priv fn peek_now(addr: std.sys.SocketAddr, row: Row) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    peek(mut ch, row.full, peek_plan(row))?
+}
+
+/// Makes the call the last key asked for and leaves its outcome in the notes.
+priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.Fs } {
+    match s.take_job() {
+        Job.Idle => (),
+        Job.Refresh => {
+            let _ = update(mut s, poll(addr, s.project))
+        },
+        Job.Publish { topic, text } => {
+            let sent = try publish_now(addr, topic, text)
+            match sent {
+                .Ok(id) => said(mut s, "published to ${short(topic)}: message $id"),
+                .Err(e) => said(mut s, "publish failed: ${why(e)}"),
+            }
+        },
+        Job.Save { file, replace } => {
+            if !s.save_allowed(file, replace) { return }
+            let saved = try save_now(addr, s.project, file)
+            match saved {
+                .Ok(_) => said(mut s, "saved the setup of ${s.project} to $file"),
+                .Err(e) => said(mut s, "save failed: ${e.message}"),
+            }
+        },
+        Job.Peek { row } => {
+            let seen = try peek_now(addr, row)
+            match seen {
+                .Ok(texts) => {
+                    said(mut s, "peek at ${row.name}: ${texts.len()} message(s), handed back unacknowledged")
+                    for t in texts { said(mut s, "  $t") }
+                },
+                .Err(e) => said(mut s, "peek failed: ${why(e)}"),
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, std.os.Libc,
+        std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys,
+    } {
+        let opts = parse_args(std.os.args(), std.sys.Env.var("PUBSUB_EMULATOR_HOST"), std.sys.Env.var("PUBSUB_PROJECT_ID")) catch {
+            Usage { message } => {
+                std.sys.Stdio.eprintln("bloopsub-tui: $message")
+                return 2
+            },
+        }
+        let addr = target(opts.host) catch { std.Malformed { .. } => return 2 }
+        if opts.save is .Some(file) {
+            let done = try save_now(addr, opts.project, file)
+            match done {
+                .Ok(_) => {
+                    std.sys.Stdio.eprintln("bloopsub-tui: saved the setup of ${opts.project} to $file")
+                    return 0
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bloopsub-tui: save: ${e.message}")
+                    return 1
+                },
+            }
+        }
+        let config = tui.RunConfig { title: "bloopsub-tui" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let waker = wake.waker()
+        let state = State.new(opts.project, opts.host)
+        let status: i32 = 1
+        scope {
+            let worker: std.tasks.Task<(), std.tasks.NoError> = fork { refresher(addr, opts.project.clone(), inbox, waker) }
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg => update(mut s, msg) },
+                { mut s, ev, _ => {
+                    let action = on_key(mut s, ev)
+                    run_job(mut s, addr)
+                    action
+                } },
+            )
+            std.sync.Channel.close(inbox)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+        }
+        if status == 0 { 0 } else {
+            std.sys.Stdio.eprintln("bloopsub-tui needs a terminal")
+            1
+        }
+    }
+}

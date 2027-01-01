@@ -1,0 +1,21 @@
+namespace bloopsub.broker
+
+/// Creates every topic of `setup`, then every subscription, through the same checks as the API. Topics go first, so
+/// the order of the entries in the file never matters. The first entry the API would refuse stops it.
+pub fn Broker.apply_setup(mut b: Broker, setup: bloopsub.api.wire.Setup) fails { bloopsub.api.wire.SetupError } {
+    for i in 0..setup.topics.len() {
+        let name = setup.topics[i].name.clone()
+        if name.is_empty() { fail bloopsub.api.wire.SetupError { entry: "topics[$i]", reason: "name is required" } }
+        let _ = b.create_topic(setup.topics[i]) catch {
+            status => fail bloopsub.api.wire.SetupError { entry: name, reason: status.message.clone() },
+        }
+    }
+    for i in 0..setup.subscriptions.len() {
+        let name = setup.subscriptions[i].name.clone()
+        // The API names a subscription that has no name, which would give a different name on every start.
+        if name.is_empty() { fail bloopsub.api.wire.SetupError { entry: "subscriptions[$i]", reason: "name is required" } }
+        let _ = b.create_subscription(setup.subscriptions[i]) catch {
+            status => fail bloopsub.api.wire.SetupError { entry: name, reason: status.message.clone() },
+        }
+    }
+}
