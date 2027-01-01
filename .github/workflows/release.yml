@@ -95,28 +95,46 @@ jobs:
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
   # Opens a pull request that points the Homebrew tap at the release that was just published. Without the TAP_TOKEN
-  # secret it only says so. Its failure cannot touch the release: it runs after the release is public.
+  # secret it only says so. It runs after the release is public, so its failure cannot touch the release. The token
+  # is only ever given to a step that runs fixed gh and git commands: the script from the tagged ref runs in a step
+  # without it, and all that reaches the token step from there is the rewritten formula, which the tap pull request
+  # shows to a reviewer.
   tap:
     needs: publish
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
-      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
       TAP_REPO: fathiraz/homebrew-tap
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Check for the tap token
-        run: '[ -n "$TAP_TOKEN" ] || echo "::notice::TAP_TOKEN is not set, so the tap formula was not updated"'
+        id: token
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::TAP_TOKEN is not set, so the tap formula was not updated"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.TAP_TOKEN != ''
+        if: steps.token.outputs.present == 'true'
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+      - name: Rewrite the formula, without the token
+        if: steps.token.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/SHA256SUMS" -o SHA256SUMS
+          git clone -q --depth 1 "https://github.com/$TAP_REPO" tap-src
+          bash .github/scripts/tap-bump.sh "${RELEASE_TAG#v}" SHA256SUMS tap-src/Formula/bloopsub.rb
+          cp tap-src/Formula/bloopsub.rb bloopsub.rb
       - name: Open the tap pull request
-        if: env.TAP_TOKEN != ''
+        if: steps.token.outputs.present == 'true'
         env:
-          GH_TOKEN: ${{ env.TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           set -euo pipefail
           version=${RELEASE_TAG#v}
@@ -125,10 +143,9 @@ jobs:
             echo "A pull request for $branch already exists; nothing to do"
             exit 0
           fi
-          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/SHA256SUMS" -o SHA256SUMS
           gh auth setup-git
           gh repo clone "$TAP_REPO" tap -- --depth 1
-          bash .github/scripts/tap-bump.sh "$version" SHA256SUMS tap/Formula/bloopsub.rb
+          cp bloopsub.rb tap/Formula/bloopsub.rb
           cd tap
           if git diff --quiet; then
             echo "The formula already points at $RELEASE_TAG"
@@ -137,7 +154,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git commit -am "bloopsub $version"
+          git -c core.hooksPath=/dev/null commit -am "bloopsub $version"
           git push origin "$branch"
           gh pr create --repo "$TAP_REPO" --head "$branch" --title "bloopsub $version" \
             --body "Points the formula at $RELEASE_TAG. The checksums come from the SHA256SUMS published with the release."
