@@ -129,3 +129,23 @@ test "site presents Homebrew first and keeps benchmark details expandable" {
         assert !home.contains("github.com/user-attachments/")
     }
 }
+
+test "site landing shows each terminal screenshot with a description and ships the file" {
+    provide { std.sys.Host } {
+        let (source, data) = readme(false)?
+        let pages: Map<str, str> = Map.new()
+        let home = landing(source, data, mut pages)?
+        for shot in ["table", "publish", "peek", "save"] {
+            let path = "assets/tui-$shot.png"
+            assert std.sys.Fs.exists(path)?
+            assert MEDIA.to_vec().contains(path)
+            // The README and the landing page show the same picture, and both describe it in words.
+            assert source.contains("](assets/tui-$shot.png)") && !source.contains("![](assets/tui-$shot.png)")
+            let rest = home[home.find("src=\"$path\"")?..].clone()
+            let tag = rest[..rest.find(">")?].clone()
+            assert tag.contains("alt=\"") && !tag.contains("alt=\"\"")
+        }
+        // The pictures sit inside the terminal section, before the launch film and benchmark sections that follow.
+        assert home.find("src=\"assets/tui-table.png\"")? > home.find("id=\"browse-from-a-terminal\"")?
+    }
+}
