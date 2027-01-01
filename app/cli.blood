@@ -1,7 +1,7 @@
 namespace bloopsub.app.cli
 
 /// The release version `bloopsub --version` prints. release-please rewrites it on each release.
-pub const VERSION: str = "0.1.1" // x-release-please-version
+pub const VERSION: str = "0.1.2" // x-release-please-version
 
 priv const DEFAULT_HOST_PORT: str = "127.0.0.1:8085"
 
