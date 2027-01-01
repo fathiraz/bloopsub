@@ -2,11 +2,21 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Resume a release whose tag exists but whose run failed: gh workflow run release.yml -f tag=vX.Y.Z
+  # It rebuilds that tag and finishes the draft. A release that is already public is refused.
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_call:
     inputs:
       tag:
         required: true
         type: string
+    secrets:
+      TAP_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -83,3 +93,98 @@ jobs:
             --pattern SHA256SUMS --pattern "$mac" --pattern "$linux"
           (cd "$check" && sha256sum -c SHA256SUMS)
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  # The next two jobs point the Homebrew tap at the release that was just published. They run after the release is
+  # public, so a failure cannot touch it. The boundary between them is a job, because steps share a runner: the first
+  # runs the script from the tagged ref and has no secret, and hands over only the rewritten formula as a file.
+  formula:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      TAP_REPO: fathiraz/homebrew-tap
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Rewrite the formula
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/SHA256SUMS" -o SHA256SUMS
+          git clone -q --depth 1 "https://github.com/$TAP_REPO" tap-src
+          bash .github/scripts/tap-bump.sh "${RELEASE_TAG#v}" SHA256SUMS tap-src/Formula/bloopsub.rb
+          cp tap-src/Formula/bloopsub.rb bloopsub.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tap-formula
+          path: bloopsub.rb
+          if-no-files-found: error
+
+  # This job holds TAP_TOKEN and runs no code from the repository or the tagged ref: it takes the formula as data, and
+  # the tap pull request shows it to a reviewer. Without the secret it only says so.
+  tap:
+    needs: [publish, formula]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    env:
+      TAP_REPO: fathiraz/homebrew-tap
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check for the tap token
+        id: token
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::TAP_TOKEN is not set, so the tap formula was not updated"
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.token.outputs.present == 'true'
+        with:
+          name: tap-formula
+          path: formula
+      - name: Open the tap pull request
+        if: steps.token.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -f formula/bloopsub.rb ] && [ ! -L formula/bloopsub.rb ] || { echo "the formula artifact is not a regular file" >&2; exit 1; }
+          version=${RELEASE_TAG#v}
+          branch="bump-$version"
+          if [ -n "$(gh pr list --repo "$TAP_REPO" --head "$branch" --state all --json number --jq '.[].number')" ]; then
+            echo "A pull request for $branch already exists; nothing to do"
+            exit 0
+          fi
+          gh auth setup-git
+          gh repo clone "$TAP_REPO" tap -- --depth 1
+          cp formula/bloopsub.rb tap/Formula/bloopsub.rb
+          cd tap
+          if git diff --quiet; then
+            echo "The formula already points at $RELEASE_TAG"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            # An earlier run pushed the branch and stopped before opening the pull request: open it from there.
+            # The pull request would carry the whole branch, so it must differ from the default branch in the formula
+            # only, and the formula must be this release's.
+            git fetch -q --depth 1 origin "$branch"
+            if [ "$(git diff --name-only HEAD FETCH_HEAD)" != "Formula/bloopsub.rb" ] \
+              || ! git show FETCH_HEAD:Formula/bloopsub.rb | cmp -s - Formula/bloopsub.rb; then
+              echo "$branch is not only this release's formula change; delete it in $TAP_REPO and run again" >&2
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git -c core.hooksPath=/dev/null commit -am "bloopsub $version"
+            git push origin "$branch"
+          fi
+          gh pr create --repo "$TAP_REPO" --head "$branch" --title "bloopsub $version" \
+            --body "Points the formula at $RELEASE_TAG. The checksums come from the SHA256SUMS published with the release."
