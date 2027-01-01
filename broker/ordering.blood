@@ -53,7 +53,7 @@ priv struct Freed {
 }
 
 /// Counts one lease of `key` down. When it was the last, the messages parked behind the key go back to the queue at
-/// once, or with the rest of the batch when the caller is releasing many leases (`ordering_defer`).
+/// once, or with the rest of the batch when the caller is releasing many leases (`ordering_batch_begin`).
 priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
     if key.is_empty() { return }
     let slot = ordering_slot(generation, key)
@@ -63,25 +63,32 @@ priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
         return
     }
     b.ordering_freed.push(Freed { sub: sub.clone(), generation, slot })
-    if !b.ordering_defer { ordering_restore(mut b) }
+    if b.ordering_defer == 0 { ordering_restore(mut b) }
+}
+
+/// Releases between `ordering_batch_begin` and `ordering_batch_end` restore their parked messages once, at the outermost end.
+priv fn ordering_batch_begin(mut b: Broker) {
+    b.ordering_defer += 1
+}
+
+priv fn ordering_batch_end(mut b: Broker) {
+    b.ordering_defer -= 1
+    if b.ordering_defer == 0 { ordering_restore(mut b) }
 }
 
 /// Returns the messages parked behind every key freed since the last call to the front of their queues, in one pass
 /// per subscription: restoring key by key would merge and sort everything restored so far again for each key.
 priv fn ordering_restore(mut b: Broker) {
     let freed = std.mem.take(mut b.ordering_freed)
-    let generations: Vec<u64> = []
-    for f in freed {
-        if !generations.contains(f.generation) { generations.push(f.generation) }
-    }
-    for generation in generations {
-        let sub = ""
+    std.sort.sort_by_key(mut freed.items.slice_mut(0, freed.len()), { f => f.generation })
+    let i: u64 = 0
+    while i < freed.len() {
+        let sub = freed[i].sub.clone()
+        let generation = freed[i].generation
         let slots: Vec<str> = []
-        for f in freed {
-            if f.generation == generation {
-                sub = f.sub.clone()
-                slots.push(f.slot.clone())
-            }
+        while i < freed.len() && freed[i].generation == generation {
+            slots.push(freed[i].slot.clone())
+            i += 1
         }
         ordering_restore_group(mut b, sub, generation, slots)
     }

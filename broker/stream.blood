@@ -90,10 +90,12 @@ priv fn apply_stream_controls(
         // Reserve before settling any lease. A successful frame queues nothing.
         let queued = (if failed(acks) { ack_seqs.len() } else { 0 }) + (if failed(mods) { mod_seqs.len() } else { 0 })
         reserve(mut b, queued * CONFIRMATION_BYTES)?
+        ordering_batch_begin(mut b)
         apply_ack(mut b, sub, acks.live)
         for i in 0..mod_seqs.len() {
             apply_modack(mut b, sub, [mod_seqs[i]], req.modify_deadline_seconds[i], now_ns)
         }
+        ordering_batch_end(mut b)
         if !failed(acks) && !failed(mods) { return }
         let .Some(s) = b.streams.remove(id) else { return }
         if failed(acks) {
@@ -114,10 +116,13 @@ priv fn apply_stream_controls(
         b.streams.insert(id, move s)
         return
     }
+    // One frame may nack thousands of ordered keys, each with its own deadline, so they share one restore.
+    ordering_batch_begin(mut b)
     apply_ack(mut b, sub, ack_seqs)
     for i in 0..mod_seqs.len() {
         apply_modack(mut b, sub, [mod_seqs[i]], req.modify_deadline_seconds[i], now_ns)
     }
+    ordering_batch_end(mut b)
 }
 
 pub fn Broker.open_stream(mut b: Broker, first: google.pubsub.v1.StreamingPullRequest) -> u64
