@@ -1,5 +1,5 @@
 name: Install Blood
-description: Verify and install Blood 0.0.28 for the current runner
+description: Verify and install Blood 0.0.30 for the current runner
 runs:
   using: composite
   steps:
@@ -12,7 +12,7 @@ runs:
           Linux-X64) platform=linux-x86_64 ;;
           *) echo "Unsupported runner" >&2; exit 1 ;;
         esac
-        version=0.0.28
+        version=0.0.30
         url="https://github.com/anomalyco/blood/releases/download/v$version"
         archive="blood-$version-$platform.tar.gz"
         dest="$RUNNER_TEMP/blood-$version"
@@ -20,11 +20,11 @@ runs:
         cd "$dest"
         curl --retry 3 -fsSLO "$url/SHA256SUMS.txt"
         curl --retry 3 -fsSLO "$url/$archive"
-        echo "4aeba791cf32f29ca111e3b9774d04d0cbb91a7f79244fd4e271384c8a890150  SHA256SUMS.txt" | shasum -a 256 -c -
+        echo "7746e7df2d132303e6f170b25d3f9be24db274abfa9dc05f87a4b2a19cd5f71f  SHA256SUMS.txt" | shasum -a 256 -c -
         awk -v file="$archive" '$2 == file {print; count++} END {exit count != 1}' SHA256SUMS.txt > selected
         shasum -a 256 -c selected
         tar -xzf "$archive"
-        ./blood --version | grep -E '^blood 0\.0\.28( |$)'
+        ./blood --version | grep -E '^blood 0\.0\.30( |$)'
         echo "$dest" >> "$GITHUB_PATH"
     - name: Fetch locked packages
       shell: bash

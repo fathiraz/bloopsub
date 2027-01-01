@@ -125,7 +125,7 @@ The broker enforces a 64 MiB logical budget across projects. The transport accep
 
 ## Build from source
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Clang 16 or newer. Run these commands at the repository root.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Clang 16 or newer. Run these commands at the repository root.
 
 ```sh
 mkdir -p target

@@ -678,95 +678,124 @@ pub fn IngestionDataSourceSettings.merge_reader(move msg: IngestionDataSourceSet
     let out: IngestionDataSourceSettings = msg
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.source {
-                    .Some(.AwsKinesis(base)) => {
-                        let merged = IngestionDataSourceSettings_AwsKinesis.merge_reader(move base, mut sub, data)?
-                        out.source = .Some(.AwsKinesis(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_AwsKinesis {}
-                        let merged = IngestionDataSourceSettings_AwsKinesis.merge_reader(move fresh, mut sub, data)?
-                        out.source = .Some(.AwsKinesis(merged))
-                    },
-                }
-            },
-            2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.source {
-                    .Some(.CloudStorage(base)) => {
-                        let merged = IngestionDataSourceSettings_CloudStorage.merge_reader(move base, mut sub, data)?
-                        out.source = .Some(.CloudStorage(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_CloudStorage {}
-                        let merged = IngestionDataSourceSettings_CloudStorage.merge_reader(move fresh, mut sub, data)?
-                        out.source = .Some(.CloudStorage(merged))
-                    },
-                }
-            },
-            3 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.source {
-                    .Some(.AzureEventHubs(base)) => {
-                        let merged = IngestionDataSourceSettings_AzureEventHubs.merge_reader(move base, mut sub, data)?
-                        out.source = .Some(.AzureEventHubs(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_AzureEventHubs {}
-                        let merged = IngestionDataSourceSettings_AzureEventHubs.merge_reader(move fresh, mut sub, data)?
-                        out.source = .Some(.AzureEventHubs(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.source {
-                    .Some(.AwsMsk(base)) => {
-                        let merged = IngestionDataSourceSettings_AwsMsk.merge_reader(move base, mut sub, data)?
-                        out.source = .Some(.AwsMsk(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_AwsMsk {}
-                        let merged = IngestionDataSourceSettings_AwsMsk.merge_reader(move fresh, mut sub, data)?
-                        out.source = .Some(.AwsMsk(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.source {
-                    .Some(.ConfluentCloud(base)) => {
-                        let merged = IngestionDataSourceSettings_ConfluentCloud.merge_reader(move base, mut sub, data)?
-                        out.source = .Some(.ConfluentCloud(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_ConfluentCloud {}
-                        let merged = IngestionDataSourceSettings_ConfluentCloud.merge_reader(move fresh, mut sub, data)?
-                        out.source = .Some(.ConfluentCloud(merged))
-                    },
-                }
-            },
-            4 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.platform_logs_settings {
-                        .Some(base) => {
-                            let merged = PlatformLogsSettings.merge_reader(move base, mut sub, data)?
-                            out.platform_logs_settings = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = PlatformLogsSettings {}
-                            let merged = PlatformLogsSettings.merge_reader(move fresh, mut sub, data)?
-                            out.platform_logs_settings = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_1(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.source.take() {
+        .Some(.AwsKinesis(base)) => {
+            let merged = IngestionDataSourceSettings_AwsKinesis.merge_reader(move base, mut sub, data)?
+            out.source = .Some(.AwsKinesis(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_AwsKinesis {}
+            let merged = IngestionDataSourceSettings_AwsKinesis.merge_reader(move fresh, mut sub, data)?
+            out.source = .Some(.AwsKinesis(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_2(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.source.take() {
+        .Some(.CloudStorage(base)) => {
+            let merged = IngestionDataSourceSettings_CloudStorage.merge_reader(move base, mut sub, data)?
+            out.source = .Some(.CloudStorage(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_CloudStorage {}
+            let merged = IngestionDataSourceSettings_CloudStorage.merge_reader(move fresh, mut sub, data)?
+            out.source = .Some(.CloudStorage(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_3(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.source.take() {
+        .Some(.AzureEventHubs(base)) => {
+            let merged = IngestionDataSourceSettings_AzureEventHubs.merge_reader(move base, mut sub, data)?
+            out.source = .Some(.AzureEventHubs(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_AzureEventHubs {}
+            let merged = IngestionDataSourceSettings_AzureEventHubs.merge_reader(move fresh, mut sub, data)?
+            out.source = .Some(.AzureEventHubs(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_5(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.source.take() {
+        .Some(.AwsMsk(base)) => {
+            let merged = IngestionDataSourceSettings_AwsMsk.merge_reader(move base, mut sub, data)?
+            out.source = .Some(.AwsMsk(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_AwsMsk {}
+            let merged = IngestionDataSourceSettings_AwsMsk.merge_reader(move fresh, mut sub, data)?
+            out.source = .Some(.AwsMsk(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_6(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.source.take() {
+        .Some(.ConfluentCloud(base)) => {
+            let merged = IngestionDataSourceSettings_ConfluentCloud.merge_reader(move base, mut sub, data)?
+            out.source = .Some(.ConfluentCloud(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_ConfluentCloud {}
+            let merged = IngestionDataSourceSettings_ConfluentCloud.merge_reader(move fresh, mut sub, data)?
+            out.source = .Some(.ConfluentCloud(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings.merge_f_4(
+    mut out: IngestionDataSourceSettings, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.platform_logs_settings.take() {
+        .Some(base) => {
+            let merged = PlatformLogsSettings.merge_reader(move base, mut sub, data)?
+            out.platform_logs_settings = .Some(merged)
+        },
+        .None => {
+            let fresh = PlatformLogsSettings {}
+            let merged = PlatformLogsSettings.merge_reader(move fresh, mut sub, data)?
+            out.platform_logs_settings = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -897,68 +926,87 @@ pub fn IngestionDataSourceSettings_CloudStorage.merge_reader(move msg: Ingestion
         match f.number() {
             1 if f.wire() is .Varint => out.state = IngestionDataSourceSettings_CloudStorage_State.from_i32(r.enum_i32(data, f)?),
             2 if f.wire() is .LengthDelimited => out.bucket = r.string(data, f)?,
-            3 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.input_format {
-                    .Some(.TextFormat(base)) => {
-                        let merged = IngestionDataSourceSettings_CloudStorage_TextFormat.merge_reader(move base, mut sub, data)?
-                        out.input_format = .Some(.TextFormat(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_CloudStorage_TextFormat {}
-                        let merged = IngestionDataSourceSettings_CloudStorage_TextFormat.merge_reader(move fresh, mut sub, data)?
-                        out.input_format = .Some(.TextFormat(merged))
-                    },
-                }
-            },
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.input_format {
-                    .Some(.AvroFormat(base)) => {
-                        let merged = IngestionDataSourceSettings_CloudStorage_AvroFormat.merge_reader(move base, mut sub, data)?
-                        out.input_format = .Some(.AvroFormat(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_CloudStorage_AvroFormat {}
-                        let merged = IngestionDataSourceSettings_CloudStorage_AvroFormat.merge_reader(move fresh, mut sub, data)?
-                        out.input_format = .Some(.AvroFormat(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.input_format {
-                    .Some(.PubsubAvroFormat(base)) => {
-                        let merged = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat.merge_reader(move base, mut sub, data)?
-                        out.input_format = .Some(.PubsubAvroFormat(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat {}
-                        let merged = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat.merge_reader(move fresh, mut sub, data)?
-                        out.input_format = .Some(.PubsubAvroFormat(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.minimum_object_create_time {
-                        .Some(base) => {
-                            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
-                            out.minimum_object_create_time = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Timestamp {}
-                            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
-                            out.minimum_object_create_time = .Some(merged)
-                        },
-                    }
-                },
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
             9 if f.wire() is .LengthDelimited => out.match_glob = r.string(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings_CloudStorage.merge_f_3(
+    mut out: IngestionDataSourceSettings_CloudStorage, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.input_format.take() {
+        .Some(.TextFormat(base)) => {
+            let merged = IngestionDataSourceSettings_CloudStorage_TextFormat.merge_reader(move base, mut sub, data)?
+            out.input_format = .Some(.TextFormat(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_CloudStorage_TextFormat {}
+            let merged = IngestionDataSourceSettings_CloudStorage_TextFormat.merge_reader(move fresh, mut sub, data)?
+            out.input_format = .Some(.TextFormat(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings_CloudStorage.merge_f_4(
+    mut out: IngestionDataSourceSettings_CloudStorage, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.input_format.take() {
+        .Some(.AvroFormat(base)) => {
+            let merged = IngestionDataSourceSettings_CloudStorage_AvroFormat.merge_reader(move base, mut sub, data)?
+            out.input_format = .Some(.AvroFormat(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_CloudStorage_AvroFormat {}
+            let merged = IngestionDataSourceSettings_CloudStorage_AvroFormat.merge_reader(move fresh, mut sub, data)?
+            out.input_format = .Some(.AvroFormat(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings_CloudStorage.merge_f_5(
+    mut out: IngestionDataSourceSettings_CloudStorage, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.input_format.take() {
+        .Some(.PubsubAvroFormat(base)) => {
+            let merged = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat.merge_reader(move base, mut sub, data)?
+            out.input_format = .Some(.PubsubAvroFormat(merged))
+        },
+        _ => {
+            let fresh = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat {}
+            let merged = IngestionDataSourceSettings_CloudStorage_PubSubAvroFormat.merge_reader(move fresh, mut sub, data)?
+            out.input_format = .Some(.PubsubAvroFormat(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionDataSourceSettings_CloudStorage.merge_f_6(
+    mut out: IngestionDataSourceSettings_CloudStorage, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.minimum_object_create_time.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
+            out.minimum_object_create_time = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Timestamp {}
+            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
+            out.minimum_object_create_time = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -1375,80 +1423,105 @@ pub fn IngestionFailureEvent.merge_reader(move msg: IngestionFailureEvent, mut r
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.topic = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.error_message = r.string(data, f)?,
-            3 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.failure {
-                    .Some(.CloudStorageFailure(base)) => {
-                        let merged = IngestionFailureEvent_CloudStorageFailure.merge_reader(move base, mut sub, data)?
-                        out.failure = .Some(.CloudStorageFailure(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_CloudStorageFailure {}
-                        let merged = IngestionFailureEvent_CloudStorageFailure.merge_reader(move fresh, mut sub, data)?
-                        out.failure = .Some(.CloudStorageFailure(merged))
-                    },
-                }
-            },
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.failure {
-                    .Some(.AwsMskFailure(base)) => {
-                        let merged = IngestionFailureEvent_AwsMskFailureReason.merge_reader(move base, mut sub, data)?
-                        out.failure = .Some(.AwsMskFailure(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_AwsMskFailureReason {}
-                        let merged = IngestionFailureEvent_AwsMskFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.failure = .Some(.AwsMskFailure(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.failure {
-                    .Some(.AzureEventHubsFailure(base)) => {
-                        let merged = IngestionFailureEvent_AzureEventHubsFailureReason.merge_reader(move base, mut sub, data)?
-                        out.failure = .Some(.AzureEventHubsFailure(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_AzureEventHubsFailureReason {}
-                        let merged = IngestionFailureEvent_AzureEventHubsFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.failure = .Some(.AzureEventHubsFailure(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.failure {
-                    .Some(.ConfluentCloudFailure(base)) => {
-                        let merged = IngestionFailureEvent_ConfluentCloudFailureReason.merge_reader(move base, mut sub, data)?
-                        out.failure = .Some(.ConfluentCloudFailure(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ConfluentCloudFailureReason {}
-                        let merged = IngestionFailureEvent_ConfluentCloudFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.failure = .Some(.ConfluentCloudFailure(merged))
-                    },
-                }
-            },
-            7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.failure {
-                    .Some(.AwsKinesisFailure(base)) => {
-                        let merged = IngestionFailureEvent_AwsKinesisFailureReason.merge_reader(move base, mut sub, data)?
-                        out.failure = .Some(.AwsKinesisFailure(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_AwsKinesisFailureReason {}
-                        let merged = IngestionFailureEvent_AwsKinesisFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.failure = .Some(.AwsKinesisFailure(merged))
-                    },
-                }
-            },
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            7 if f.wire() is .LengthDelimited => out.merge_f_7(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent.merge_f_3(
+    mut out: IngestionFailureEvent, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.failure.take() {
+        .Some(.CloudStorageFailure(base)) => {
+            let merged = IngestionFailureEvent_CloudStorageFailure.merge_reader(move base, mut sub, data)?
+            out.failure = .Some(.CloudStorageFailure(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_CloudStorageFailure {}
+            let merged = IngestionFailureEvent_CloudStorageFailure.merge_reader(move fresh, mut sub, data)?
+            out.failure = .Some(.CloudStorageFailure(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent.merge_f_4(
+    mut out: IngestionFailureEvent, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.failure.take() {
+        .Some(.AwsMskFailure(base)) => {
+            let merged = IngestionFailureEvent_AwsMskFailureReason.merge_reader(move base, mut sub, data)?
+            out.failure = .Some(.AwsMskFailure(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_AwsMskFailureReason {}
+            let merged = IngestionFailureEvent_AwsMskFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.failure = .Some(.AwsMskFailure(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent.merge_f_5(
+    mut out: IngestionFailureEvent, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.failure.take() {
+        .Some(.AzureEventHubsFailure(base)) => {
+            let merged = IngestionFailureEvent_AzureEventHubsFailureReason.merge_reader(move base, mut sub, data)?
+            out.failure = .Some(.AzureEventHubsFailure(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_AzureEventHubsFailureReason {}
+            let merged = IngestionFailureEvent_AzureEventHubsFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.failure = .Some(.AzureEventHubsFailure(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent.merge_f_6(
+    mut out: IngestionFailureEvent, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.failure.take() {
+        .Some(.ConfluentCloudFailure(base)) => {
+            let merged = IngestionFailureEvent_ConfluentCloudFailureReason.merge_reader(move base, mut sub, data)?
+            out.failure = .Some(.ConfluentCloudFailure(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ConfluentCloudFailureReason {}
+            let merged = IngestionFailureEvent_ConfluentCloudFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.failure = .Some(.ConfluentCloudFailure(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent.merge_f_7(
+    mut out: IngestionFailureEvent, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.failure.take() {
+        .Some(.AwsKinesisFailure(base)) => {
+            let merged = IngestionFailureEvent_AwsKinesisFailureReason.merge_reader(move base, mut sub, data)?
+            out.failure = .Some(.AwsKinesisFailure(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_AwsKinesisFailureReason {}
+            let merged = IngestionFailureEvent_AwsKinesisFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.failure = .Some(.AwsKinesisFailure(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -1671,66 +1744,86 @@ pub fn IngestionFailureEvent_CloudStorageFailure.merge_reader(move msg: Ingestio
             1 if f.wire() is .LengthDelimited => out.bucket = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.object_name = r.string(data, f)?,
             3 if f.wire() is .Varint => out.object_generation = r.int64(data, f)?,
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.AvroFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_AvroFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.AvroFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_AvroFailureReason {}
-                        let merged = IngestionFailureEvent_AvroFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.AvroFailureReason(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.ApiViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ApiViolationReason {}
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                }
-            },
-            7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.SchemaViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_SchemaViolationReason {}
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                }
-            },
-            8 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.MessageTransformationFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                }
-            },
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            7 if f.wire() is .LengthDelimited => out.merge_f_7(mut r, data, f)?,
+            8 if f.wire() is .LengthDelimited => out.merge_f_8(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_CloudStorageFailure.merge_f_5(
+    mut out: IngestionFailureEvent_CloudStorageFailure, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.AvroFailureReason(base)) => {
+            let merged = IngestionFailureEvent_AvroFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.AvroFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_AvroFailureReason {}
+            let merged = IngestionFailureEvent_AvroFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.AvroFailureReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_CloudStorageFailure.merge_f_6(
+    mut out: IngestionFailureEvent_CloudStorageFailure, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.ApiViolationReason(base)) => {
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ApiViolationReason {}
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_CloudStorageFailure.merge_f_7(
+    mut out: IngestionFailureEvent_CloudStorageFailure, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.SchemaViolationReason(base)) => {
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_SchemaViolationReason {}
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_CloudStorageFailure.merge_f_8(
+    mut out: IngestionFailureEvent_CloudStorageFailure, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.MessageTransformationFailureReason(base)) => {
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -1807,52 +1900,67 @@ pub fn IngestionFailureEvent_AwsMskFailureReason.merge_reader(move msg: Ingestio
             2 if f.wire() is .LengthDelimited => out.kafka_topic = r.string(data, f)?,
             3 if f.wire() is .Varint => out.partition_id = r.int64(data, f)?,
             4 if f.wire() is .Varint => out.offset = r.int64(data, f)?,
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.ApiViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ApiViolationReason {}
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.SchemaViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_SchemaViolationReason {}
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                }
-            },
-            7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.MessageTransformationFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                }
-            },
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            7 if f.wire() is .LengthDelimited => out.merge_f_7(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsMskFailureReason.merge_f_5(
+    mut out: IngestionFailureEvent_AwsMskFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.ApiViolationReason(base)) => {
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ApiViolationReason {}
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsMskFailureReason.merge_f_6(
+    mut out: IngestionFailureEvent_AwsMskFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.SchemaViolationReason(base)) => {
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_SchemaViolationReason {}
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsMskFailureReason.merge_f_7(
+    mut out: IngestionFailureEvent_AwsMskFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.MessageTransformationFailureReason(base)) => {
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -1929,52 +2037,67 @@ pub fn IngestionFailureEvent_AzureEventHubsFailureReason.merge_reader(move msg: 
             2 if f.wire() is .LengthDelimited => out.event_hub = r.string(data, f)?,
             3 if f.wire() is .Varint => out.partition_id = r.int64(data, f)?,
             4 if f.wire() is .Varint => out.offset = r.int64(data, f)?,
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.ApiViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ApiViolationReason {}
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.SchemaViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_SchemaViolationReason {}
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                }
-            },
-            7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.MessageTransformationFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                }
-            },
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            7 if f.wire() is .LengthDelimited => out.merge_f_7(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AzureEventHubsFailureReason.merge_f_5(
+    mut out: IngestionFailureEvent_AzureEventHubsFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.ApiViolationReason(base)) => {
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ApiViolationReason {}
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AzureEventHubsFailureReason.merge_f_6(
+    mut out: IngestionFailureEvent_AzureEventHubsFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.SchemaViolationReason(base)) => {
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_SchemaViolationReason {}
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AzureEventHubsFailureReason.merge_f_7(
+    mut out: IngestionFailureEvent_AzureEventHubsFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.MessageTransformationFailureReason(base)) => {
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -2051,52 +2174,67 @@ pub fn IngestionFailureEvent_ConfluentCloudFailureReason.merge_reader(move msg: 
             2 if f.wire() is .LengthDelimited => out.kafka_topic = r.string(data, f)?,
             3 if f.wire() is .Varint => out.partition_id = r.int64(data, f)?,
             4 if f.wire() is .Varint => out.offset = r.int64(data, f)?,
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.ApiViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ApiViolationReason {}
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.SchemaViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_SchemaViolationReason {}
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                }
-            },
-            7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.MessageTransformationFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                }
-            },
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
+            7 if f.wire() is .LengthDelimited => out.merge_f_7(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_ConfluentCloudFailureReason.merge_f_5(
+    mut out: IngestionFailureEvent_ConfluentCloudFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.ApiViolationReason(base)) => {
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ApiViolationReason {}
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_ConfluentCloudFailureReason.merge_f_6(
+    mut out: IngestionFailureEvent_ConfluentCloudFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.SchemaViolationReason(base)) => {
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_SchemaViolationReason {}
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_ConfluentCloudFailureReason.merge_f_7(
+    mut out: IngestionFailureEvent_ConfluentCloudFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.MessageTransformationFailureReason(base)) => {
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -2169,52 +2307,67 @@ pub fn IngestionFailureEvent_AwsKinesisFailureReason.merge_reader(move msg: Inge
             1 if f.wire() is .LengthDelimited => out.stream_arn = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.partition_key = r.string(data, f)?,
             3 if f.wire() is .LengthDelimited => out.sequence_number = r.string(data, f)?,
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.SchemaViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_SchemaViolationReason {}
-                        let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.SchemaViolationReason(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.MessageTransformationFailureReason(base)) => {
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
-                        let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.MessageTransformationFailureReason(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.reason {
-                    .Some(.ApiViolationReason(base)) => {
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                    _ => {
-                        let fresh = IngestionFailureEvent_ApiViolationReason {}
-                        let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
-                        out.reason = .Some(.ApiViolationReason(merged))
-                    },
-                }
-            },
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsKinesisFailureReason.merge_f_4(
+    mut out: IngestionFailureEvent_AwsKinesisFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.SchemaViolationReason(base)) => {
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_SchemaViolationReason {}
+            let merged = IngestionFailureEvent_SchemaViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.SchemaViolationReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsKinesisFailureReason.merge_f_5(
+    mut out: IngestionFailureEvent_AwsKinesisFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.MessageTransformationFailureReason(base)) => {
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_MessageTransformationFailureReason {}
+            let merged = IngestionFailureEvent_MessageTransformationFailureReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.MessageTransformationFailureReason(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn IngestionFailureEvent_AwsKinesisFailureReason.merge_f_6(
+    mut out: IngestionFailureEvent_AwsKinesisFailureReason, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.reason.take() {
+        .Some(.ApiViolationReason(base)) => {
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move base, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+        _ => {
+            let fresh = IngestionFailureEvent_ApiViolationReason {}
+            let merged = IngestionFailureEvent_ApiViolationReason.merge_reader(move fresh, mut sub, data)?
+            out.reason = .Some(.ApiViolationReason(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -2605,51 +2758,14 @@ pub fn MessageTransform.Merger.merge_reader(
     while r.next(data)? is .Some(f) {
         match f.number() {
             2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.transform {
-                    .Some(.JavascriptUdf(base)) => {
-                        let merged = JavaScriptUDF.merge_reader(move base, mut sub, data)?
-                        out.transform = .Some(.JavascriptUdf(merged))
-                    },
-                    _ => {
-                        let fresh = JavaScriptUDF {}
-                        let merged = JavaScriptUDF.merge_reader(move fresh, mut sub, data)?
-                        out.transform = .Some(.JavascriptUdf(merged))
-                    },
-                }
+                out.merge_f_2(mut r, data, f)?
                 merger.s_6 = std.buf.new()
             },
             7 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.transform {
-                    .Some(.Compression(base)) => {
-                        let merged = Compression.merge_reader(move base, mut sub, data)?
-                        out.transform = .Some(.Compression(merged))
-                    },
-                    _ => {
-                        let fresh = Compression {}
-                        let merged = Compression.merge_reader(move fresh, mut sub, data)?
-                        out.transform = .Some(.Compression(merged))
-                    },
-                }
+                out.merge_f_7(mut r, data, f)?
                 merger.s_6 = std.buf.new()
             },
-            6 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let _c = if merger.s_6.len() != 0 {
-                    merger.s_6.pop()
-                } else {
-                    let _m = if out.transform.take() is .Some(.AiInference(_p)) {
-                        _p
-                    } else { AIInference {} }
-                    AIInference.Merger.new(move _m)
-                }
-                let _m = AIInference.Merger.merge_reader(
-                    move _c, mut sub, data,
-                )?
-                merger.s_6.reserve(1)
-                merger.s_6.push(move _m)
-            },
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut merger.s_6, mut r, data, f)?,
             3 if f.wire() is .Varint => out.enabled = r.bool(data, f)?,
             4 if f.wire() is .Varint => out.disabled = r.bool(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
@@ -2657,6 +2773,63 @@ pub fn MessageTransform.Merger.merge_reader(
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn MessageTransform.merge_f_2(
+    mut out: MessageTransform, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.transform.take() {
+        .Some(.JavascriptUdf(base)) => {
+            let merged = JavaScriptUDF.merge_reader(move base, mut sub, data)?
+            out.transform = .Some(.JavascriptUdf(merged))
+        },
+        _ => {
+            let fresh = JavaScriptUDF {}
+            let merged = JavaScriptUDF.merge_reader(move fresh, mut sub, data)?
+            out.transform = .Some(.JavascriptUdf(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn MessageTransform.merge_f_7(
+    mut out: MessageTransform, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.transform.take() {
+        .Some(.Compression(base)) => {
+            let merged = Compression.merge_reader(move base, mut sub, data)?
+            out.transform = .Some(.Compression(merged))
+        },
+        _ => {
+            let fresh = Compression {}
+            let merged = Compression.merge_reader(move fresh, mut sub, data)?
+            out.transform = .Some(.Compression(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn MessageTransform.merge_f_6(
+    mut out: MessageTransform, mut _slot: buf<AIInference.Merger>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let _c = if _slot.len() != 0 {
+        _slot.pop()
+    } else {
+        let _m = if out.transform.take() is .Some(.AiInference(_p)) {
+            _p
+        } else { AIInference {} }
+        AIInference.Merger.new(move _m)
+    }
+    let _m = AIInference.Merger.merge_reader(
+        move _c, mut sub, data,
+    )?
+    _slot.reserve(1)
+    _slot.push(move _m)
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -2865,128 +3038,163 @@ pub fn Topic.Merger.merge_reader(
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
-            2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = Topic_LabelsEntry {}
-                let incoming = Topic_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Topic_LabelsEntry(
-                    out.labels, mut merger.m_2, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let Topic_LabelsEntry { key: _, value, unknown } = move incoming
-                        out.labels[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.labels[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.labels.push(incoming),
-                }
-            },
-            3 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.message_storage_policy {
-                        .Some(base) => {
-                            let merged = MessageStoragePolicy.merge_reader(move base, mut sub, data)?
-                            out.message_storage_policy = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = MessageStoragePolicy {}
-                            let merged = MessageStoragePolicy.merge_reader(move fresh, mut sub, data)?
-                            out.message_storage_policy = .Some(merged)
-                        },
-                    }
-                },
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut merger.m_2, mut r, data, f)?,
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
             5 if f.wire() is .LengthDelimited => out.kms_key_name = r.string(data, f)?,
-            6 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.schema_settings {
-                        .Some(base) => {
-                            let merged = SchemaSettings.merge_reader(move base, mut sub, data)?
-                            out.schema_settings = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = SchemaSettings {}
-                            let merged = SchemaSettings.merge_reader(move fresh, mut sub, data)?
-                            out.schema_settings = .Some(merged)
-                        },
-                    }
-                },
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
             7 if f.wire() is .Varint => out.satisfies_pzs = r.bool(data, f)?,
-            8 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.message_retention_duration {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.message_retention_duration = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.message_retention_duration = .Some(merged)
-                        },
-                    }
-                },
+            8 if f.wire() is .LengthDelimited => out.merge_f_8(mut r, data, f)?,
             9 if f.wire() is .Varint => out.state = Topic_State.from_i32(r.enum_i32(data, f)?),
-            10 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.ingestion_data_source_settings {
-                        .Some(base) => {
-                            let merged = IngestionDataSourceSettings.merge_reader(move base, mut sub, data)?
-                            out.ingestion_data_source_settings = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = IngestionDataSourceSettings {}
-                            let merged = IngestionDataSourceSettings.merge_reader(move fresh, mut sub, data)?
-                            out.ingestion_data_source_settings = .Some(merged)
-                        },
-                    }
-                },
-            13 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let fresh = MessageTransform {}
-                let item = MessageTransform.merge_reader(move fresh, mut sub, data)?
-                out.message_transforms.push(item)
-            },
-            14 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = Topic_TagsEntry {}
-                let incoming = Topic_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Topic_TagsEntry(
-                    out.tags, mut merger.m_14, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let Topic_TagsEntry { key: _, value, unknown } = move incoming
-                        out.tags[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.tags[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.tags.push(incoming),
-                }
-            },
+            10 if f.wire() is .LengthDelimited => out.merge_f_10(mut r, data, f)?,
+            13 if f.wire() is .LengthDelimited => out.merge_f_13(mut r, data, f)?,
+            14 if f.wire() is .LengthDelimited => out.merge_f_14(mut merger.m_14, mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn Topic.merge_f_2(
+    mut out: Topic,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = Topic_LabelsEntry {}
+    let incoming = Topic_LabelsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_Topic_LabelsEntry(
+        out.labels, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let Topic_LabelsEntry { key: _, value, unknown } = move incoming
+            out.labels[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.labels[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.labels.push(incoming),
+    }
+}
+
+@inline(never)
+priv fn Topic.merge_f_3(
+    mut out: Topic, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.message_storage_policy.take() {
+        .Some(base) => {
+            let merged = MessageStoragePolicy.merge_reader(move base, mut sub, data)?
+            out.message_storage_policy = .Some(merged)
+        },
+        .None => {
+            let fresh = MessageStoragePolicy {}
+            let merged = MessageStoragePolicy.merge_reader(move fresh, mut sub, data)?
+            out.message_storage_policy = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Topic.merge_f_6(
+    mut out: Topic, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.schema_settings.take() {
+        .Some(base) => {
+            let merged = SchemaSettings.merge_reader(move base, mut sub, data)?
+            out.schema_settings = .Some(merged)
+        },
+        .None => {
+            let fresh = SchemaSettings {}
+            let merged = SchemaSettings.merge_reader(move fresh, mut sub, data)?
+            out.schema_settings = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Topic.merge_f_8(
+    mut out: Topic, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.message_retention_duration.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.message_retention_duration = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.message_retention_duration = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Topic.merge_f_10(
+    mut out: Topic, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.ingestion_data_source_settings.take() {
+        .Some(base) => {
+            let merged = IngestionDataSourceSettings.merge_reader(move base, mut sub, data)?
+            out.ingestion_data_source_settings = .Some(merged)
+        },
+        .None => {
+            let fresh = IngestionDataSourceSettings {}
+            let merged = IngestionDataSourceSettings.merge_reader(move fresh, mut sub, data)?
+            out.ingestion_data_source_settings = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Topic.merge_f_13(
+    mut out: Topic, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let fresh = MessageTransform {}
+    let item = MessageTransform.merge_reader(move fresh, mut sub, data)?
+    out.message_transforms.push(item)
+}
+
+@inline(never)
+priv fn Topic.merge_f_14(
+    mut out: Topic,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = Topic_TagsEntry {}
+    let incoming = Topic_TagsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_Topic_TagsEntry(
+        out.tags, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let Topic_TagsEntry { key: _, value, unknown } = move incoming
+            out.tags[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.tags[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.tags.push(incoming),
+    }
 }
 
 priv fn find_index_Topic_LabelsEntry(
@@ -3185,52 +3393,63 @@ pub fn PubsubMessage.Merger.merge_reader(
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.data = r.bytes(data, f)?,
-            2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = PubsubMessage_AttributesEntry {}
-                let incoming = PubsubMessage_AttributesEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_PubsubMessage_AttributesEntry(
-                    out.attributes, mut merger.m_2, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let PubsubMessage_AttributesEntry { key: _, value, unknown } = move incoming
-                        out.attributes[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.attributes[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.attributes[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.attributes.push(incoming),
-                }
-            },
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut merger.m_2, mut r, data, f)?,
             3 if f.wire() is .LengthDelimited => out.message_id = r.string(data, f)?,
-            4 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.publish_time {
-                        .Some(base) => {
-                            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
-                            out.publish_time = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Timestamp {}
-                            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
-                            out.publish_time = .Some(merged)
-                        },
-                    }
-                },
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
             5 if f.wire() is .LengthDelimited => out.ordering_key = r.string(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn PubsubMessage.merge_f_2(
+    mut out: PubsubMessage,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = PubsubMessage_AttributesEntry {}
+    let incoming = PubsubMessage_AttributesEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_PubsubMessage_AttributesEntry(
+        out.attributes, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let PubsubMessage_AttributesEntry { key: _, value, unknown } = move incoming
+            out.attributes[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.attributes[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.attributes[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.attributes.push(incoming),
+    }
+}
+
+@inline(never)
+priv fn PubsubMessage.merge_f_4(
+    mut out: PubsubMessage, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.publish_time.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
+            out.publish_time = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Timestamp {}
+            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
+            out.publish_time = .Some(merged)
+        },
+    }
 }
 
 priv fn find_index_PubsubMessage_AttributesEntry(
@@ -3376,42 +3595,52 @@ pub fn UpdateTopicRequest.Merger.merge_reader(
     let out: UpdateTopicRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let _c = if merger.s_1.len() != 0 {
-                    merger.s_1.pop()
-                } else {
-                    let _m = if out.topic.take() is .Some(_p) {
-                        _p
-                    } else { Topic {} }
-                    Topic.Merger.new(move _m)
-                }
-                let _m = Topic.Merger.merge_reader(
-                    move _c, mut sub, data,
-                )?
-                merger.s_1.reserve(1)
-                merger.s_1.push(move _m)
-            },
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.update_mask {
-                        .Some(base) => {
-                            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.FieldMask {}
-                            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut merger.s_1, mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn UpdateTopicRequest.merge_f_1(
+    mut out: UpdateTopicRequest, mut _slot: buf<Topic.Merger>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let _c = if _slot.len() != 0 {
+        _slot.pop()
+    } else {
+        let _m = if out.topic.take() is .Some(_p) {
+            _p
+        } else { Topic {} }
+        Topic.Merger.new(move _m)
+    }
+    let _m = Topic.Merger.merge_reader(
+        move _c, mut sub, data,
+    )?
+    _slot.reserve(1)
+    _slot.push(move _m)
+}
+
+@inline(never)
+priv fn UpdateTopicRequest.merge_f_2(
+    mut out: UpdateTopicRequest, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.update_mask.take() {
+        .Some(base) => {
+            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.FieldMask {}
+            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -4148,223 +4377,284 @@ pub fn Subscription.Merger.merge_reader(
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.topic = r.string(data, f)?,
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let _c = if merger.s_4.len() != 0 {
-                    merger.s_4.pop()
-                } else {
-                    let _m = if out.push_config.take() is .Some(_p) {
-                        _p
-                    } else { PushConfig {} }
-                    PushConfig.Merger.new(move _m)
-                }
-                let _m = PushConfig.Merger.merge_reader(
-                    move _c, mut sub, data,
-                )?
-                merger.s_4.reserve(1)
-                merger.s_4.push(move _m)
-            },
-            18 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.bigquery_config {
-                        .Some(base) => {
-                            let merged = BigQueryConfig.merge_reader(move base, mut sub, data)?
-                            out.bigquery_config = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = BigQueryConfig {}
-                            let merged = BigQueryConfig.merge_reader(move fresh, mut sub, data)?
-                            out.bigquery_config = .Some(merged)
-                        },
-                    }
-                },
-            22 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.cloud_storage_config {
-                        .Some(base) => {
-                            let merged = CloudStorageConfig.merge_reader(move base, mut sub, data)?
-                            out.cloud_storage_config = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = CloudStorageConfig {}
-                            let merged = CloudStorageConfig.merge_reader(move fresh, mut sub, data)?
-                            out.cloud_storage_config = .Some(merged)
-                        },
-                    }
-                },
-            27 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.bigtable_config {
-                        .Some(base) => {
-                            let merged = BigtableConfig.merge_reader(move base, mut sub, data)?
-                            out.bigtable_config = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = BigtableConfig {}
-                            let merged = BigtableConfig.merge_reader(move fresh, mut sub, data)?
-                            out.bigtable_config = .Some(merged)
-                        },
-                    }
-                },
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut merger.s_4, mut r, data, f)?,
+            18 if f.wire() is .LengthDelimited => out.merge_f_18(mut r, data, f)?,
+            22 if f.wire() is .LengthDelimited => out.merge_f_22(mut r, data, f)?,
+            27 if f.wire() is .LengthDelimited => out.merge_f_27(mut r, data, f)?,
             5 if f.wire() is .Varint => out.ack_deadline_seconds = r.int32(data, f)?,
             7 if f.wire() is .Varint => out.retain_acked_messages = r.bool(data, f)?,
-            8 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.message_retention_duration {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.message_retention_duration = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.message_retention_duration = .Some(merged)
-                        },
-                    }
-                },
-            9 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = Subscription_LabelsEntry {}
-                let incoming = Subscription_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Subscription_LabelsEntry(
-                    out.labels, mut merger.m_9, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let Subscription_LabelsEntry { key: _, value, unknown } = move incoming
-                        out.labels[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.labels[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.labels.push(incoming),
-                }
-            },
+            8 if f.wire() is .LengthDelimited => out.merge_f_8(mut r, data, f)?,
+            9 if f.wire() is .LengthDelimited => out.merge_f_9(mut merger.m_9, mut r, data, f)?,
             10 if f.wire() is .Varint => out.enable_message_ordering = r.bool(data, f)?,
-            11 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.expiration_policy {
-                        .Some(base) => {
-                            let merged = ExpirationPolicy.merge_reader(move base, mut sub, data)?
-                            out.expiration_policy = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = ExpirationPolicy {}
-                            let merged = ExpirationPolicy.merge_reader(move fresh, mut sub, data)?
-                            out.expiration_policy = .Some(merged)
-                        },
-                    }
-                },
+            11 if f.wire() is .LengthDelimited => out.merge_f_11(mut r, data, f)?,
             12 if f.wire() is .LengthDelimited => out.filter = r.string(data, f)?,
-            13 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.dead_letter_policy {
-                        .Some(base) => {
-                            let merged = DeadLetterPolicy.merge_reader(move base, mut sub, data)?
-                            out.dead_letter_policy = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = DeadLetterPolicy {}
-                            let merged = DeadLetterPolicy.merge_reader(move fresh, mut sub, data)?
-                            out.dead_letter_policy = .Some(merged)
-                        },
-                    }
-                },
-            14 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.retry_policy {
-                        .Some(base) => {
-                            let merged = RetryPolicy.merge_reader(move base, mut sub, data)?
-                            out.retry_policy = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = RetryPolicy {}
-                            let merged = RetryPolicy.merge_reader(move fresh, mut sub, data)?
-                            out.retry_policy = .Some(merged)
-                        },
-                    }
-                },
+            13 if f.wire() is .LengthDelimited => out.merge_f_13(mut r, data, f)?,
+            14 if f.wire() is .LengthDelimited => out.merge_f_14(mut r, data, f)?,
             15 if f.wire() is .Varint => out.detached = r.bool(data, f)?,
             16 if f.wire() is .Varint => out.enable_exactly_once_delivery = r.bool(data, f)?,
-            17 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.topic_message_retention_duration {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.topic_message_retention_duration = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.topic_message_retention_duration = .Some(merged)
-                        },
-                    }
-                },
+            17 if f.wire() is .LengthDelimited => out.merge_f_17(mut r, data, f)?,
             19 if f.wire() is .Varint => out.state = Subscription_State.from_i32(r.enum_i32(data, f)?),
-            23 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.analytics_hub_subscription_info {
-                        .Some(base) => {
-                            let merged = Subscription_AnalyticsHubSubscriptionInfo.merge_reader(move base, mut sub, data)?
-                            out.analytics_hub_subscription_info = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = Subscription_AnalyticsHubSubscriptionInfo {}
-                            let merged = Subscription_AnalyticsHubSubscriptionInfo.merge_reader(move fresh, mut sub, data)?
-                            out.analytics_hub_subscription_info = .Some(merged)
-                        },
-                    }
-                },
-            25 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let fresh = MessageTransform {}
-                let item = MessageTransform.merge_reader(move fresh, mut sub, data)?
-                out.message_transforms.push(item)
-            },
-            26 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = Subscription_TagsEntry {}
-                let incoming = Subscription_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Subscription_TagsEntry(
-                    out.tags, mut merger.m_26, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let Subscription_TagsEntry { key: _, value, unknown } = move incoming
-                        out.tags[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.tags[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.tags.push(incoming),
-                }
-            },
+            23 if f.wire() is .LengthDelimited => out.merge_f_23(mut r, data, f)?,
+            25 if f.wire() is .LengthDelimited => out.merge_f_25(mut r, data, f)?,
+            26 if f.wire() is .LengthDelimited => out.merge_f_26(mut merger.m_26, mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn Subscription.merge_f_4(
+    mut out: Subscription, mut _slot: buf<PushConfig.Merger>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let _c = if _slot.len() != 0 {
+        _slot.pop()
+    } else {
+        let _m = if out.push_config.take() is .Some(_p) {
+            _p
+        } else { PushConfig {} }
+        PushConfig.Merger.new(move _m)
+    }
+    let _m = PushConfig.Merger.merge_reader(
+        move _c, mut sub, data,
+    )?
+    _slot.reserve(1)
+    _slot.push(move _m)
+}
+
+@inline(never)
+priv fn Subscription.merge_f_18(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.bigquery_config.take() {
+        .Some(base) => {
+            let merged = BigQueryConfig.merge_reader(move base, mut sub, data)?
+            out.bigquery_config = .Some(merged)
+        },
+        .None => {
+            let fresh = BigQueryConfig {}
+            let merged = BigQueryConfig.merge_reader(move fresh, mut sub, data)?
+            out.bigquery_config = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_22(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.cloud_storage_config.take() {
+        .Some(base) => {
+            let merged = CloudStorageConfig.merge_reader(move base, mut sub, data)?
+            out.cloud_storage_config = .Some(merged)
+        },
+        .None => {
+            let fresh = CloudStorageConfig {}
+            let merged = CloudStorageConfig.merge_reader(move fresh, mut sub, data)?
+            out.cloud_storage_config = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_27(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.bigtable_config.take() {
+        .Some(base) => {
+            let merged = BigtableConfig.merge_reader(move base, mut sub, data)?
+            out.bigtable_config = .Some(merged)
+        },
+        .None => {
+            let fresh = BigtableConfig {}
+            let merged = BigtableConfig.merge_reader(move fresh, mut sub, data)?
+            out.bigtable_config = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_8(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.message_retention_duration.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.message_retention_duration = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.message_retention_duration = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_9(
+    mut out: Subscription,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = Subscription_LabelsEntry {}
+    let incoming = Subscription_LabelsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_Subscription_LabelsEntry(
+        out.labels, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let Subscription_LabelsEntry { key: _, value, unknown } = move incoming
+            out.labels[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.labels[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.labels.push(incoming),
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_11(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.expiration_policy.take() {
+        .Some(base) => {
+            let merged = ExpirationPolicy.merge_reader(move base, mut sub, data)?
+            out.expiration_policy = .Some(merged)
+        },
+        .None => {
+            let fresh = ExpirationPolicy {}
+            let merged = ExpirationPolicy.merge_reader(move fresh, mut sub, data)?
+            out.expiration_policy = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_13(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.dead_letter_policy.take() {
+        .Some(base) => {
+            let merged = DeadLetterPolicy.merge_reader(move base, mut sub, data)?
+            out.dead_letter_policy = .Some(merged)
+        },
+        .None => {
+            let fresh = DeadLetterPolicy {}
+            let merged = DeadLetterPolicy.merge_reader(move fresh, mut sub, data)?
+            out.dead_letter_policy = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_14(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.retry_policy.take() {
+        .Some(base) => {
+            let merged = RetryPolicy.merge_reader(move base, mut sub, data)?
+            out.retry_policy = .Some(merged)
+        },
+        .None => {
+            let fresh = RetryPolicy {}
+            let merged = RetryPolicy.merge_reader(move fresh, mut sub, data)?
+            out.retry_policy = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_17(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.topic_message_retention_duration.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.topic_message_retention_duration = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.topic_message_retention_duration = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_23(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.analytics_hub_subscription_info.take() {
+        .Some(base) => {
+            let merged = Subscription_AnalyticsHubSubscriptionInfo.merge_reader(move base, mut sub, data)?
+            out.analytics_hub_subscription_info = .Some(merged)
+        },
+        .None => {
+            let fresh = Subscription_AnalyticsHubSubscriptionInfo {}
+            let merged = Subscription_AnalyticsHubSubscriptionInfo.merge_reader(move fresh, mut sub, data)?
+            out.analytics_hub_subscription_info = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Subscription.merge_f_25(
+    mut out: Subscription, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let fresh = MessageTransform {}
+    let item = MessageTransform.merge_reader(move fresh, mut sub, data)?
+    out.message_transforms.push(item)
+}
+
+@inline(never)
+priv fn Subscription.merge_f_26(
+    mut out: Subscription,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = Subscription_TagsEntry {}
+    let incoming = Subscription_TagsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_Subscription_TagsEntry(
+        out.tags, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let Subscription_TagsEntry { key: _, value, unknown } = move incoming
+            out.tags[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.tags[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.tags.push(incoming),
+    }
 }
 
 priv fn find_index_Subscription_LabelsEntry(
@@ -4513,40 +4803,48 @@ pub fn RetryPolicy.merge_reader(move msg: RetryPolicy, mut r: proto.Reader, data
     let out: RetryPolicy = msg
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.minimum_backoff {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.minimum_backoff = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.minimum_backoff = .Some(merged)
-                        },
-                    }
-                },
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.maximum_backoff {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.maximum_backoff = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.maximum_backoff = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn RetryPolicy.merge_f_1(
+    mut out: RetryPolicy, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.minimum_backoff.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.minimum_backoff = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.minimum_backoff = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn RetryPolicy.merge_f_2(
+    mut out: RetryPolicy, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.maximum_backoff.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.maximum_backoff = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.maximum_backoff = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -4806,77 +5104,99 @@ pub fn PushConfig.Merger.merge_reader(
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.push_endpoint = r.string(data, f)?,
-            2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = PushConfig_AttributesEntry {}
-                let incoming = PushConfig_AttributesEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_PushConfig_AttributesEntry(
-                    out.attributes, mut merger.m_2, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let PushConfig_AttributesEntry { key: _, value, unknown } = move incoming
-                        out.attributes[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.attributes[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.attributes[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.attributes.push(incoming),
-                }
-            },
-            3 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.authentication_method {
-                    .Some(.OidcToken(base)) => {
-                        let merged = PushConfig_OidcToken.merge_reader(move base, mut sub, data)?
-                        out.authentication_method = .Some(.OidcToken(merged))
-                    },
-                    _ => {
-                        let fresh = PushConfig_OidcToken {}
-                        let merged = PushConfig_OidcToken.merge_reader(move fresh, mut sub, data)?
-                        out.authentication_method = .Some(.OidcToken(merged))
-                    },
-                }
-            },
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.wrapper {
-                    .Some(.PubsubWrapper(base)) => {
-                        let merged = PushConfig_PubsubWrapper.merge_reader(move base, mut sub, data)?
-                        out.wrapper = .Some(.PubsubWrapper(merged))
-                    },
-                    _ => {
-                        let fresh = PushConfig_PubsubWrapper {}
-                        let merged = PushConfig_PubsubWrapper.merge_reader(move fresh, mut sub, data)?
-                        out.wrapper = .Some(.PubsubWrapper(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.wrapper {
-                    .Some(.NoWrapper(base)) => {
-                        let merged = PushConfig_NoWrapper.merge_reader(move base, mut sub, data)?
-                        out.wrapper = .Some(.NoWrapper(merged))
-                    },
-                    _ => {
-                        let fresh = PushConfig_NoWrapper {}
-                        let merged = PushConfig_NoWrapper.merge_reader(move fresh, mut sub, data)?
-                        out.wrapper = .Some(.NoWrapper(merged))
-                    },
-                }
-            },
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut merger.m_2, mut r, data, f)?,
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn PushConfig.merge_f_2(
+    mut out: PushConfig,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = PushConfig_AttributesEntry {}
+    let incoming = PushConfig_AttributesEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_PushConfig_AttributesEntry(
+        out.attributes, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let PushConfig_AttributesEntry { key: _, value, unknown } = move incoming
+            out.attributes[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.attributes[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.attributes[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.attributes.push(incoming),
+    }
+}
+
+@inline(never)
+priv fn PushConfig.merge_f_3(
+    mut out: PushConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.authentication_method.take() {
+        .Some(.OidcToken(base)) => {
+            let merged = PushConfig_OidcToken.merge_reader(move base, mut sub, data)?
+            out.authentication_method = .Some(.OidcToken(merged))
+        },
+        _ => {
+            let fresh = PushConfig_OidcToken {}
+            let merged = PushConfig_OidcToken.merge_reader(move fresh, mut sub, data)?
+            out.authentication_method = .Some(.OidcToken(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn PushConfig.merge_f_4(
+    mut out: PushConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.wrapper.take() {
+        .Some(.PubsubWrapper(base)) => {
+            let merged = PushConfig_PubsubWrapper.merge_reader(move base, mut sub, data)?
+            out.wrapper = .Some(.PubsubWrapper(merged))
+        },
+        _ => {
+            let fresh = PushConfig_PubsubWrapper {}
+            let merged = PushConfig_PubsubWrapper.merge_reader(move fresh, mut sub, data)?
+            out.wrapper = .Some(.PubsubWrapper(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn PushConfig.merge_f_5(
+    mut out: PushConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.wrapper.take() {
+        .Some(.NoWrapper(base)) => {
+            let merged = PushConfig_NoWrapper.merge_reader(move base, mut sub, data)?
+            out.wrapper = .Some(.NoWrapper(merged))
+        },
+        _ => {
+            let fresh = PushConfig_NoWrapper {}
+            let merged = PushConfig_NoWrapper.merge_reader(move fresh, mut sub, data)?
+            out.wrapper = .Some(.NoWrapper(merged))
+        },
+    }
 }
 
 priv fn find_index_PushConfig_AttributesEntry(
@@ -5234,38 +5554,48 @@ pub fn BigtableConfig_ColumnFamilyMapping.merge_reader(move msg: BigtableConfig_
     let out: BigtableConfig_ColumnFamilyMapping = msg
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.key_definition {
-                    .Some(.RowKeySchema(base)) => {
-                        let merged = BigtableConfig_ColumnFamilyMapping_RowKeySchema.merge_reader(move base, mut sub, data)?
-                        out.key_definition = .Some(.RowKeySchema(merged))
-                    },
-                    _ => {
-                        let fresh = BigtableConfig_ColumnFamilyMapping_RowKeySchema {}
-                        let merged = BigtableConfig_ColumnFamilyMapping_RowKeySchema.merge_reader(move fresh, mut sub, data)?
-                        out.key_definition = .Some(.RowKeySchema(merged))
-                    },
-                }
-            },
-            2 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.key_definition {
-                    .Some(.DelimitedKey(base)) => {
-                        let merged = BigtableConfig_ColumnFamilyMapping_DelimitedKey.merge_reader(move base, mut sub, data)?
-                        out.key_definition = .Some(.DelimitedKey(merged))
-                    },
-                    _ => {
-                        let fresh = BigtableConfig_ColumnFamilyMapping_DelimitedKey {}
-                        let merged = BigtableConfig_ColumnFamilyMapping_DelimitedKey.merge_reader(move fresh, mut sub, data)?
-                        out.key_definition = .Some(.DelimitedKey(merged))
-                    },
-                }
-            },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn BigtableConfig_ColumnFamilyMapping.merge_f_1(
+    mut out: BigtableConfig_ColumnFamilyMapping, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.key_definition.take() {
+        .Some(.RowKeySchema(base)) => {
+            let merged = BigtableConfig_ColumnFamilyMapping_RowKeySchema.merge_reader(move base, mut sub, data)?
+            out.key_definition = .Some(.RowKeySchema(merged))
+        },
+        _ => {
+            let fresh = BigtableConfig_ColumnFamilyMapping_RowKeySchema {}
+            let merged = BigtableConfig_ColumnFamilyMapping_RowKeySchema.merge_reader(move fresh, mut sub, data)?
+            out.key_definition = .Some(.RowKeySchema(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn BigtableConfig_ColumnFamilyMapping.merge_f_2(
+    mut out: BigtableConfig_ColumnFamilyMapping, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.key_definition.take() {
+        .Some(.DelimitedKey(base)) => {
+            let merged = BigtableConfig_ColumnFamilyMapping_DelimitedKey.merge_reader(move base, mut sub, data)?
+            out.key_definition = .Some(.DelimitedKey(merged))
+        },
+        _ => {
+            let fresh = BigtableConfig_ColumnFamilyMapping_DelimitedKey {}
+            let merged = BigtableConfig_ColumnFamilyMapping_DelimitedKey.merge_reader(move fresh, mut sub, data)?
+            out.key_definition = .Some(.DelimitedKey(merged))
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -5431,49 +5761,9 @@ pub fn CloudStorageConfig.merge_reader(move msg: CloudStorageConfig, mut r: prot
             2 if f.wire() is .LengthDelimited => out.filename_prefix = r.string(data, f)?,
             3 if f.wire() is .LengthDelimited => out.filename_suffix = r.string(data, f)?,
             10 if f.wire() is .LengthDelimited => out.filename_datetime_format = r.string(data, f)?,
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.output_format {
-                    .Some(.TextConfig(base)) => {
-                        let merged = CloudStorageConfig_TextConfig.merge_reader(move base, mut sub, data)?
-                        out.output_format = .Some(.TextConfig(merged))
-                    },
-                    _ => {
-                        let fresh = CloudStorageConfig_TextConfig {}
-                        let merged = CloudStorageConfig_TextConfig.merge_reader(move fresh, mut sub, data)?
-                        out.output_format = .Some(.TextConfig(merged))
-                    },
-                }
-            },
-            5 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                match out.output_format {
-                    .Some(.AvroConfig(base)) => {
-                        let merged = CloudStorageConfig_AvroConfig.merge_reader(move base, mut sub, data)?
-                        out.output_format = .Some(.AvroConfig(merged))
-                    },
-                    _ => {
-                        let fresh = CloudStorageConfig_AvroConfig {}
-                        let merged = CloudStorageConfig_AvroConfig.merge_reader(move fresh, mut sub, data)?
-                        out.output_format = .Some(.AvroConfig(merged))
-                    },
-                }
-            },
-            6 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.max_duration {
-                        .Some(base) => {
-                            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
-                            out.max_duration = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Duration {}
-                            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
-                            out.max_duration = .Some(merged)
-                        },
-                    }
-                },
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            6 if f.wire() is .LengthDelimited => out.merge_f_6(mut r, data, f)?,
             7 if f.wire() is .Varint => out.max_bytes = r.int64(data, f)?,
             8 if f.wire() is .Varint => out.max_messages = r.int64(data, f)?,
             9 if f.wire() is .Varint => out.state = CloudStorageConfig_State.from_i32(r.enum_i32(data, f)?),
@@ -5482,6 +5772,60 @@ pub fn CloudStorageConfig.merge_reader(move msg: CloudStorageConfig, mut r: prot
         }
     }
     out
+}
+
+@inline(never)
+priv fn CloudStorageConfig.merge_f_4(
+    mut out: CloudStorageConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.output_format.take() {
+        .Some(.TextConfig(base)) => {
+            let merged = CloudStorageConfig_TextConfig.merge_reader(move base, mut sub, data)?
+            out.output_format = .Some(.TextConfig(merged))
+        },
+        _ => {
+            let fresh = CloudStorageConfig_TextConfig {}
+            let merged = CloudStorageConfig_TextConfig.merge_reader(move fresh, mut sub, data)?
+            out.output_format = .Some(.TextConfig(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn CloudStorageConfig.merge_f_5(
+    mut out: CloudStorageConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.output_format.take() {
+        .Some(.AvroConfig(base)) => {
+            let merged = CloudStorageConfig_AvroConfig.merge_reader(move base, mut sub, data)?
+            out.output_format = .Some(.AvroConfig(merged))
+        },
+        _ => {
+            let fresh = CloudStorageConfig_AvroConfig {}
+            let merged = CloudStorageConfig_AvroConfig.merge_reader(move fresh, mut sub, data)?
+            out.output_format = .Some(.AvroConfig(merged))
+        },
+    }
+}
+
+@inline(never)
+priv fn CloudStorageConfig.merge_f_6(
+    mut out: CloudStorageConfig, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.max_duration.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Duration.merge_reader(move base, mut sub, data)?
+            out.max_duration = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Duration {}
+            let merged = google.protobuf.Duration.merge_reader(move fresh, mut sub, data)?
+            out.max_duration = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -5772,42 +6116,52 @@ pub fn UpdateSubscriptionRequest.Merger.merge_reader(
     let out: UpdateSubscriptionRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let _c = if merger.s_1.len() != 0 {
-                    merger.s_1.pop()
-                } else {
-                    let _m = if out.subscription.take() is .Some(_p) {
-                        _p
-                    } else { Subscription {} }
-                    Subscription.Merger.new(move _m)
-                }
-                let _m = Subscription.Merger.merge_reader(
-                    move _c, mut sub, data,
-                )?
-                merger.s_1.reserve(1)
-                merger.s_1.push(move _m)
-            },
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.update_mask {
-                        .Some(base) => {
-                            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.FieldMask {}
-                            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut merger.s_1, mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn UpdateSubscriptionRequest.merge_f_1(
+    mut out: UpdateSubscriptionRequest, mut _slot: buf<Subscription.Merger>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let _c = if _slot.len() != 0 {
+        _slot.pop()
+    } else {
+        let _m = if out.subscription.take() is .Some(_p) {
+            _p
+        } else { Subscription {} }
+        Subscription.Merger.new(move _m)
+    }
+    let _m = Subscription.Merger.merge_reader(
+        move _c, mut sub, data,
+    )?
+    _slot.reserve(1)
+    _slot.push(move _m)
+}
+
+@inline(never)
+priv fn UpdateSubscriptionRequest.merge_f_2(
+    mut out: UpdateSubscriptionRequest, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.update_mask.take() {
+        .Some(base) => {
+            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.FieldMask {}
+            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -6344,61 +6698,78 @@ pub fn StreamingPullResponse.merge_reader(move msg: StreamingPullResponse, mut r
     let out: StreamingPullResponse = msg
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let fresh = ReceivedMessage {}
-                let item = ReceivedMessage.merge_reader(move fresh, mut sub, data)?
-                out.received_messages.push(item)
-            },
-            5 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.acknowledge_confirmation {
-                        .Some(base) => {
-                            let merged = StreamingPullResponse_AcknowledgeConfirmation.merge_reader(move base, mut sub, data)?
-                            out.acknowledge_confirmation = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = StreamingPullResponse_AcknowledgeConfirmation {}
-                            let merged = StreamingPullResponse_AcknowledgeConfirmation.merge_reader(move fresh, mut sub, data)?
-                            out.acknowledge_confirmation = .Some(merged)
-                        },
-                    }
-                },
-            3 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.modify_ack_deadline_confirmation {
-                        .Some(base) => {
-                            let merged = StreamingPullResponse_ModifyAckDeadlineConfirmation.merge_reader(move base, mut sub, data)?
-                            out.modify_ack_deadline_confirmation = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = StreamingPullResponse_ModifyAckDeadlineConfirmation {}
-                            let merged = StreamingPullResponse_ModifyAckDeadlineConfirmation.merge_reader(move fresh, mut sub, data)?
-                            out.modify_ack_deadline_confirmation = .Some(merged)
-                        },
-                    }
-                },
-            4 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.subscription_properties {
-                        .Some(base) => {
-                            let merged = StreamingPullResponse_SubscriptionProperties.merge_reader(move base, mut sub, data)?
-                            out.subscription_properties = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = StreamingPullResponse_SubscriptionProperties {}
-                            let merged = StreamingPullResponse_SubscriptionProperties.merge_reader(move fresh, mut sub, data)?
-                            out.subscription_properties = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut r, data, f)?,
+            5 if f.wire() is .LengthDelimited => out.merge_f_5(mut r, data, f)?,
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     out
+}
+
+@inline(never)
+priv fn StreamingPullResponse.merge_f_1(
+    mut out: StreamingPullResponse, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let fresh = ReceivedMessage {}
+    let item = ReceivedMessage.merge_reader(move fresh, mut sub, data)?
+    out.received_messages.push(item)
+}
+
+@inline(never)
+priv fn StreamingPullResponse.merge_f_5(
+    mut out: StreamingPullResponse, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.acknowledge_confirmation.take() {
+        .Some(base) => {
+            let merged = StreamingPullResponse_AcknowledgeConfirmation.merge_reader(move base, mut sub, data)?
+            out.acknowledge_confirmation = .Some(merged)
+        },
+        .None => {
+            let fresh = StreamingPullResponse_AcknowledgeConfirmation {}
+            let merged = StreamingPullResponse_AcknowledgeConfirmation.merge_reader(move fresh, mut sub, data)?
+            out.acknowledge_confirmation = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn StreamingPullResponse.merge_f_3(
+    mut out: StreamingPullResponse, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.modify_ack_deadline_confirmation.take() {
+        .Some(base) => {
+            let merged = StreamingPullResponse_ModifyAckDeadlineConfirmation.merge_reader(move base, mut sub, data)?
+            out.modify_ack_deadline_confirmation = .Some(merged)
+        },
+        .None => {
+            let fresh = StreamingPullResponse_ModifyAckDeadlineConfirmation {}
+            let merged = StreamingPullResponse_ModifyAckDeadlineConfirmation.merge_reader(move fresh, mut sub, data)?
+            out.modify_ack_deadline_confirmation = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn StreamingPullResponse.merge_f_4(
+    mut out: StreamingPullResponse, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.subscription_properties.take() {
+        .Some(base) => {
+            let merged = StreamingPullResponse_SubscriptionProperties.merge_reader(move base, mut sub, data)?
+            out.subscription_properties = .Some(merged)
+        },
+        .None => {
+            let fresh = StreamingPullResponse_SubscriptionProperties {}
+            let merged = StreamingPullResponse_SubscriptionProperties.merge_reader(move fresh, mut sub, data)?
+            out.subscription_properties = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -6731,59 +7102,73 @@ pub fn CreateSnapshotRequest.Merger.merge_reader(
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.subscription = r.string(data, f)?,
-            3 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = CreateSnapshotRequest_LabelsEntry {}
-                let incoming = CreateSnapshotRequest_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_LabelsEntry(
-                    out.labels, mut merger.m_3, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let CreateSnapshotRequest_LabelsEntry { key: _, value, unknown } = move incoming
-                        out.labels[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.labels[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.labels.push(incoming),
-                }
-            },
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = CreateSnapshotRequest_TagsEntry {}
-                let incoming = CreateSnapshotRequest_TagsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_CreateSnapshotRequest_TagsEntry(
-                    out.tags, mut merger.m_4, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let CreateSnapshotRequest_TagsEntry { key: _, value, unknown } = move incoming
-                        out.tags[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.tags[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.tags.push(incoming),
-                }
-            },
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut merger.m_3, mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut merger.m_4, mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn CreateSnapshotRequest.merge_f_3(
+    mut out: CreateSnapshotRequest,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = CreateSnapshotRequest_LabelsEntry {}
+    let incoming = CreateSnapshotRequest_LabelsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_CreateSnapshotRequest_LabelsEntry(
+        out.labels, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let CreateSnapshotRequest_LabelsEntry { key: _, value, unknown } = move incoming
+            out.labels[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.labels[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.labels.push(incoming),
+    }
+}
+
+@inline(never)
+priv fn CreateSnapshotRequest.merge_f_4(
+    mut out: CreateSnapshotRequest,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = CreateSnapshotRequest_TagsEntry {}
+    let incoming = CreateSnapshotRequest_TagsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_CreateSnapshotRequest_TagsEntry(
+        out.tags, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let CreateSnapshotRequest_TagsEntry { key: _, value, unknown } = move incoming
+            out.tags[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.tags[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.tags[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.tags.push(incoming),
+    }
 }
 
 priv fn find_index_CreateSnapshotRequest_LabelsEntry(
@@ -6922,42 +7307,52 @@ pub fn UpdateSnapshotRequest.Merger.merge_reader(
     let out: UpdateSnapshotRequest = merger.value
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let _c = if merger.s_1.len() != 0 {
-                    merger.s_1.pop()
-                } else {
-                    let _m = if out.snapshot.take() is .Some(_p) {
-                        _p
-                    } else { Snapshot {} }
-                    Snapshot.Merger.new(move _m)
-                }
-                let _m = Snapshot.Merger.merge_reader(
-                    move _c, mut sub, data,
-                )?
-                merger.s_1.reserve(1)
-                merger.s_1.push(move _m)
-            },
-            2 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.update_mask {
-                        .Some(base) => {
-                            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.FieldMask {}
-                            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
-                            out.update_mask = .Some(merged)
-                        },
-                    }
-                },
+            1 if f.wire() is .LengthDelimited => out.merge_f_1(mut merger.s_1, mut r, data, f)?,
+            2 if f.wire() is .LengthDelimited => out.merge_f_2(mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn UpdateSnapshotRequest.merge_f_1(
+    mut out: UpdateSnapshotRequest, mut _slot: buf<Snapshot.Merger>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let _c = if _slot.len() != 0 {
+        _slot.pop()
+    } else {
+        let _m = if out.snapshot.take() is .Some(_p) {
+            _p
+        } else { Snapshot {} }
+        Snapshot.Merger.new(move _m)
+    }
+    let _m = Snapshot.Merger.merge_reader(
+        move _c, mut sub, data,
+    )?
+    _slot.reserve(1)
+    _slot.push(move _m)
+}
+
+@inline(never)
+priv fn UpdateSnapshotRequest.merge_f_2(
+    mut out: UpdateSnapshotRequest, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.update_mask.take() {
+        .Some(base) => {
+            let merged = google.protobuf.FieldMask.merge_reader(move base, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.FieldMask {}
+            let merged = google.protobuf.FieldMask.merge_reader(move fresh, mut sub, data)?
+            out.update_mask = .Some(merged)
+        },
+    }
 }
 
 @derive(std.Eq, std.Show, std.Default)
@@ -7088,50 +7483,61 @@ pub fn Snapshot.Merger.merge_reader(
         match f.number() {
             1 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
             2 if f.wire() is .LengthDelimited => out.topic = r.string(data, f)?,
-            3 if f.wire() is .LengthDelimited =>
-                {
-                    let sub = r.child(data, f)?
-                    match out.expire_time {
-                        .Some(base) => {
-                            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
-                            out.expire_time = .Some(merged)
-                        },
-                        .None => {
-                            let fresh = google.protobuf.Timestamp {}
-                            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
-                            out.expire_time = .Some(merged)
-                        },
-                    }
-                },
-            4 if f.wire() is .LengthDelimited => {
-                let sub = r.child(data, f)?
-                let entry = Snapshot_LabelsEntry {}
-                let incoming = Snapshot_LabelsEntry.merge_reader(move entry, mut sub, data)?
-                let idx: std.Option<u64> = find_index_Snapshot_LabelsEntry(
-                    out.labels, mut merger.m_4, incoming.key,
-                )
-                match idx {
-                    .Some(i) => {
-                        let Snapshot_LabelsEntry { key: _, value, unknown } = move incoming
-                        out.labels[i].value = value
-                        let _u_add: u64 = unknown.len()
-                        if _u_add > 0 {
-                            let _u_have: u64 = out.labels[i].unknown.len()
-                            let _u_max: u64 = r.options().max_unknown_bytes
-                            if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
-                            }
-                            proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
-                        }
-                    },
-                    .None => out.labels.push(incoming),
-                }
-            },
+            3 if f.wire() is .LengthDelimited => out.merge_f_3(mut r, data, f)?,
+            4 if f.wire() is .LengthDelimited => out.merge_f_4(mut merger.m_4, mut r, data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
     merger.value = out
     merger
+}
+
+@inline(never)
+priv fn Snapshot.merge_f_3(
+    mut out: Snapshot, mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    match out.expire_time.take() {
+        .Some(base) => {
+            let merged = google.protobuf.Timestamp.merge_reader(move base, mut sub, data)?
+            out.expire_time = .Some(merged)
+        },
+        .None => {
+            let fresh = google.protobuf.Timestamp {}
+            let merged = google.protobuf.Timestamp.merge_reader(move fresh, mut sub, data)?
+            out.expire_time = .Some(merged)
+        },
+    }
+}
+
+@inline(never)
+priv fn Snapshot.merge_f_4(
+    mut out: Snapshot,
+    mut _mslot: std.Option<std.Box<std.BTreeMap<str, u64>>>,
+    mut r: proto.Reader, data: [u8], f: proto.Field,
+) fails { proto.Error } {
+    let sub = r.child(data, f)?
+    let entry = Snapshot_LabelsEntry {}
+    let incoming = Snapshot_LabelsEntry.merge_reader(move entry, mut sub, data)?
+    let idx: std.Option<u64> = find_index_Snapshot_LabelsEntry(
+        out.labels, mut _mslot, incoming.key,
+    )
+    match idx {
+        .Some(i) => {
+            let Snapshot_LabelsEntry { key: _, value, unknown } = move incoming
+            out.labels[i].value = value
+            let _u_add: u64 = unknown.len()
+            if _u_add > 0 {
+                let _u_have: u64 = out.labels[i].unknown.len()
+                let _u_max: u64 = r.options().max_unknown_bytes
+                if _u_have > _u_max || _u_add > _u_max - _u_have {
+                    fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
+                }
+                proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
+            }
+        },
+        .None => out.labels.push(incoming),
+    }
 }
 
 priv fn find_index_Snapshot_LabelsEntry(

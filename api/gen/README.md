@@ -2,7 +2,7 @@
 
 The [Blood generator](../../tools/bindings.blood) reads the checked-in
 [protocol files](../../proto/) and verifies their [SHA-256 hashes](../../proto/SHA256SUMS).
-From the repository root, run the read-only check with Blood 0.0.28 and the
+From the repository root, run the read-only check with Blood 0.0.30 and the
 locked packages installed.
 
 ```sh
