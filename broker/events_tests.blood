@@ -1,0 +1,176 @@
+namespace bloopsub.broker
+
+priv const TRACEPARENT: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+/// A broker with one topic and one subscription, observing when asked.
+priv fn watched(observe: bool) -> Broker fails { bloopsub.api.wire.Status } {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_A, topic: P_TOPIC })?
+    if observe { b.observe() }
+    b
+}
+
+priv fn secret_msg(attributes: [(str, str)]) -> google.pubsub.v1.PubsubMessage {
+    google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("SENTINEL-0000"), attributes: pol_attrs(attributes) }
+}
+
+test "broker records no events unless observed" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(false)?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [secret_msg([])] })?
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        assert b.take_events().is_empty()
+    }
+}
+
+test "broker records publish and delivery events without message content" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [secret_msg([("note", "SENTINEL-0000"), ("googclient_traceparent", TRACEPARENT)])],
+        })?
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        let events = b.take_events()
+        assert events.len() == 2
+        assert events[0] == Event.Published { topic: P_TOPIC, id: "1", bytes: 13, traceparent: TRACEPARENT }
+        assert events[1] == Event.Delivered { subscription: P_SUB_A, id: "1", bytes: 13, attempt: 0, traceparent: TRACEPARENT }
+        for e in events { assert !"$e".contains("SENTINEL") }
+        // The buffer is emptied by the read.
+        assert b.take_events().is_empty()
+    }
+}
+
+test "broker keeps only a trace header that has the length of a traceparent" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        let long = "SENTINEL-0000-SENTINEL-0000-SENTINEL-0000-SENTINEL-0000-SENTINEL-0000"
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [secret_msg([("googclient_traceparent", long)]), secret_msg([]) ],
+        })?
+        let events = b.take_events()
+        assert events.len() == 2
+        assert events[0] == Event.Published { topic: P_TOPIC, id: "1", bytes: 13, traceparent: "" }
+        assert events[1] == Event.Published { topic: P_TOPIC, id: "2", bytes: 13, traceparent: "" }
+        for e in events { assert !"$e".contains("SENTINEL") }
+    }
+}
+
+test "broker does not record a publish that fails" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        let failed = try { b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [] })? } catch {
+            bloopsub.api.wire.Status { .. } => google.pubsub.v1.PublishResponse {},
+        }
+        assert failed.message_ids.is_empty()
+        assert b.take_events().is_empty()
+    }
+}
+
+test "broker bounds the events it keeps between reads" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        for _ in 0..5 {
+            let batch: Vec<google.pubsub.v1.PubsubMessage> = []
+            for _ in 0..1000 { batch.push(secret_msg([])) }
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: batch })?
+        }
+        assert b.take_events().len() == EVENT_LIMIT
+    }
+}
+
+test "broker records how each delivered message was settled" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [secret_msg([("googclient_traceparent", TRACEPARENT)]), secret_msg([("note", "SENTINEL-0000")]), secret_msg([])],
+        })?
+        let batch = lease_pull_pol(mut b, P_SUB_A, 3)?
+        assert batch.len() == 3
+        let _ = b.take_events()
+        lease_ack(mut b, P_SUB_A, [batch[0].ack_id.clone()])?
+        lease_modack(mut b, P_SUB_A, [batch[1].ack_id.clone()], 0)?
+        std.sys.Clock.Test.advance(std.time.nanos(11_000_000_000))
+        let _ = b.expire(std.sys.Clock.now())
+        let events = b.take_events()
+        assert events.len() == 3
+        assert events[0] == Event.Settled { subscription: P_SUB_A, id: "1", outcome: .Acked, traceparent: TRACEPARENT }
+        assert events[1] == Event.Settled { subscription: P_SUB_A, id: "2", outcome: .Nacked, traceparent: "" }
+        assert events[2] == Event.Settled { subscription: P_SUB_A, id: "3", outcome: .Expired, traceparent: "" }
+        for e in events { assert !"$e".contains("SENTINEL") }
+        // Acking again settles nothing, so it is not an event.
+        lease_ack(mut b, P_SUB_A, [batch[0].ack_id.clone()])?
+        assert b.take_events().is_empty()
+    }
+}
+
+test "broker records a dead-lettered message as settled once it is forwarded" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        b.observe()
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [secret_msg([])] })?
+        exhaust(mut b, L_SUB_A)?
+        let events = b.take_events()
+        assert events.contains(Event.Settled { subscription: L_SUB_A, id: "1", outcome: .DeadLettered, traceparent: "" })
+        // The forward is bloopsub's own publish, so it is not a second publish event.
+        let publishes: u64 = 0
+        for e in events {
+            match e {
+                .Published { .. } => publishes += 1,
+                .Delivered { .. } | .Settled { .. } | .Backlog { .. } => {},
+            }
+        }
+        assert publishes == 1
+    }
+}
+
+test "broker records a dead-lettered message's last delivery ending and its forward as two settles" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        // The forward happens only when the dead-letter topic has a subscription to receive it.
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        b.observe()
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [secret_msg([])] })?
+        exhaust(mut b, L_SUB_A)?
+        let delivered: u64 = 0
+        let acked: u64 = 0
+        let nacked: u64 = 0
+        let expired: u64 = 0
+        let dead_lettered: u64 = 0
+        for e in b.take_events() {
+            match e {
+                .Delivered { .. } => delivered += 1,
+                .Settled { outcome, .. } => match outcome {
+                    .Acked => acked += 1,
+                    .Nacked => nacked += 1,
+                    .Expired => expired += 1,
+                    .DeadLettered => dead_lettered += 1,
+                },
+                .Published { .. } | .Backlog { .. } => {},
+            }
+        }
+        // Five deliveries, each ending once (four nacks and an expiry); the forward to the dead-letter topic is a sixth
+        // settle, `dead_lettered`, on top of the last delivery's own nack. So dead_lettered counts messages forwarded,
+        // and the other three outcomes add up to the deliveries.
+        assert "$delivered $acked $nacked $expired $dead_lettered" == "5 0 4 1 1"
+    }
+}
+
+test "broker accepts a publish whose trace header is not a traceparent" {
+    provide { std.sys.Clock.Test } {
+        let b = watched(true)?
+        // Fifty-five characters, so it is kept as is; the telemetry worker is what decides it is not a trace.
+        let odd = "SENTINEL-0000-SENTINEL-0000-SENTINEL-0000-SENTINEL-0000"
+        assert odd.len() == 55
+        let response = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [secret_msg([("googclient_traceparent", odd)])] })?
+        assert response.message_ids.len() == 1
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+    }
+}

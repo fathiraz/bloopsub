@@ -4,6 +4,7 @@ Package {
         Dep { name: "bloopsub.api" }
         Dep { name: "bloopsub.broker" }
         Dep { name: "bloopsub.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloopsub.telemetry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

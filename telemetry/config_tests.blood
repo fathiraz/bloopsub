@@ -1,0 +1,172 @@
+namespace bloopsub.telemetry
+
+/// What `telemetry_config` makes of `pairs` as the whole environment: `off`, `off: <reason>` or `on <service> <url>`.
+priv fn verdict(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .Off => "off",
+            .Refused(reason) => "off: $reason",
+            .On(s) => "on ${s.service} ${s.traces.url(.Traces)}",
+        }
+    }
+}
+
+/// A collector address that is accepted.
+priv fn on() -> (str, str) { ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318") }
+
+priv fn refusal(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    let text = verdict(pairs)?
+    assert text.starts_with("off: ")
+    text[5..text.len()].clone()
+}
+
+test "telemetry is off and silent without OTLP variables" {
+    assert verdict([])? == "off"
+    assert verdict([("PATH", "/usr/bin"), ("OTEL_SERVICE_NAME", "shop")])? == "off"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])? == "off"
+}
+
+test "telemetry accepts loopback endpoints" {
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    // `localhost` is turned into 127.0.0.1, so no name is ever looked up and the spans cannot leave the machine.
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:9/localhost")])? == "on bloopsub http://127.0.0.1:9/localhost"
+    assert verdict([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9/custom")])? == "on bloopsub http://127.0.0.1:9/custom"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP://LOCALHOST:4318")])? == "on bloopsub HTTP://127.0.0.1:4318/v1/traces"
+}
+
+test "telemetry names the service bloopsub unless OTEL_SERVICE_NAME says otherwise" {
+    assert verdict([on(), ("OTEL_SERVICE_NAME", "shop-test")])? == "on shop-test http://127.0.0.1:4318/v1/traces"
+    assert verdict([on(), ("OTEL_SERVICE_NAME", "  ")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+}
+
+test "telemetry refuses another host with a reason" {
+    let bad = [
+        "http://collector.example.com:4318", "http://127.0.0.2:4318", "http://0.0.0.0:4318",
+        "https://127.0.0.1:4318", "https://localhost:4318", "http://localhost.example.com:4318",
+        "http://[::2]:4318", "http://10.0.0.5:4318",
+    ]
+    for endpoint in bad {
+        let reason = refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.clone())])?
+        assert reason == "the collector must be plain http on 127.0.0.1 or localhost"
+    }
+    // A signal-specific endpoint is checked as well.
+    let reason = refusal([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector.example.com:4318")])?
+    assert reason == "the collector must be plain http on 127.0.0.1 or localhost"
+}
+
+test "telemetry refuses an IPv6 collector with its own reason" {
+    let reason = refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318")])?
+    assert reason == "the collector cannot be an IPv6 address; use 127.0.0.1"
+}
+
+test "telemetry refuses grpc protocol bad url bad headers and bad timeout with a reason" {
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])? == "unsupported OTLP protocol: grpc"
+    assert refusal([("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])? == "unsupported OTLP protocol: grpc"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "not a url")])? == "the collector address is not a usable http URL"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://127.0.0.1:4318")])? == "the collector address is not a usable http URL"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://user:pw@127.0.0.1:4318")])? == "the collector address must not carry credentials"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_HEADERS", "no-equals-sign")])? == "invalid OTLP header pair"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "soon")])? == "invalid OTLP timeout: soon"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "0")])? != ""
+}
+
+test "telemetry reasons never echo a header value or a credential" {
+    let secret = "SENTINEL-0000"
+    let cases: Vec<Vec<(str, str)>> = [
+        [on(), ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=$secret,broken")],
+        [on(), ("OTEL_EXPORTER_OTLP_HEADERS", "bad name=$secret")],
+        [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://$secret:$secret@127.0.0.1:4318")],
+        [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.com:4318/$secret?token=$secret")],
+    ]
+    for pairs in cases {
+        let text = verdict(pairs.view_of())?
+        assert text.starts_with("off: ")
+        assert !text.contains(secret)
+    }
+}
+
+test "telemetry accepts headers and a timeout that parse" {
+    assert verdict([on(), ("OTEL_EXPORTER_OTLP_HEADERS", "x-scope=demo"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")])?
+        == "on bloopsub http://127.0.0.1:4318/v1/traces"
+}
+
+/// The export deadline of the settings that `telemetry_config` makes from `pairs`, in milliseconds.
+priv fn deadline_ms(pairs: [(str, str)]) -> i64 fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .On(s) => s.traces.timeout.ns / 1_000_000,
+            .Off | .Refused(_) => -1,
+        }
+    }
+}
+
+test "telemetry never waits more than two seconds on one export" {
+    // The final flush at shutdown is one export per batch, so this is how long a silent collector can hold Ctrl-C.
+    assert deadline_ms([on()])? == 2000
+    assert deadline_ms([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "30000")])? == 2000
+    assert deadline_ms([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "500")])? == 500
+}
+
+/// What the metrics half of the settings made from `pairs` is: `on <interval ms> <url>`, `off: <note>`, or how the
+/// whole thing went when telemetry itself is not on.
+priv fn metrics_verdict(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .On(s) => match s.metrics {
+                .Some(m) => "on ${s.metrics_every_ms} ${m.url(.Metrics)}",
+                .None => "off: ${s.metrics_note}",
+            },
+            .Off => "telemetry off",
+            .Refused(reason) => "telemetry refused: $reason",
+        }
+    }
+}
+
+test "telemetry exports metrics every 60 s unless OTEL_METRIC_EXPORT_INTERVAL says otherwise" {
+    assert metrics_verdict([on()])? == "on 60000 http://127.0.0.1:4318/v1/metrics"
+    assert metrics_verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", "5000")])? == "on 5000 http://127.0.0.1:4318/v1/metrics"
+    assert metrics_verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", " 250 ")])? == "on 250 http://127.0.0.1:4318/v1/metrics"
+}
+
+test "telemetry turns metrics off for a bad interval and keeps traces" {
+    // The last two parse as numbers but are more than a day, and the interval is later turned into nanoseconds.
+    for bad in ["0", "soon", "-5", "1.5", "99999999999999999999999", "86400001", "18446744073709551615"] {
+        assert metrics_verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", bad.clone())])? == "off: invalid OTEL_METRIC_EXPORT_INTERVAL"
+        assert verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", bad.clone())])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    }
+}
+
+test "telemetry reads the metrics endpoint on its own and checks it like the traces one" {
+    assert metrics_verdict([on(), ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://localhost:9/m")])? == "on 60000 http://127.0.0.1:9/m"
+    assert metrics_verdict([on(), ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://collector.example.com:9/m")])?
+        == "off: the collector must be plain http on 127.0.0.1 or localhost"
+    // Only the metrics address is bad, so traces stay on.
+    assert verdict([on(), ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://collector.example.com:9/m")])?
+        == "on bloopsub http://127.0.0.1:4318/v1/traces"
+}
+
+test "telemetry turns metrics off under the json protocol, which only traces support" {
+    assert metrics_verdict([on(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")])? == "off: OTLP metrics need the http/protobuf protocol"
+    assert verdict([on(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    // The metrics protocol can be set on its own.
+    assert metrics_verdict([on(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"), ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf")])?
+        == "on 60000 http://127.0.0.1:4318/v1/metrics"
+}
+
+test "telemetry caps a metrics export at two seconds too" {
+    let map = std.sys.EnvMap.from([on(), ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "30000")])?
+    let ms = provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .On(s) => match s.metrics {
+                .Some(m) => m.timeout.ns / 1_000_000,
+                .None => -1,
+            },
+            .Off | .Refused(_) => -2,
+        }
+    }
+    assert ms == 2000
+}

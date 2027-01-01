@@ -34,6 +34,20 @@ same listener as `/healthz`, is never under `/v1`, and answers
 name, and the messages it still holds: queued, parked behind an ordering key, leased or waiting to be redelivered. It
 carries names and counts only. A missing `project` is a 400 and any method but GET is a 405 with `Allow: GET`.
 
+OpenTelemetry export is a bloopsub extension that the Java emulator does not have, and it is off unless an
+`OTEL_EXPORTER_OTLP_*` variable has a value. It never changes what a client sees. When it is on, bloopsub posts OTLP
+over plain HTTP to a collector on `127.0.0.1` or `localhost` (`localhost` is sent as `127.0.0.1`): spans named `publish`,
+`deliver` and `settle`, joined to the publisher's trace through its `googclient_traceparent` attribute, and the metrics
+`bloopsub.messages.published`, `bloopsub.messages.delivered`, `bloopsub.messages.settled` (with an outcome: `acked`, `nacked` or `expired` for how a delivery ended, and
+`dead_lettered` for a message forwarded to its dead-letter topic, counted on top of its last delivery, which ended as
+`nacked` or `expired`) and `bloopsub.subscription.backlog`, the latest snapshot the server took, which is at most one
+metric interval old and never taken more than once a second. Spans and metrics carry names, message IDs, sizes and counts, never message data,
+attribute values or push URLs. Any other host, gRPC or an IPv6 address turns telemetry off, and an unusable metrics
+setting (`http/json`, which only traces support, or a bad `OTEL_METRIC_EXPORT_INTERVAL`) turns metrics off and keeps
+spans; each prints one line on stderr and the server starts anyway. One export waits at most 2 s, whatever
+`OTEL_EXPORTER_OTLP_TIMEOUT` says. Events go through a queue of 2,048 and the rest are dropped, so a slow or silent
+collector never slows a publish or a pull.
+
 A single event loop serves HTTP/1.1 and cleartext HTTP/2. The server accepts
 gRPC POSTs on HTTP/2 with the gRPC media type. It routes unary REST under
 `/v1/` with JSON or no Content-Type. GET and HEAD on `/healthz` return 200.

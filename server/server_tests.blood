@@ -1071,6 +1071,120 @@ test "server serves the broker it is given" {
     }
 }
 
+test "server hands the events of an observing broker to the sink it is given" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let broker = l.broker()
+        // `?` here would leave the linear listener unconsumed; a failed create shows as no event arriving below.
+        let _ = broker.create_topic(google.pubsub.v1.Topic { name: "projects/demo-srv/topics/events" }) ?? google.pubsub.v1.Topic {}
+        broker.observe()
+        let events = std.sync.Channel.new<bloopsub.broker.Event>(16)
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let body = "{\"messages\":[{\"data\":\"aGk=\"}]}"
+                let request = "POST /v1/projects/demo-srv/topics/events:publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                let _ = exchange(port, std.bytes.of_str(request)) ?? ""
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move cli) }
+            let ran = try run_with(move l, stop, Limits {}, move broker, .Some(events.sink()))
+            assert ran.is_ok()
+        }
+        let first = events.try_recv().ok()
+        assert first == .Some(bloopsub.broker.Event.Published { topic: "projects/demo-srv/topics/events", id: "1", bytes: 2, traceparent: "" })
+        assert events.try_recv().is_err()
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "server does not wait for an observer queue that nobody reads" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let broker = l.broker()
+        // `?` here would leave the linear listener unconsumed; a failed create shows as fewer answers below.
+        let _ = broker.create_topic(google.pubsub.v1.Topic { name: "projects/demo-srv/topics/events" }) ?? google.pubsub.v1.Topic {}
+        broker.observe()
+        // One slot and no reader: after the first event every later one finds the queue full. A server that waited for
+        // room would stop answering at the second publish.
+        let events = std.sync.Channel.new<bloopsub.broker.Event>(1)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let answered = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let body = "{\"messages\":[{\"data\":\"aGk=\"}]}"
+                let request = "POST /v1/projects/demo-srv/topics/events:publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                let ok: u64 = 0
+                for _ in 0..20 {
+                    let reply = exchange(port, std.bytes.of_str(request)) ?? ""
+                    if reply.contains("messageIds") { ok += 1 }
+                }
+                std.sync.Atomic.store(answered, ok, std.sync.Ordering.Release)
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move cli) }
+            let ran = try run_with(move l, stop, Limits {}, move broker, .Some(events.sink()))
+            assert ran.is_ok()
+        }
+        assert std.sync.Atomic.load(answered, std.sync.Ordering.Acquire) == 20
+        std.sync.Channel.release(move events)
+    }
+}
+
+/// How many backlog snapshots of the one seeded subscription reach the observer in 400 ms at `every_ns`.
+priv fn snapshots_in_400ms(every_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let l = bind(loopback(0)) ?? return 0
+    let broker = l.broker()
+    // `?` here would leave the linear listener unconsumed; a failed seed shows as the wrong count below.
+    let _ = broker.create_topic(google.pubsub.v1.Topic { name: "projects/demo-srv/topics/events" }) ?? google.pubsub.v1.Topic {}
+    let _ = broker.create_subscription(google.pubsub.v1.Subscription {
+        name: "projects/demo-srv/subscriptions/worker", topic: "projects/demo-srv/topics/events",
+    }) ?? google.pubsub.v1.Subscription {}
+    let _ = broker.publish(google.pubsub.v1.PublishRequest {
+        topic: "projects/demo-srv/topics/events", messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str("x") }],
+    }) ?? google.pubsub.v1.PublishResponse {}
+    let events = std.sync.Channel.new<bloopsub.broker.Event>(64)
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            std.tasks.sleep(std.time.millis(400)) ?? ()
+            std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+        }
+        defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move timer) }
+        let ran = try run_with(move l, stop, Limits {}, move broker, .Some(events.sink()), every_ns)
+        assert ran.is_ok()
+    }
+    let want = bloopsub.broker.Event.Backlog { backlogs: [("projects/demo-srv/subscriptions/worker", 1)] }
+    let seen: u64 = 0
+    loop {
+        match events.try_recv() {
+            .Ok(e) => {
+                if e == want { seen += 1 }
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Channel.release(move events)
+    seen
+}
+
+test "server hands a backlog snapshot to the observer on every interval" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        // The loop wakes at most every 100 ms, so 400 ms holds about four snapshots however short the interval is; two
+        // is what a loaded machine still manages.
+        assert snapshots_in_400ms(50_000_000) >= 2
+    }
+}
+
+test "server sends no backlog snapshot without an interval" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        assert snapshots_in_400ms(0) == 0
+    }
+}
+
 test "server serves stats over h1 and h2c" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bind(loopback(0))?

@@ -39,14 +39,22 @@ pub fn main() -> u8 {
                 },
             }
         }
+        // Telemetry is opt-in through the OTLP variables; a setting that cannot be used turns it off, it never stops the server.
+        let telemetry = bloopsub.telemetry.telemetry_config()
+        if telemetry is .Refused(reason) { std.sys.Stdio.eprintln("bloopsub: telemetry off: $reason") }
+        if telemetry is .On(settings) {
+            if !settings.metrics_note.is_empty() { std.sys.Stdio.eprintln("bloopsub: metrics off: ${settings.metrics_note}") }
+        }
         let port = listener.port()
         std.sys.Stdio.eprintln("listening on ${addr.with_port(port).text()}")
         std.sys.Stdio.eprintln("INFO: Server started, listening on $port")
-        bloopsub.server.run_with(move listener, std.sync.Atomic.new<bool>(false), bloopsub.server.Limits {}, move broker) catch {
-            _ => {
-                std.sys.Stdio.eprintln("bloopsub: server failed")
-                return 1
-            },
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            bloopsub.app.serve(move listener, move broker, move telemetry, std.sync.Atomic.new<bool>(false)) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloopsub: server failed")
+                    return 1
+                },
+            }
         }
         0
     }

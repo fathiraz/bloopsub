@@ -1,0 +1,125 @@
+namespace bloopsub.telemetry
+
+priv const T1: str = "projects/demo-met/topics/events"
+priv const S1: str = "projects/demo-met/subscriptions/alpha"
+priv const S2: str = "projects/demo-met/subscriptions/beta"
+
+priv fn published_to(topic: str) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Published { topic: topic.clone(), id: "1", bytes: 1, traceparent: "" }
+}
+
+priv fn delivered_on(sub: str) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Delivered { subscription: sub.clone(), id: "1", bytes: 1, attempt: 0, traceparent: "" }
+}
+
+priv fn settled_on(sub: str, outcome: bloopsub.broker.Outcome) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Settled { subscription: sub.clone(), id: "1", outcome, traceparent: "" }
+}
+
+/// One snapshot of the whole server: every subscription it holds, with its backlog.
+priv fn snapshot_of(backlogs: [(str, u64)]) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Backlog { backlogs: backlogs.to_vec() }
+}
+
+/// `name=value` of each data point of the metric called `name`, the attributes after it as `[key=value]`, in order.
+priv fn points(req: otel.ExportMetricsRequest, name: str) -> str {
+    let out = ""
+    for m in req.resource_metrics[0].scope_metrics[0].metrics {
+        if m.name != name { continue }
+        let list: Vec<otel.NumberDataPoint> = match m.data {
+            .Sum(s) => s.data_points.clone(),
+            .Gauge(g) => g.data_points.clone(),
+            .Histogram(_) => [],
+        }
+        for p in list {
+            let v = match p.value {
+                .Some(.Int(i)) => "$i",
+                .Some(.Float(f)) => "$f",
+                .None => "none",
+            }
+            out.push("$v")
+            for a in p.attributes {
+                let text = match a.value {
+                    .Str(v) => v.clone(),
+                    .Bool(_) | .Int(_) | .Float(_) | .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) | .Bytes(_) => "?",
+                }
+                out.push(" ${a.key}=$text")
+            }
+            out.push(";")
+        }
+    }
+    out
+}
+
+test "telemetry tally counts what it is told, per topic and subscription" {
+    let t = new_tally()
+    tally_count(mut t, published_to(T1))
+    tally_count(mut t, published_to(T1))
+    tally_count(mut t, delivered_on(S1))
+    tally_count(mut t, delivered_on(S1))
+    tally_count(mut t, delivered_on(S2))
+    tally_count(mut t, settled_on(S1, .Acked))
+    tally_count(mut t, settled_on(S1, .Acked))
+    tally_count(mut t, settled_on(S1, .Nacked))
+    tally_count(mut t, settled_on(S2, .Expired))
+    tally_count(mut t, settled_on(S2, .DeadLettered))
+    let req = metrics_request(t, "svc", 1_000, 5_000)
+    assert req.resource_metrics.len() == 1 && req.resource_metrics[0].scope_metrics.len() == 1
+    let names: Vec<str> = []
+    for m in req.resource_metrics[0].scope_metrics[0].metrics { names.push(m.name.clone()) }
+    assert names == ["bloopsub.messages.published", "bloopsub.messages.delivered", "bloopsub.messages.settled"]
+    assert points(req, "bloopsub.messages.published") == "2 messaging.destination.name=$T1;"
+    assert points(req, "bloopsub.messages.delivered") == "2 messaging.destination.name=$S1;1 messaging.destination.name=$S2;"
+    let settled = points(req, "bloopsub.messages.settled")
+    assert settled.contains("2 messaging.destination.name=$S1 messaging.gcp_pubsub.settle=acked;")
+    assert settled.contains("1 messaging.destination.name=$S1 messaging.gcp_pubsub.settle=nacked;")
+    assert settled.contains("1 messaging.destination.name=$S2 messaging.gcp_pubsub.settle=expired;")
+    assert settled.contains("1 messaging.destination.name=$S2 messaging.gcp_pubsub.settle=dead_lettered;")
+}
+
+test "telemetry counters are cumulative and monotonic, stamped from the start of the tally" {
+    let t = new_tally()
+    tally_count(mut t, published_to(T1))
+    let req = metrics_request(t, "svc", 1_000, 5_000)
+    let metric = req.resource_metrics[0].scope_metrics[0].metrics[0].clone()
+    let .Sum(sum) = metric.data else { assert false }
+    assert sum.is_monotonic
+    assert sum.aggregation_temporality == .Cumulative
+    assert sum.data_points[0].start_time_unix_nano == 1_000 && sum.data_points[0].time_unix_nano == 5_000
+    assert metric.unit == "{message}"
+    // A second snapshot keeps counting from the same start.
+    tally_count(mut t, published_to(T1))
+    assert points(metrics_request(t, "svc", 1_000, 9_000), "bloopsub.messages.published") == "2 messaging.destination.name=$T1;"
+}
+
+test "telemetry backlog is a gauge of the latest snapshot, and a subscription that left it is gone" {
+    let t = new_tally()
+    tally_count(mut t, snapshot_of([(S1, 7), (S2, 1)]))
+    tally_count(mut t, snapshot_of([(S1, 3)]))
+    let req = metrics_request(t, "svc", 1_000, 5_000)
+    // S2 is not in the latest snapshot (deleted since), so it is not reported at its old value.
+    assert points(req, "bloopsub.subscription.backlog") == "3 messaging.destination.name=$S1;"
+    let metric = req.resource_metrics[0].scope_metrics[0].metrics[0].clone()
+    let .Gauge(_) = metric.data else { assert false }
+    // An empty snapshot is a server with no subscriptions left: the gauge goes away.
+    tally_count(mut t, snapshot_of([]))
+    assert metrics_request(t, "svc", 1_000, 5_000).resource_metrics.is_empty()
+}
+
+test "telemetry has nothing to export before anything happened" {
+    let t = new_tally()
+    assert metrics_request(t, "svc", 1_000, 5_000).resource_metrics.is_empty()
+    // Only what has a value is a metric: a tally with just counts has no backlog metric.
+    tally_count(mut t, published_to(T1))
+    let names: Vec<str> = []
+    for m in metrics_request(t, "svc", 1_000, 5_000).resource_metrics[0].scope_metrics[0].metrics { names.push(m.name.clone()) }
+    assert names == ["bloopsub.messages.published"]
+}
+
+test "telemetry metrics carry the service name and no message content" {
+    let t = new_tally()
+    tally_count(mut t, published_to(T1))
+    let req = metrics_request(t, "shop-test", 1_000, 5_000)
+    let shown = "${req.resource_metrics[0].resource}"
+    assert shown.contains("shop-test")
+}

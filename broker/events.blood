@@ -1,0 +1,67 @@
+namespace bloopsub.broker
+
+/// The most events kept between two reads. Later ones are dropped, so a slow reader costs a bounded amount.
+priv const EVENT_LIMIT: u64 = 4096
+
+/// A W3C `traceparent` is always this long; any other value is not one and is never copied.
+priv const TRACEPARENT_LEN: u64 = 55
+
+/// What happened to one message, for telemetry. It holds names, ids, sizes and the trace header and nothing else:
+/// never the message data, another attribute value or a push URL.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Published { topic: str, id: str, bytes: u64, traceparent: str }
+    Delivered { subscription: str, id: str, bytes: u64, attempt: i32, traceparent: str }
+    Settled { subscription: str, id: str, outcome: Outcome, traceparent: str }
+    /// A snapshot of how many messages every subscription holds, by name. The server makes these on a timer; the broker
+    /// never does. It is one event for the whole server, so the queue never fills with one event per subscription.
+    Backlog { backlogs: Vec<(str, u64)> }
+}
+
+/// How a delivery ended: acked, nacked (deadline set to 0, or a push that was not accepted) or expired. `DeadLettered` is
+/// not one more way a delivery ends: it is recorded when a message that ran out of delivery attempts is forwarded to its
+/// dead-letter topic, after its last delivery already ended as `Nacked` or `Expired`. So the first three add up to the
+/// deliveries, and `DeadLettered` counts forwards on top.
+@derive(std.Eq, std.Show, Copy)
+pub enum Outcome { Acked, Nacked, Expired, DeadLettered }
+
+/// Starts recording events. Until then nothing is built or kept.
+pub fn Broker.observe(mut b: Broker) { b.observing = true }
+
+/// The events recorded since the last read, oldest first.
+pub fn Broker.take_events(mut b: Broker) -> Vec<Event> { std.mem.take(mut b.events) }
+
+priv fn event_note(mut b: Broker, move e: Event) {
+    if b.events.len() < EVENT_LIMIT { b.events.push(e) }
+}
+
+/// The message's trace header, or "" when it has none or the value cannot be a traceparent.
+priv fn traceparent_of(m: google.pubsub.v1.PubsubMessage) -> str {
+    let header = attr_lookup(m.attributes, "googclient_traceparent") ?? ""
+    if header.len() == TRACEPARENT_LEN { header.clone() } else { "" }
+}
+
+priv fn note_published(mut b: Broker, topic: str, messages: [google.pubsub.v1.PubsubMessage], ids: [str]) {
+    for i in 0..messages.len() {
+        event_note(mut b, .Published { topic: topic.clone(), id: ids[i].clone(), bytes: messages[i].data.len(), traceparent: traceparent_of(messages[i]) })
+    }
+}
+
+priv fn note_delivered(mut b: Broker, sub: str, delivery: google.pubsub.v1.ReceivedMessage) {
+    let .Some(m) = delivery.message else { return }
+    event_note(mut b, .Delivered {
+        subscription: sub.clone(), id: m.message_id.clone(), bytes: m.data.len(), attempt: delivery.delivery_attempt, traceparent: traceparent_of(m),
+    })
+}
+
+/// The event for message `m` ending as `outcome` on `sub`.
+priv fn settled_of(sub: str, m: google.pubsub.v1.PubsubMessage, outcome: Outcome) -> Event {
+    .Settled { subscription: sub.clone(), id: m.message_id.clone(), outcome, traceparent: traceparent_of(m) }
+}
+
+/// Records that the stored message `msg_id` ended as `outcome` on `sub`. Call it before the message can be freed.
+priv fn note_settled(mut b: Broker, sub: str, msg_id: u64, outcome: Outcome) {
+    let .Some(item) = b.messages.get_view(msg_id) else { return }
+    let e = settled_of(sub, item.message, outcome)
+    event_note(mut b, move e)
+}
