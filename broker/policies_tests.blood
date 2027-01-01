@@ -677,26 +677,32 @@ test "broker ordered streaming nack scales with the number of keys" {
 test "broker ordered expiry restores each subscription's own parked messages" {
     provide { std.sys.Clock.Test } {
         let b = Broker.new()
+        // Two topics with one ordered subscription each, and the same key on both: the payloads tell the results apart.
+        let other = "projects/demo-pol/topics/other"
         let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
-        for name in [P_SUB_A, P_SUB_B] {
-            let _ = b.create_subscription(google.pubsub.v1.Subscription {
-                name: name.clone(), topic: P_TOPIC, enable_message_ordering: true,
-            })?
-        }
-        let _ = b.publish(google.pubsub.v1.PublishRequest {
-            topic: P_TOPIC, messages: [ord_msg("f0", "K0"), ord_msg("f1", "K1"), ord_msg("s0", "K0"), ord_msg("s1", "K1")],
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: other.clone() })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
         })?
-        // One lease at a time, alternating subscriptions, so the keys of both expire interleaved.
-        for _ in 0..2 {
-            for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 1)?.len() == 1 }
-        }
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_B, topic: other.clone(), enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("a-f", "K"), ord_msg("a-s", "K")],
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: other.clone(), messages: [ord_msg("b-f", "K"), ord_msg("b-s", "K")],
+        })?
+        for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 1)?.len() == 1 }
         for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 10)?.is_empty() }
-        assert b.expire(std.sys.Clock.now() + 1_000_000_000_000) == 4
-        for name in [P_SUB_A, P_SUB_B] {
-            let rest = ""
-            for m in lease_pull_pol(mut b, name, 10)? { rest.push(msg_text(m)?) }
-            assert rest.contains("s0") && rest.contains("s1")
-        }
+        assert b.expire(std.sys.Clock.now() + 1_000_000_000_000) == 2
+        let a_rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_A, 10)? { a_rest.push(msg_text(m)?) }
+        let b_rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_B, 10)? { b_rest.push(msg_text(m)?) }
+        // Each subscription gets back its own two messages and none of the other's.
+        assert a_rest.len() == 6 && a_rest.contains("a-s") && a_rest.contains("a-f")
+        assert b_rest.len() == 6 && b_rest.contains("b-s") && b_rest.contains("b-f")
     }
 }
 
