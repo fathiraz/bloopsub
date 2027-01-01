@@ -1,4 +1,10 @@
 Package {
     name: "bloopsub.telemetry"
-    deps: [Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }, Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }]
+    deps: [
+        Dep { name: "bloopsub.broker" }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

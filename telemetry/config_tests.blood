@@ -29,10 +29,11 @@ test "telemetry is off and silent without OTLP variables" {
 
 test "telemetry accepts loopback endpoints" {
     assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
-    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/")])? == "on bloopsub http://localhost:4318/v1/traces"
-    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318")])? == "on bloopsub http://[::1]:4318/v1/traces"
+    // `localhost` is turned into 127.0.0.1, so no name is ever looked up and the spans cannot leave the machine.
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:9/localhost")])? == "on bloopsub http://127.0.0.1:9/localhost"
     assert verdict([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9/custom")])? == "on bloopsub http://127.0.0.1:9/custom"
-    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP://LOCALHOST:4318")])? == "on bloopsub HTTP://LOCALHOST:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP://LOCALHOST:4318")])? == "on bloopsub HTTP://127.0.0.1:4318/v1/traces"
 }
 
 test "telemetry names the service bloopsub unless OTEL_SERVICE_NAME says otherwise" {
@@ -48,11 +49,16 @@ test "telemetry refuses another host with a reason" {
     ]
     for endpoint in bad {
         let reason = refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.clone())])?
-        assert reason == "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+        assert reason == "the collector must be plain http on 127.0.0.1 or localhost"
     }
     // A signal-specific endpoint is checked as well.
     let reason = refusal([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector.example.com:4318")])?
-    assert reason == "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+    assert reason == "the collector must be plain http on 127.0.0.1 or localhost"
+}
+
+test "telemetry refuses an IPv6 collector with its own reason" {
+    let reason = refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318")])?
+    assert reason == "the collector cannot be an IPv6 address; use 127.0.0.1"
 }
 
 test "telemetry refuses grpc protocol bad url bad headers and bad timeout with a reason" {

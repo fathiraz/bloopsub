@@ -7,13 +7,16 @@ pub enum Telemetry {
     On(Settings)
 }
 
-/// A usable export setup. `traces` is the OTLP/HTTP target for spans.
+/// A usable export setup. `traces` is the OTLP/HTTP target for spans; `batch` sizes the queue (2,048 spans, batches of
+/// 512, flushed every 5 s unless a test asks for less).
 pub struct Settings {
     pub service: str
     pub traces: otel.http.Config
+    pub batch: otel.BatchConfig = otel.BatchConfig {}
 }
 
-priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1 or localhost"
+priv const NO_IPV6: str = "the collector cannot be an IPv6 address; use 127.0.0.1"
 
 /// Telemetry is on only when some `OTEL_EXPORTER_OTLP_*` variable has a value.
 priv fn asked() -> bool needs { std.sys.Env } {
@@ -23,14 +26,23 @@ priv fn asked() -> bool needs { std.sys.Env } {
     false
 }
 
-/// Collectors are local: a span names topics and subscriptions, so it does not leave the machine.
-priv fn plain_loopback(url: str) -> bool {
+/// Why `url` is not an acceptable collector, or `""` when it is. Collectors are local: a span names topics and
+/// subscriptions, so it does not leave the machine. The HTTP client cannot reach an IPv6 address.
+priv fn collector_problem(url: str) -> str {
     let parsed = try { std.url.parse_view(url)? } catch {
-        std.Malformed { .. } => return false,
+        std.Malformed { .. } => return LOOPBACK_ONLY,
     }
-    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") { return false }
-    std.text.eq_ignore_ascii_case(parsed.host, "127.0.0.1") || std.text.eq_ignore_ascii_case(parsed.host, "localhost")
-        || std.text.eq_ignore_ascii_case(parsed.host, "[::1]")
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") { return LOOPBACK_ONLY }
+    if std.text.eq_ignore_ascii_case(parsed.host, "127.0.0.1") || std.text.eq_ignore_ascii_case(parsed.host, "localhost") { return "" }
+    if std.text.eq_ignore_ascii_case(parsed.host, "[::1]") { return NO_IPV6 }
+    LOOPBACK_ONLY
+}
+
+/// `endpoint` with a `localhost` host written as 127.0.0.1, so no name is looked up. The first match is the host:
+/// the scheme comes before it and a credential is refused earlier.
+priv fn numeric(endpoint: str) -> str {
+    let at = std.text.ascii_lower_str(endpoint).find("localhost") ?? return endpoint.clone()
+    "${endpoint[0..at]}127.0.0.1${endpoint[at + 9..endpoint.len()]}"
 }
 
 /// The setup the environment asks for. Every unusable setting is a `Refused` reason, never a failure, so the server
@@ -48,7 +60,13 @@ pub fn telemetry_config() -> Telemetry needs { std.sys.Env } {
             | otel.http.Error.Transport { .. } | otel.http.Error.UnsupportedProtocol | otel.http.Error.InvalidQueueCapacity
             | otel.http.Error.InvalidBatchSize => return .Refused("invalid OTLP setting"),
     }
-    if !plain_loopback(traces.url(.Traces)) { return .Refused(LOOPBACK_ONLY) }
+    let problem = collector_problem(traces.url(.Traces))
+    if !problem.is_empty() { return .Refused(problem) }
+    let endpoint: otel.http.Config.Endpoint = match traces.endpoint {
+        .Base(ep) => .Base(numeric(ep)),
+        .Exact(ep) => .Exact(numeric(ep)),
+    }
+    traces.endpoint = endpoint
     let name: str = std.sys.Env.var("OTEL_SERVICE_NAME") ?? ""
     let service = std.text.trim_matches(name, " \t")
     .On(Settings { service: if service.is_empty() { "bloopsub" } else { service.clone() }, traces: move traces })
