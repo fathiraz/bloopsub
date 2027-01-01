@@ -24,7 +24,7 @@ priv fn refresher(addr: std.sys.SocketAddr, project: str, inbox: std.sync.Channe
     loop {
         if std.sync.Channel.send(inbox, poll(addr, project)).is_err() { break }
         let _ = waker.wake()
-        for _ in 0..20 {
+        for _ in 0..(REFRESH_SECONDS * 10) {
             if std.sync.Channel.is_closed(inbox) { return }
             std.sys.Clock.sleep(std.time.millis(100))
         }
@@ -38,7 +38,7 @@ priv fn save_now(addr: std.sys.SocketAddr, project: str, file: str) -> ()
     std.sys.write_text(file, text) catch { _ => fail Reason { message: "cannot write $file" } }
 }
 
-priv fn said(mut s: State, line: str) { s.notes.push(line.clone()) }
+priv fn said(mut s: State, kind: NoteKind, line: str) { s.notes.push(Note { kind: kind, text: line.clone() }) }
 
 priv fn publish_now(addr: std.sys.SocketAddr, topic: str, text: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
@@ -65,26 +65,26 @@ priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
         Job.Publish { topic, text } => {
             let sent = try publish_now(addr, topic, text)
             match sent {
-                .Ok(id) => said(mut s, "published to ${short(topic)}: message $id"),
-                .Err(e) => said(mut s, "publish failed: ${why(e)}"),
+                .Ok(id) => said(mut s, NoteKind.Ok, "published to ${short(topic)}: message $id"),
+                .Err(e) => said(mut s, NoteKind.Fail, "publish failed: ${why(e)}"),
             }
         },
         Job.Save { file, replace } => {
             if !s.save_allowed(file, replace) { return }
             let saved = try save_now(addr, s.project, file)
             match saved {
-                .Ok(_) => said(mut s, "saved the setup of ${s.project} to $file"),
-                .Err(e) => said(mut s, "save failed: ${e.message}"),
+                .Ok(_) => said(mut s, NoteKind.Ok, "saved the setup of ${s.project} to $file"),
+                .Err(e) => said(mut s, NoteKind.Fail, "save failed: ${e.message}"),
             }
         },
         Job.Peek { row } => {
             let seen = try peek_now(addr, row)
             match seen {
                 .Ok(texts) => {
-                    said(mut s, "peek at ${row.name}: ${texts.len()} message(s), handed back unacknowledged")
-                    for t in texts { said(mut s, "  $t") }
+                    said(mut s, NoteKind.Ok, "peek at ${row.name}: ${count(texts.len(), "message")}, handed back unacknowledged")
+                    for t in texts { said(mut s, NoteKind.Plain, "  $t") }
                 },
-                .Err(e) => said(mut s, "peek failed: ${why(e)}"),
+                .Err(e) => said(mut s, NoteKind.Fail, "peek failed: ${why(e)}"),
             }
         },
     }

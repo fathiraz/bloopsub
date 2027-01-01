@@ -1,0 +1,26 @@
+namespace bloopsub.tui
+
+test "tui every palette entry has the id of its position and a one-key shortcut that runs it" {
+    let list = commands()
+    assert list.len() == 8
+    for i in 0..list.len() {
+        let spec = list[i]
+        assert spec.id == i.to_u32()
+        assert spec.title.len() > 0 && spec.hint.len() > 0
+        assert spec.shortcut.len() == 1
+        for ch in spec.shortcut.chars() {
+            let code: u32 = ch
+            assert command_key(code) is .Some(c) && c == command_of(spec.id)
+        }
+    }
+    assert command_key('x') is .None
+}
+
+test "tui the palette filters the commands by fuzzy match and keeps their order for an empty query" {
+    assert palette_matches("").len() == 8
+    let by_word = palette_matches("pub")
+    assert by_word.len() > 0 && by_word[0] == 1
+    let by_letters = palette_matches("thm")
+    assert by_letters.len() > 0 && command_of(by_letters[0].to_u32()) == Command.Theme
+    assert palette_matches("zzzz").is_empty()
+}

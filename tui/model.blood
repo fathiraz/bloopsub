@@ -154,3 +154,178 @@ pub fn verify_setup(setup: bloopsub.api.wire.Setup) fails { bloopsub.api.wire.Se
     let scratch = bloopsub.broker.Broker.new()
     scratch.apply_setup(setup)?
 }
+
+/// How often the screen polls the server, in seconds.
+pub const REFRESH_SECONDS: u64 = 2
+
+/// How much a subscription holds, read off the backlog text of its row.
+@derive(Copy, Eq, Show)
+pub enum Level { Unknown, Empty, Waiting }
+
+pub fn backlog_level(backlog: str) -> Level {
+    if backlog == "-" { return Level.Unknown }
+    if backlog == "0" { return Level.Empty }
+    Level.Waiting
+}
+
+/// The first row of the window on the table: `top` moved the least that keeps `selected` in view, and pulled
+/// back when the table got shorter.
+pub fn follow(top: u64, selected: u64, rows: u64, total: u64) -> u64 {
+    if rows == 0 || total <= rows { return 0 }
+    let t = top
+    if selected < t { t = selected }
+    if selected >= t + rows { t = selected + 1 - rows }
+    if t + rows > total { t = total - rows }
+    t
+}
+
+/// The rows of `all` that `query` keeps, as their positions in `all`: a fuzzy match on the subscription or its
+/// topic, in table order. An empty query keeps every row.
+pub fn shown(all: [Row], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for row in all {
+        let keep = query.is_empty() || tui.fuzzy_score(query, row.name).is_some() || tui.fuzzy_score(query, short(row.topic)).is_some()
+        if keep { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+/// "1 message", "3 messages".
+pub fn count(n: u64, one: str) -> str {
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+/// Where the window sits in the table: the rows on screen out of the rows shown, and how many the filter hid.
+pub fn position(top: u64, end: u64, shown_n: u64, all: u64) -> str {
+    if shown_n == 0 { return "" }
+    let filtered = shown_n != all
+    if top == 0 && end == shown_n {
+        if filtered { return "$shown_n matching ($all in all)" }
+        return count(all, "subscription")
+    }
+    let range = "${top + 1}–$end of $shown_n"
+    if filtered { "$range matching" } else { range }
+}
+
+/// What kind of line an outcome is, which decides its color and symbol.
+@derive(Copy, Eq, Show)
+pub enum NoteKind { Ok, Fail, Plain }
+
+/// One line of the outcome of the last publish, peek or save.
+pub struct Note {
+    pub kind: NoteKind,
+    pub text: str,
+}
+
+/// At most `max` notes: the first ones, and a last line saying how many were left out.
+pub fn visible_notes(notes: [Note], max: u64) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if max == 0 { return out }
+    let keep = if notes.len() <= max { notes.len() } else { max - 1 }
+    let i: u64 = 0
+    for n in notes {
+        if i < keep { out.push(Note { kind: n.kind, text: n.text.clone() }) }
+        i += 1
+    }
+    if notes.len() > keep { out.push(Note { kind: NoteKind.Plain, text: "… and ${notes.len() - keep} more" }) }
+    out
+}
+
+/// The line under the table while the last poll failed: what to expect and what to press, then the reason.
+pub fn stale_line(why: str) -> str {
+    "Can't refresh. Retrying every $REFRESH_SECONDS s, or press r. Reason: $why"
+}
+
+/// How many cells `text` takes on one line (one per character; the table draws no wide glyphs in values).
+pub fn cells(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// How many rows `text` takes when it wraps at spaces inside `width` cells; a word wider than `width` breaks.
+pub fn wrapped_rows(text: str, width: u64) -> u64 {
+    if width == 0 { return 1 }
+    let rows: u64 = 1
+    let used: u64 = 0
+    for word in text.split(" ") {
+        let n = cells(word)
+        if used == 0 { used = n } else if used + 1 + n <= width { used += 1 + n } else {
+            rows += 1
+            used = n
+        }
+        while used > width {
+            rows += 1
+            used -= width
+        }
+    }
+    rows
+}
+
+/// The line that says how a subscription delivers.
+pub fn delivery_line(row: Row) -> str {
+    "${row.delivery} · ack ${row.ack_seconds} s · backlog ${row.backlog}"
+}
+
+/// Cells the detail pane spends outside its text: two of outer padding, two of border, two of card padding.
+pub const DETAIL_FRAME_WIDTH: u64 = 6
+/// Cells of the label column in the detail pane, and the gap after it.
+pub const DETAIL_LABEL_WIDTH: u64 = 11
+
+/// The rows the detail pane takes for `row` in a terminal `width` cells wide: the border, the name and one
+/// row per wrapped line of each fact.
+pub fn detail_rows(row: Row, width: u64) -> u64 {
+    let inner = if width > DETAIL_FRAME_WIDTH { width - DETAIL_FRAME_WIDTH } else { 1 }
+    let value = if inner > DETAIL_LABEL_WIDTH + 1 { inner - DETAIL_LABEL_WIDTH - 1 } else { 1 }
+    let n: u64 = 2 + wrapped_rows(row.name, inner) + wrapped_rows(short(row.topic), value) + wrapped_rows(delivery_line(row), value)
+    if !row.dead_letter.is_empty() { n += wrapped_rows(row.dead_letter, value) }
+    if !row.filter.is_empty() { n += wrapped_rows(row.filter, value) }
+    n
+}
+
+/// A key hint: the key cap and what it does.
+pub fn cap(key: str, label: str) -> tui.kit.KeyHint {
+    tui.kit.KeyHint { key: key.clone(), label: label.clone() }
+}
+
+/// Cells of the gap between two key hints, and of the padding at both ends of the row.
+priv const HINT_GAP: u64 = 2
+priv const HINT_PADDING: u64 = 2
+
+/// How many of the `head` hints still fit in `width` cells beside every `tail` hint. The first of `head` go
+/// first, so the keys that matter most (the tail) and the ones nearest them stay.
+pub fn hints_fit(head: [tui.kit.KeyHint], tail: [tui.kit.KeyHint], width: u64) -> u64 {
+    let used: u64 = HINT_PADDING
+    let first = true
+    for h in tail {
+        if !first { used += HINT_GAP }
+        used += cells(h.key) + 1 + cells(h.label)
+        first = false
+    }
+    let kept: u64 = 0
+    let i = head.len()
+    while i > 0 {
+        i -= 1
+        let next = used + HINT_GAP + cells(head[i].key) + 1 + cells(head[i].label)
+        if next > width { break }
+        used = next
+        kept += 1
+    }
+    kept
+}
+
+/// Cells the status bar spends on padding, the title and the gap between neighbors.
+priv const STATUS_TITLE: u64 = 12
+priv const STATUS_PROJECT_LABEL: u64 = 10
+
+/// What the status bar shows in `width` cells: 2 is the title, project, state and address, 1 leaves out the
+/// address, 0 keeps only the title and the state. Items go whole or not at all; the address goes first.
+pub fn status_level(width: u64, project: str, addr: str, state: str) -> u64 {
+    let project_w = STATUS_PROJECT_LABEL + cells(project)
+    let base = HINT_PADDING + STATUS_TITLE + cells(state)
+    if width >= base + project_w + cells(addr) + 4 { return 2 }
+    if width >= base + project_w + 3 { return 1 }
+    0
+}

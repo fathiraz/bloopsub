@@ -162,3 +162,124 @@ test "tui a time budget becomes a timespec for the connect" {
     let zero = timespec_of(0)
     assert zero.sec == 0 && zero.nsec == 0
 }
+
+test "tui follow keeps the selected row in view and moves the window the least" {
+    assert follow(0, 0, 10, 30) == 0
+    assert follow(0, 9, 10, 30) == 0
+    assert follow(0, 10, 10, 30) == 1
+    assert follow(1, 1, 10, 30) == 1
+    assert follow(5, 2, 10, 30) == 2
+    assert follow(0, 29, 10, 30) == 20
+}
+
+test "tui follow pulls the window back when the table shrank or everything fits" {
+    assert follow(20, 5, 10, 12) == 2
+    assert follow(3, 0, 10, 8) == 0
+    assert follow(4, 2, 0, 5) == 0
+}
+
+test "tui backlog level tells unknown, empty and waiting apart" {
+    assert backlog_level("-") == Level.Unknown
+    assert backlog_level("0") == Level.Empty
+    assert backlog_level("7") == Level.Waiting
+    assert backlog_level("120") == Level.Waiting
+}
+
+test "tui shown keeps every row for an empty filter and matches names and topics by fuzzy" {
+    let topic_a = "projects/demo-tui/topics/orders"
+    let topic_b = "projects/demo-tui/topics/payments"
+    let a = sub("projects/demo-tui/subscriptions/orders-worker")
+    a.topic = topic_a.clone()
+    let b = sub("projects/demo-tui/subscriptions/audit-log")
+    b.topic = topic_a.clone()
+    let c = sub("projects/demo-tui/subscriptions/payments-hook")
+    c.topic = topic_b
+    let all = rows([a, b, c], .None)
+    assert shown(all, "").len() == 3
+    let by_name = shown(all, "WORK")
+    assert by_name.len() == 1 && by_name[0] == 0
+    let by_topic = shown(all, "orders")
+    assert by_topic.len() == 2 && by_topic[0] == 0 && by_topic[1] == 1
+    let fuzzy = shown(all, "pmh")
+    assert fuzzy.len() == 1 && fuzzy[0] == 2
+    assert shown(all, "zzz").is_empty()
+}
+
+test "tui position says what is on screen and keeps the plural right" {
+    assert position(0, 0, 0, 0) == ""
+    assert position(0, 1, 1, 1) == "1 subscription"
+    assert position(0, 3, 3, 3) == "3 subscriptions"
+    assert position(0, 10, 30, 30) == "1–10 of 30"
+    assert position(20, 30, 30, 30) == "21–30 of 30"
+    assert position(0, 2, 2, 30) == "2 matching (30 in all)"
+    assert position(0, 10, 15, 30) == "1–10 of 15 matching"
+    assert count(1, "message") == "1 message" && count(0, "message") == "0 messages" && count(3, "message") == "3 messages"
+}
+
+test "tui visible notes cap the list and say how many are left out" {
+    let notes: Vec<Note> = []
+    for i in 0..9 { notes.push(Note { kind: NoteKind.Plain, text: "line $i" }) }
+    let few = visible_notes(notes, 20)
+    assert few.len() == 9 && few[8].text == "line 8"
+    let capped = visible_notes(notes, 6)
+    assert capped.len() == 6 && capped[0].text == "line 0" && capped[4].text == "line 4"
+    assert capped[5].text == "… and 4 more" && capped[5].kind == NoteKind.Plain
+}
+
+test "tui the out-of-date line says what failed and how to recover" {
+    let line = stale_line("network: 127.0.0.1:8085: Connection refused")
+    assert line == "Can't refresh. Retrying every 2 s, or press r. Reason: network: 127.0.0.1:8085: Connection refused"
+}
+
+priv fn shop_row(name: str) -> Row {
+    Row { full: "projects/demo-shop/subscriptions/$name", topic: "projects/demo-shop/topics/orders", name: name.clone(), ack_seconds: 10 }
+}
+
+test "tui detail rows count the frame, the lines of a value and the lines a long value wraps to" {
+    let plain = shop_row("orders-worker")
+    assert detail_rows(plain, 100) == 5
+    let dead = shop_row("orders-worker")
+    dead.dead_letter = "orders-dlq"
+    assert detail_rows(dead, 100) == 6
+    let filtered = shop_row("orders-worker")
+    let expr = ""
+    for _ in 0..16 { expr.push("a = \"eu\" OR b = 1 ") }
+    filtered.filter = expr.clone()
+    assert cells(expr) == 288
+    assert wrapped_rows(expr, 82) == 4
+    assert detail_rows(filtered, 100) == 5 + 4
+    assert detail_rows(plain, 40) == 6
+    assert delivery_line(plain) == "pull · ack 10 s · backlog -"
+}
+
+test "tui wrapped rows breaks at spaces and splits a word wider than the line" {
+    assert wrapped_rows("", 10) == 1
+    assert wrapped_rows("one two", 7) == 1
+    assert wrapped_rows("one two", 6) == 2
+    assert wrapped_rows("abcdefghij", 4) == 3
+    assert wrapped_rows("ab abcdefghij", 4) == 4
+}
+
+test "tui hints fit keeps the last keys and drops the first ones that do not fit" {
+    let head = [cap("↑↓", "select"), cap("/", "filter"), cap("p", "publish"), cap("k", "peek"), cap("s", "save")]
+    let tail = [cap("^p", "commands"), cap("?", "keys"), cap("q", "quit")]
+    assert hints_fit(head, tail, 100) == 5
+    assert hints_fit(head, tail, 77) == 5
+    assert hints_fit(head, tail, 76) == 4
+    assert hints_fit(head, tail, 70) == 4
+    assert hints_fit(head, tail, 66) == 4
+    assert hints_fit(head, tail, 65) == 3
+    assert hints_fit(head, tail, 60) == 3
+    assert hints_fit(head, tail, 40) == 1
+    assert hints_fit(head, tail, 20) == 0
+}
+
+test "tui status level drops the address first, then the project" {
+    assert status_level(100, "demo-shop", "127.0.0.1:8085", "● live") == 2
+    assert status_level(57, "demo-shop", "127.0.0.1:8085", "● live") == 2
+    assert status_level(56, "demo-shop", "127.0.0.1:8085", "● live") == 1
+    assert status_level(42, "demo-shop", "127.0.0.1:8085", "● live") == 1
+    assert status_level(41, "demo-shop", "127.0.0.1:8085", "● live") == 0
+    assert status_level(40, "demo-shop", "127.0.0.1:8085", "● live") == 0
+    assert status_level(57, "demo-shop", "127.0.0.1:8085", "○ out of date") == 1
+}

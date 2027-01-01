@@ -89,7 +89,8 @@ test "tui a failed poll keeps the table and says it is out of date" {
     let _ = update(mut s, Msg.Polled { rows: [], failure: "cannot reach 127.0.0.1:8085" })
     let app = screen(mut s)
     assert app.contains("alpha")
-    assert app.contains("out of date: cannot reach 127.0.0.1:8085")
+    assert app.contains("Can't refresh. Retrying every 2 s, or press r.")
+    assert app.contains("cannot reach 127.0.0.1:8085")
 }
 
 test "tui never draws control characters that a server put in a name" {
@@ -117,7 +118,7 @@ test "tui a shorter poll pulls the selection back into the table" {
 
 test "tui taking an idle job keeps the notes and taking a real job clears them" {
     let s = demo_state()
-    s.notes.push("published to events: message 1")
+    s.notes.push(Note { kind: NoteKind.Ok, text: "published to events: message 1" })
     assert s.take_job() is .Idle
     assert s.notes.len() == 1
     let _ = on_key(mut s, key('r'))
@@ -131,7 +132,7 @@ test "tui s asks for a file name, offers setup.json and saves to what is typed" 
     assert on_key(mut s, key('s')) == tui.Action.Redraw
     assert s.mode == Mode.Save
     let app = screen(mut s)
-    assert app.contains("Save the setup to") && app.contains("setup.json")
+    assert app.contains("Save setup") && app.contains("setup.json")
     assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
     assert s.mode == Mode.Browse
     assert s.job is .Save { file, replace } && file == "setup.json" && !replace
@@ -247,4 +248,140 @@ test "tui a save asks first when the file exists and not otherwise" {
         assert u.save_allowed("there.json", true)
         assert u.mode == Mode.Browse
     }
+}
+
+priv fn ctrl(code: u32) -> terminal.Event { terminal.Event.Key { code: code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS } }
+
+priv fn many_state(n: u64) -> State {
+    let subs: Vec<google.pubsub.v1.Subscription> = []
+    for i in 0..n {
+        subs.push(google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/sub-$i", topic: "projects/demo-tui/topics/events", ack_deadline_seconds: 10 })
+    }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows(subs, .None), failure: "" })
+    s
+}
+
+test "tui slash filters as you type, enter keeps the filter and escape clears it" {
+    let s = demo_state()
+    assert on_key(mut s, key('/')) == tui.Action.Redraw && s.mode == Mode.Filter
+    let _ = on_key(mut s, key('b'))
+    assert s.filter == "b" && shown(s.table.rows, s.filter).len() == 1
+    let app = screen(mut s)
+    assert app.contains("bravo") && !app.contains("alpha")
+    assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.mode == Mode.Browse && s.filter == "b"
+    assert on_key(mut s, key(terminal.KEY_ESCAPE)) == tui.Action.Redraw && s.filter.is_empty()
+    assert screen(mut s).contains("alpha")
+    assert on_key(mut s, key(terminal.KEY_ESCAPE)) == tui.Action.None
+    let _ = on_key(mut s, key('/'))
+    let _ = on_key(mut s, key('b'))
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.mode == Mode.Browse && s.filter.is_empty()
+}
+
+test "tui the keys act on the row that the filter shows" {
+    let s = demo_state()
+    let _ = on_key(mut s, key('/'))
+    let _ = on_key(mut s, key('b'))
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.selected == 0
+    let _ = on_key(mut s, key('p'))
+    assert s.target is .Some(row) && row.name == "bravo"
+}
+
+test "tui arrows move the selection while the filter box is open" {
+    let s = demo_state()
+    let _ = on_key(mut s, key('/'))
+    assert on_key(mut s, key(terminal.KEY_DOWN)) == tui.Action.Redraw && s.selected == 1 && s.mode == Mode.Filter
+    assert on_key(mut s, key(terminal.KEY_UP)) == tui.Action.Redraw && s.selected == 0
+}
+
+test "tui a filter that hides the selected row starts over at the top of what is left" {
+    let s = many_state(30)
+    for _ in 0..12 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    assert s.selected == 12
+    let _ = on_key(mut s, key('/'))
+    for c in "sub-2".chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, key(code))
+    }
+    assert s.selected == 0 && s.top == 0
+}
+
+test "tui page keys, home and end move the selection and stop at the ends" {
+    let s = many_state(30)
+    s.page = 10
+    assert on_key(mut s, key(terminal.KEY_PAGE_DOWN)) == tui.Action.Redraw && s.selected == 10
+    let _ = on_key(mut s, key(terminal.KEY_PAGE_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_PAGE_DOWN))
+    assert s.selected == 29
+    assert on_key(mut s, key(terminal.KEY_PAGE_DOWN)) == tui.Action.None
+    assert on_key(mut s, key(terminal.KEY_PAGE_UP)) == tui.Action.Redraw && s.selected == 19
+    assert on_key(mut s, key(terminal.KEY_HOME)) == tui.Action.Redraw && s.selected == 0
+    assert on_key(mut s, key(terminal.KEY_HOME)) == tui.Action.None
+    assert on_key(mut s, key(terminal.KEY_END)) == tui.Action.Redraw && s.selected == 29
+}
+
+test "tui ctrl p opens the command list, typing narrows it and enter runs the command" {
+    let s = demo_state()
+    assert on_key(mut s, ctrl('p')) == tui.Action.Redraw && s.mode == Mode.Palette && s.job is .Idle
+    let app = screen(mut s)
+    assert app.contains("Commands") && app.contains("Refresh") && app.contains("Switch theme") && app.contains("Quit")
+    for c in "pub".chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, key(code))
+    }
+    assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.mode == Mode.Compose && s.target is .Some(_)
+}
+
+test "tui the real ctrl p byte from a terminal opens the command list" {
+    let s = demo_state()
+    let app = tui.TestApp.new<Msg>(100, 16)
+    let events = app.feed_bytes([16u8])
+    assert events.len() == 1
+    assert on_key(mut s, events[0]) == tui.Action.Redraw && s.mode == Mode.Palette
+}
+
+test "tui the command list moves with the arrows and escape closes it without running anything" {
+    let s = demo_state()
+    let _ = on_key(mut s, ctrl('p'))
+    assert on_key(mut s, key(terminal.KEY_DOWN)) == tui.Action.Redraw && s.pick == 1
+    assert on_key(mut s, key(terminal.KEY_UP)) == tui.Action.Redraw && s.pick == 0
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    assert on_key(mut s, key(terminal.KEY_ESCAPE)) == tui.Action.Redraw
+    assert s.mode == Mode.Browse && s.job is .Idle
+    let _ = on_key(mut s, ctrl('p'))
+    assert s.pick == 0
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.mode == Mode.Browse && s.job is .Refresh
+}
+
+test "tui a command from the list that needs a subscription does nothing on an empty table but closes the list" {
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = on_key(mut s, ctrl('p'))
+    for c in "pub".chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, key(code))
+    }
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.mode == Mode.Browse && s.job is .Idle
+}
+
+test "tui question mark and F1 open the key list and any key closes it" {
+    let s = demo_state()
+    assert on_key(mut s, key('?')) == tui.Action.Redraw && s.mode == Mode.Help
+    let app = screen(mut s)
+    assert app.contains("Keys") && app.contains("Show keys") && app.contains("PgUp")
+    assert on_key(mut s, key('q')) == tui.Action.Redraw
+    assert s.mode == Mode.Browse && s.job is .Idle
+    assert on_key(mut s, key(terminal.KEY_F1)) == tui.Action.Redraw && s.mode == Mode.Help
+}
+
+test "tui t switches between the dark and the light theme" {
+    let s = demo_state()
+    assert s.dark
+    assert on_key(mut s, key('t')) == tui.Action.Redraw && !s.dark
+    assert on_key(mut s, key('t')) == tui.Action.Redraw && s.dark
 }

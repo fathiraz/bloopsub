@@ -7,7 +7,7 @@ pub enum Msg {
 }
 
 @derive(Copy, Eq)
-pub enum Mode { Browse, Compose, Confirm, Save, Replace }
+pub enum Mode { Browse, Compose, Confirm, Save, Replace, Filter, Palette, Help }
 
 /// A call the screen wants made; `main` makes it, because the calls need the network.
 pub enum Job { Idle, Refresh, Publish { topic: str, text: str }, Peek { row: Row }, Save { file: str, replace: bool } }
@@ -25,14 +25,23 @@ pub struct State {
     pub target: Option<Row>,
     /// The file a save found already there, while the screen asks whether to replace it.
     pub file: str,
-    /// The outcome of the last publish or peek, for the lines under the table.
-    pub notes: Vec<str>,
+    /// The outcome of the last publish, peek or save, for the lines under the table.
+    pub notes: Vec<Note>,
+    /// The first row on screen and how many rows fit. `draw` sets both, because only the screen knows its size.
+    pub top: u64,
+    pub page: u64,
+    /// What the filter box asked for, kept after the box closes, and which theme the screen wears.
+    pub filter: str,
+    pub dark: bool,
+    /// The highlighted entry of the command list.
+    pub pick: u64,
 }
 
 pub fn State.new(project: str, addr: str) -> State {
     State {
         project: project.clone(), addr: addr.clone(), table: Table {}, selected: 0, mode: Mode.Browse,
         input: tui.TextInputState.single_line(), job: Job.Idle, target: .None, file: "", notes: [],
+        top: 0, page: 10, filter: "", dark: true, pick: 0,
     }
 }
 
@@ -49,7 +58,8 @@ pub fn update(mut s: State, msg: Msg) -> tui.Action {
         Msg.Polled { rows, failure } => {
             let fresh: Option<Vec<Row>> = if failure.is_empty() { .Some(rows.clone()) } else { .None }
             s.table = Table.settle(s.table, fresh, failure)
-            let last = if s.table.rows.is_empty() { 0 } else { s.table.rows.len() - 1 }
+            let n = shown(s.table.rows, s.filter).len()
+            let last = if n == 0 { 0 } else { n - 1 }
             if s.selected > last { s.selected = last }
             tui.Action.Redraw
         },
@@ -73,9 +83,11 @@ pub fn State.save_allowed(mut s: State, file: str, replace: bool) -> bool needs 
     true
 }
 
-/// The selected row, if the table has one.
+/// The selected row, if the table shows one. The selection counts the rows the filter lets through.
 priv fn chosen(s: State) -> Option<Row> {
-    let row: Option<Row> = s.table.rows.get_cloned(s.selected)
+    let at: Option<u64> = shown(s.table.rows, s.filter).get_cloned(s.selected)
+    let .Some(i) = at else { return .None }
+    let row: Option<Row> = s.table.rows.get_cloned(i)
     row
 }
 
@@ -84,9 +96,15 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         terminal.Event.Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return tui.Action.None }
             match s.mode {
-                Mode.Browse => browse_key(mut s, code),
+                Mode.Browse => browse_key(mut s, ev, code),
                 Mode.Compose => compose_key(mut s, code, mods, kind),
                 Mode.Save => compose_key(mut s, code, mods, kind),
+                Mode.Filter => filter_key(mut s, code, mods, kind),
+                Mode.Palette => palette_key(mut s, code, mods, kind),
+                Mode.Help => {
+                    s.mode = Mode.Browse
+                    tui.Action.Redraw
+                },
                 Mode.Replace => {
                     s.mode = Mode.Browse
                     if code == 'y' { s.job = Job.Save { file: s.file.clone(), replace: true } }
@@ -105,41 +123,155 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
 }
 
-priv fn browse_key(mut s: State, code: u32) -> tui.Action {
-    if code == 'q' { return tui.Action.Quit }
-    if code == 'r' {
-        s.job = Job.Refresh
+/// Moves the selection to row `to` of the rows shown, or to the last one when `to` is past it.
+priv fn move_to(mut s: State, to: u64) -> tui.Action {
+    let n = shown(s.table.rows, s.filter).len()
+    if n == 0 { return tui.Action.None }
+    let at = if to > n - 1 { n - 1 } else { to }
+    if at == s.selected { return tui.Action.None }
+    s.selected = at
+    tui.Action.Redraw
+}
+
+/// Where an arrow, page, home or end key sends the selection, or none for any other key.
+priv fn nav_target(s: State, code: u32) -> Option<u64> {
+    if code == terminal.KEY_UP { return .Some(if s.selected == 0 { 0 } else { s.selected - 1 }) }
+    if code == terminal.KEY_DOWN { return .Some(s.selected + 1) }
+    if code == terminal.KEY_PAGE_UP { return .Some(if s.selected > s.page { s.selected - s.page } else { 0 }) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(s.selected + s.page) }
+    if code == terminal.KEY_HOME { return .Some(0) }
+    if code == terminal.KEY_END { return .Some(std.u64.MAX) }
+    .None
+}
+
+/// A new filter starts the list over at its top.
+priv fn set_filter(mut s: State, text: str) {
+    s.filter = text.clone()
+    s.selected = 0
+    s.top = 0
+}
+
+/// Does what `cmd` says. The keys and the command list both come here, so they cannot drift apart.
+priv fn run_command(mut s: State, cmd: Command) -> tui.Action {
+    match cmd {
+        Command.Quit => tui.Action.Quit,
+        Command.Refresh => {
+            s.job = Job.Refresh
+            tui.Action.Redraw
+        },
+        Command.Theme => {
+            s.dark = !s.dark
+            tui.Action.Redraw
+        },
+        Command.Help => {
+            s.mode = Mode.Help
+            tui.Action.Redraw
+        },
+        Command.Filter => {
+            let current = s.filter.clone()
+            s.input.set_text(current)
+            s.mode = Mode.Filter
+            tui.Action.Redraw
+        },
+        Command.Save => {
+            s.input.set_text("setup.json")
+            s.mode = Mode.Save
+            tui.Action.Redraw
+        },
+        Command.Publish => {
+            let .Some(row) = chosen(s) else { return tui.Action.None }
+            s.input.clear()
+            s.target = .Some(row.clone())
+            s.mode = Mode.Compose
+            tui.Action.Redraw
+        },
+        Command.Peek => {
+            let .Some(row) = chosen(s) else { return tui.Action.None }
+            if peek_plan(row).warn_dead_letter {
+                s.target = .Some(row.clone())
+                s.mode = Mode.Confirm
+            } else {
+                s.job = Job.Peek { row: row.clone() }
+            }
+            tui.Action.Redraw
+        },
+    }
+}
+
+priv fn browse_key(mut s: State, ev: terminal.Event, code: u32) -> tui.Action {
+    if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) {
+        s.input.clear()
+        s.pick = 0
+        s.mode = Mode.Palette
         return tui.Action.Redraw
     }
+    if code == terminal.KEY_F1 { return run_command(mut s, Command.Help) }
+    if code == terminal.KEY_ESCAPE {
+        if s.filter.is_empty() { return tui.Action.None }
+        set_filter(mut s, "")
+        return tui.Action.Redraw
+    }
+    let to: Option<u64> = nav_target(s, code)
+    if to is .Some(at) { return move_to(mut s, at) }
+    let cmd: Option<Command> = command_key(code)
+    let .Some(c) = cmd else { return tui.Action.None }
+    run_command(mut s, c)
+}
+
+/// The filter box: the table narrows as you type, enter keeps the filter and escape drops it.
+priv fn filter_key(mut s: State, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        set_filter(mut s, "")
+        s.input.clear()
+        s.mode = Mode.Browse
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        s.input.clear()
+        s.mode = Mode.Browse
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        let to: Option<u64> = nav_target(s, code)
+        let .Some(at) = to else { return tui.Action.None }
+        return move_to(mut s, at)
+    }
+    if s.input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind }) == tui.InputAction.Changed {
+        let text = s.input.text()
+        set_filter(mut s, text)
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+/// The command list: arrows pick, enter runs the picked command, escape closes it.
+priv fn palette_key(mut s: State, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.input.clear()
+        s.mode = Mode.Browse
+        return tui.Action.Redraw
+    }
+    let list = palette_matches(s.input.text())
+    if code == terminal.KEY_ENTER {
+        let at: Option<u64> = list.get_cloned(s.pick)
+        s.input.clear()
+        s.pick = 0
+        s.mode = Mode.Browse
+        let .Some(i) = at else { return tui.Action.Redraw }
+        return run_command(mut s, command_of(i.to_u32()))
+    }
     if code == terminal.KEY_UP {
-        if s.selected == 0 { return tui.Action.None }
-        s.selected -= 1
+        if s.pick == 0 { return tui.Action.None }
+        s.pick -= 1
         return tui.Action.Redraw
     }
     if code == terminal.KEY_DOWN {
-        if s.selected + 1 >= s.table.rows.len() { return tui.Action.None }
-        s.selected += 1
+        if s.pick + 1 >= list.len() { return tui.Action.None }
+        s.pick += 1
         return tui.Action.Redraw
     }
-    if code == 's' {
-        s.input.set_text("setup.json")
-        s.mode = Mode.Save
-        return tui.Action.Redraw
-    }
-    let .Some(row) = chosen(s) else { return tui.Action.None }
-    if code == 'p' {
-        s.input.clear()
-        s.target = .Some(row.clone())
-        s.mode = Mode.Compose
-        return tui.Action.Redraw
-    }
-    if code == 'k' {
-        if peek_plan(row).warn_dead_letter {
-            s.target = .Some(row.clone())
-            s.mode = Mode.Confirm
-        } else {
-            s.job = Job.Peek { row: row.clone() }
-        }
+    if s.input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind }) == tui.InputAction.Changed {
+        s.pick = 0
         return tui.Action.Redraw
     }
     tui.Action.None
@@ -169,73 +301,3 @@ priv fn compose_key(mut s: State, code: u32, mods: u8, kind: u8) -> tui.Action {
     if s.input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind }) == tui.InputAction.Changed { tui.Action.Redraw } else { tui.Action.None }
 }
 
-priv fn pad(text: str, width: u64) -> str {
-    let out = text.clone()
-    let n: u64 = 0
-    for _ in text.chars() { n += 1 }
-    while n < width {
-        out.push(" ")
-        n += 1
-    }
-    out
-}
-
-priv fn line(row: Row, marked: bool) -> str {
-    let mark = if marked { "> " } else { "  " }
-    let dead = if row.dead_letter.is_empty() { "" } else { "  dead-letter ${row.dead_letter}" }
-    let filter = if row.filter.is_empty() { "" } else { "  filter ${row.filter}" }
-    "$mark${pad(row.name, 26)}${pad(row.delivery, 6)}${pad("${row.ack_seconds}s", 6)}${pad(row.backlog, 8)}$dead$filter"
-}
-
-pub fn draw(mut s: State, mut v: tui.View<Msg>) {
-    v.col(tui.Box { padding: .all(1) }) { mut v =>
-        v.text_untrusted("bloopsub-tui   ${s.addr}   project ${s.project}", .{ bold: true })
-        v.text("  ${pad("subscription", 26)}${pad("kind", 6)}${pad("ack", 6)}${pad("backlog", 8)}", .{ dim: true })
-        let i: u64 = 0
-        for row in s.table.rows {
-            v.text_untrusted(line(row, i == s.selected))
-            i += 1
-        }
-        if s.table.rows.is_empty() { v.text("no subscriptions in this project", .{ dim: true }) }
-        if !s.table.stale.is_empty() { v.text_untrusted("out of date: ${s.table.stale}", .{ dim: true }) }
-        for note in s.notes { v.text_untrusted(note) }
-        v.text("up/down select   r refresh   p publish   k peek   s save setup   q quit", .{ dim: true })
-        if s.mode == Mode.Compose { compose_modal(mut s, mut v) }
-        if s.mode == Mode.Save { save_modal(mut s, mut v) }
-        if s.mode == Mode.Confirm { confirm_modal(s, mut v) }
-        if s.mode == Mode.Replace { replace_modal(s, mut v) }
-    }
-}
-
-priv fn compose_modal(mut s: State, mut v: tui.View<Msg>) {
-    let .Some(row) = s.target.clone() else { return }
-    tui.kit.modal(mut v, "compose", "Publish a message") { mut v =>
-        v.text_untrusted("to topic ${short(row.topic)}")
-        tui.text_input(mut v, "message", mut s.input, "message text")
-        v.text("enter sends   esc cancels", .{ dim: true })
-    }
-}
-
-priv fn confirm_modal(s: State, mut v: tui.View<Msg>) {
-    let .Some(row) = s.target.clone() else { return }
-    tui.kit.modal(mut v, "confirm", "Peek at messages?") { mut v =>
-        v.text_untrusted("Subscription ${short(row.full)}.")
-        v.text("Peeking counts as a delivery attempt for each message,")
-        v.text_untrusted("so they can be forwarded to the dead-letter topic ${row.dead_letter}.")
-        v.text("y peeks   any other key cancels", .{ dim: true })
-    }
-}
-
-priv fn replace_modal(s: State, mut v: tui.View<Msg>) {
-    tui.kit.modal(mut v, "replace", "Replace the file?") { mut v =>
-        v.text_untrusted("${s.file} exists.")
-        v.text("y replaces it   any other key cancels", .{ dim: true })
-    }
-}
-
-priv fn save_modal(mut s: State, mut v: tui.View<Msg>) {
-    tui.kit.modal(mut v, "save", "Save the setup to") { mut v =>
-        tui.text_input(mut v, "file", mut s.input, "setup.json")
-        v.text("enter saves   esc cancels", .{ dim: true })
-    }
-}

@@ -1,0 +1,51 @@
+namespace bloopsub.tui
+
+/// What the user can ask for, by key or from the command palette.
+@derive(Copy, Eq, Show)
+pub enum Command { Refresh, Publish, Peek, Save, Filter, Theme, Help, Quit }
+
+/// The palette list. An entry's `id` is its position, and `command_of` gives the command at that position.
+pub fn commands() -> Vec<tui.CommandSpec> {
+    [
+        tui.CommandSpec { id: 0, title: "Refresh", hint: "read the project again", shortcut: "r", group: "Project" },
+        tui.CommandSpec { id: 1, title: "Publish a message", hint: "to the topic of the selected subscription", shortcut: "p", group: "Subscription" },
+        tui.CommandSpec { id: 2, title: "Peek at messages", hint: "look without acknowledging", shortcut: "k", group: "Subscription" },
+        tui.CommandSpec { id: 3, title: "Save the setup", hint: "write topics and subscriptions to a file", shortcut: "s", group: "Project" },
+        tui.CommandSpec { id: 4, title: "Filter subscriptions", hint: "show only the names that match", shortcut: "/", group: "View" },
+        tui.CommandSpec { id: 5, title: "Switch theme", hint: "dark or light", shortcut: "t", group: "View" },
+        tui.CommandSpec { id: 6, title: "Show keys", hint: "every key and command", shortcut: "?", group: "View" },
+        tui.CommandSpec { id: 7, title: "Quit", hint: "leave bloopsub-tui", shortcut: "q", group: "App" },
+    ]
+}
+
+pub fn command_of(id: u32) -> Command {
+    match id {
+        0 => Command.Refresh,
+        1 => Command.Publish,
+        2 => Command.Peek,
+        3 => Command.Save,
+        4 => Command.Filter,
+        5 => Command.Theme,
+        6 => Command.Help,
+        _ => Command.Quit,
+    }
+}
+
+/// The command a key stands for, read off the shortcuts in the palette list so the two cannot disagree.
+pub fn command_key(code: u32) -> Option<Command> {
+    let list = commands()
+    for spec in list {
+        for ch in spec.shortcut.chars() {
+            let c: u32 = ch
+            if c == code { return .Some(command_of(spec.id)) }
+        }
+    }
+    .None
+}
+
+/// The palette entries that `query` matches, best first; an empty query lists them all in order.
+pub fn palette_matches(query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    tui.filter_commands(commands(), query, mut out)
+    out
+}
