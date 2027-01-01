@@ -38,8 +38,10 @@ OpenTelemetry export is a bloopsub extension that the Java emulator does not hav
 `OTEL_EXPORTER_OTLP_*` variable has a value. It never changes what a client sees. When it is on, bloopsub posts OTLP
 over plain HTTP to a collector on `127.0.0.1` or `localhost` (`localhost` is sent as `127.0.0.1`): spans named `publish`,
 `deliver` and `settle`, joined to the publisher's trace through its `googclient_traceparent` attribute, and the metrics
-`bloopsub.messages.published`, `bloopsub.messages.delivered`, `bloopsub.messages.settled` (with an outcome) and
-`bloopsub.subscription.backlog`. Spans and metrics carry names, message IDs, sizes and counts, never message data,
+`bloopsub.messages.published`, `bloopsub.messages.delivered`, `bloopsub.messages.settled` (with an outcome: `acked`, `nacked` or `expired` for how a delivery ended, and
+`dead_lettered` for a message forwarded to its dead-letter topic, counted on top of its last delivery, which ended as
+`nacked` or `expired`) and `bloopsub.subscription.backlog`, the latest snapshot the server took, which is at most one
+metric interval old and never taken more than once a second. Spans and metrics carry names, message IDs, sizes and counts, never message data,
 attribute values or push URLs. Any other host, gRPC or an IPv6 address turns telemetry off, and an unusable metrics
 setting (`http/json`, which only traces support, or a bad `OTEL_METRIC_EXPORT_INTERVAL`) turns metrics off and keeps
 spans; each prints one line on stderr and the server starts anyway. One export waits at most 2 s, whatever

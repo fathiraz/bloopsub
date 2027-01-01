@@ -139,6 +139,11 @@ test "serve snapshots backlogs at the metric interval, and never when metrics ar
     let base = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
     assert interval_for([base.clone()])? == 60_000_000_000
     assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "5000")])? == 5_000_000_000
+    // Snapshots walk every subscription on the server's own thread, so they are never made more than once a second,
+    // whatever metric interval is asked for.
+    assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "1")])? == 1_000_000_000
+    assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "999")])? == 1_000_000_000
+    assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "1000")])? == 1_000_000_000
     // A bad interval or a protocol metrics cannot use turns metrics off, so there is nothing to snapshot for.
     assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "0")])? == 0
     assert interval_for([base.clone(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")])? == 0

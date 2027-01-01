@@ -3,10 +3,17 @@ namespace bloopsub.telemetry
 /// How long the worker waits for an event before it looks at the clock again.
 priv const WAIT_NS: u64 = 50_000_000
 
-/// Exports what `tally` holds as metrics, and says how many exports failed: 0 or 1.
-priv fn send_metrics(mut exporter: otel.http.Exporter, tally: Tally, service: str, start_ns: u64, now_ns: u64) -> u64
+/// Nanoseconds since 1970 by the wall clock, which is what a metric point is stamped with. `Clock.now()` is a monotonic
+/// reading from an arbitrary point, good for timers and never for a date. Never negative.
+priv fn unix_ns() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() }
+}
+
+/// Exports what `tally` holds as metrics, counted from `start_unix_ns`, and says how many exports failed: 0 or 1.
+priv fn send_metrics(mut exporter: otel.http.Exporter, tally: Tally, service: str, start_unix_ns: u64) -> u64
     needs { http.Client, std.sys.Clock } {
-    let sent: Option<otel.ExportMetricsResponse> = try exporter.export_metrics(metrics_request(tally, service, start_ns, now_ns))
+    let sent: Option<otel.ExportMetricsResponse> = try exporter.export_metrics(metrics_request(tally, service, start_unix_ns, unix_ns()))
     if sent.is_none() { 1 } else { 0 }
 }
 
@@ -29,9 +36,9 @@ pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broke
         .None => otel.http.Config {},
     })
     let tally = new_tally()
-    let start_ns = std.sys.Clock.now()
+    let started_unix_ns = unix_ns()
     let every_ns = settings.metrics_every_ms * 1_000_000
-    let next_metrics = start_ns + every_ns
+    let next_metrics = std.sys.Clock.now() + every_ns
     let failed: u64 = 0
     provide { http.LiteralLookup, tls.Disabled, http.ClientFetch(fetch) } {
         loop {
@@ -44,7 +51,7 @@ pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broke
                 .Err(.Closed) => {
                     let flushed: Option<otel.BatchStats> = try exporter.flush_all(mut pending)
                     if flushed.is_none() { failed += 1 }
-                    if metrics_on { failed += send_metrics(mut metrics_exporter, tally, settings.service, start_ns, std.sys.Clock.now()) }
+                    if metrics_on { failed += send_metrics(mut metrics_exporter, tally, settings.service, started_unix_ns) }
                     return failed
                 },
             }
@@ -55,7 +62,7 @@ pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broke
             }
             if metrics_on && now >= next_metrics {
                 next_metrics = now + every_ns
-                failed += send_metrics(mut metrics_exporter, tally, settings.service, start_ns, now)
+                failed += send_metrics(mut metrics_exporter, tally, settings.service, started_unix_ns)
             }
         }
     }

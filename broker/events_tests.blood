@@ -128,6 +128,41 @@ test "broker records a dead-lettered message as settled once it is forwarded" {
     }
 }
 
+test "broker records a dead-lettered message's last delivery ending and its forward as two settles" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        lease_setup(mut b, [])?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: DEST })?
+        dlq_sub(mut b, L_SUB_A, L_TOPIC, DEST)?
+        // The forward happens only when the dead-letter topic has a subscription to receive it.
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: PUSH_SUB, topic: DEST })?
+        b.observe()
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: L_TOPIC, messages: [secret_msg([])] })?
+        exhaust(mut b, L_SUB_A)?
+        let delivered: u64 = 0
+        let acked: u64 = 0
+        let nacked: u64 = 0
+        let expired: u64 = 0
+        let dead_lettered: u64 = 0
+        for e in b.take_events() {
+            match e {
+                .Delivered { .. } => delivered += 1,
+                .Settled { outcome, .. } => match outcome {
+                    .Acked => acked += 1,
+                    .Nacked => nacked += 1,
+                    .Expired => expired += 1,
+                    .DeadLettered => dead_lettered += 1,
+                },
+                .Published { .. } | .Backlog { .. } => {},
+            }
+        }
+        // Five deliveries, each ending once (four nacks and an expiry); the forward to the dead-letter topic is a sixth
+        // settle, `dead_lettered`, on top of the last delivery's own nack. So dead_lettered counts messages forwarded,
+        // and the other three outcomes add up to the deliveries.
+        assert "$delivered $acked $nacked $expired $dead_lettered" == "5 0 4 1 1"
+    }
+}
+
 test "broker accepts a publish whose trace header is not a traceparent" {
     provide { std.sys.Clock.Test } {
         let b = watched(true)?

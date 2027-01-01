@@ -289,7 +289,7 @@ test "telemetry spans carry only the allowed attribute keys" {
 }
 
 priv fn backlog_in(sub: str, n: u64) -> bloopsub.broker.Event {
-    bloopsub.broker.Event.Backlog { subscription: sub.clone(), backlog: n }
+    bloopsub.broker.Event.Backlog { backlogs: [(sub.clone(), n)] }
 }
 
 test "telemetry worker exports counters and backlog as metrics" {
@@ -326,5 +326,13 @@ test "telemetry worker waits a whole interval before the first metrics export" {
         assert body.contains("bloopsub.messages.published")
         // Metrics are not exported as soon as there is something to count; the first goes out one interval after start.
         assert std.sys.Clock.now() - started >= 550_000_000
+    }
+}
+
+test "telemetry stamps metrics with Unix time, not the monotonic clock" {
+    provide { std.sys.Host } {
+        // 2017-07-14 in nanoseconds. A wall clock reads later than this; a monotonic reading counts from an arbitrary
+        // point such as boot, so it never does, and a metric stamped with it is dated days after 1970.
+        assert unix_ns() > 1_500_000_000_000_000_000
     }
 }

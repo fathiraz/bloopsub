@@ -15,26 +15,49 @@ priv fn backlogs_under(b: Broker, prefix: str) -> Vec<(str, u64)> {
         if name.starts_with(prefix) { names.push(name.clone()) }
     }
     names.sort()
+    let held = held_counts(b)
     let out: Vec<(str, u64)> = []
-    for name in names { out.push((name.clone(), backlog_count(b, name))) }
+    for name in names { out.push((name.clone(), count_in(b, name, held))) }
     out
 }
 
-/// How many messages `backlog` would list for `name`, counted without building the list. A test keeps the two in
-/// step.
-priv fn backlog_count(b: Broker, name: str) -> u64 {
+/// What the broker holds outside a subscription's queue and leases, counted per subscription: messages waiting out a
+/// retry delay, and messages parked behind an ordering key (by the generation of their subscription).
+priv struct Held {
+    retrying: Map<str, u64>
+    parked: Map<str, u64>
+}
+
+/// One pass over the retry and the parked tables, so a snapshot costs the size of the broker and not its size times the
+/// number of subscriptions.
+priv fn held_counts(b: Broker) -> Held {
+    let retrying: Map<str, u64> = Map.new()
+    for seq in b.retries.keys_view() {
+        if b.retries.get_view(seq) is .Some(r) { retrying.insert(r.sub.clone(), (retrying.lookup(r.sub) ?? 0) + 1) }
+    }
+    let parked: Map<str, u64> = Map.new()
+    for slot in b.blocked.keys_view() {
+        // A slot is "<generation>:<key>".
+        let generation = slot[0..(slot.find(":") ?? slot.len())].clone()
+        if b.blocked.get_view(slot) is .Some(ids) { parked.insert(generation.clone(), (parked.lookup(generation) ?? 0) + ids.len()) }
+    }
+    Held { retrying, parked }
+}
+
+/// How many messages `name` holds, given the counts of what the broker holds for every subscription.
+priv fn count_in(b: Broker, name: str, held: Held) -> u64 {
     let n: u64 = 0
     if b.queues.get_view(name) is .Some(q) { n += q.len() }
-    n += ordering_parked(b, b.generations.lookup(name) ?? 0).len()
+    n += held.parked.lookup("${b.generations.lookup(name) ?? 0}") ?? 0
     if b.sub_leases.get_view(name) is .Some(active) {
         for seq in active.items_view() {
             if b.leases.get_view(seq).is_some() { n += 1 }
         }
     }
-    for seq in b.retries.keys_view() {
-        if b.retries.get_view(seq) is .Some(r) {
-            if r.sub == name { n += 1 }
-        }
-    }
+    n += held.retrying.lookup(name) ?? 0
     n
 }
+
+/// How many messages `backlog` would list for `name`, counted without building the list. A test keeps the two in
+/// step.
+priv fn backlog_count(b: Broker, name: str) -> u64 { count_in(b, name, held_counts(b)) }

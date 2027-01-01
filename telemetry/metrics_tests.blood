@@ -16,8 +16,9 @@ priv fn settled_on(sub: str, outcome: bloopsub.broker.Outcome) -> bloopsub.broke
     bloopsub.broker.Event.Settled { subscription: sub.clone(), id: "1", outcome, traceparent: "" }
 }
 
-priv fn backlog_of(sub: str, n: u64) -> bloopsub.broker.Event {
-    bloopsub.broker.Event.Backlog { subscription: sub.clone(), backlog: n }
+/// One snapshot of the whole server: every subscription it holds, with its backlog.
+priv fn snapshot_of(backlogs: [(str, u64)]) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Backlog { backlogs: backlogs.to_vec() }
 }
 
 /// `name=value` of each data point of the metric called `name`, the attributes after it as `[key=value]`, in order.
@@ -91,15 +92,18 @@ test "telemetry counters are cumulative and monotonic, stamped from the start of
     assert points(metrics_request(t, "svc", 1_000, 9_000), "bloopsub.messages.published") == "2 messaging.destination.name=$T1;"
 }
 
-test "telemetry backlog is a gauge of the latest value per subscription" {
+test "telemetry backlog is a gauge of the latest snapshot, and a subscription that left it is gone" {
     let t = new_tally()
-    tally_count(mut t, backlog_of(S1, 7))
-    tally_count(mut t, backlog_of(S2, 1))
-    tally_count(mut t, backlog_of(S1, 3))
+    tally_count(mut t, snapshot_of([(S1, 7), (S2, 1)]))
+    tally_count(mut t, snapshot_of([(S1, 3)]))
     let req = metrics_request(t, "svc", 1_000, 5_000)
-    assert points(req, "bloopsub.subscription.backlog") == "3 messaging.destination.name=$S1;1 messaging.destination.name=$S2;"
+    // S2 is not in the latest snapshot (deleted since), so it is not reported at its old value.
+    assert points(req, "bloopsub.subscription.backlog") == "3 messaging.destination.name=$S1;"
     let metric = req.resource_metrics[0].scope_metrics[0].metrics[0].clone()
     let .Gauge(_) = metric.data else { assert false }
+    // An empty snapshot is a server with no subscriptions left: the gauge goes away.
+    tally_count(mut t, snapshot_of([]))
+    assert metrics_request(t, "svc", 1_000, 5_000).resource_metrics.is_empty()
 }
 
 test "telemetry has nothing to export before anything happened" {

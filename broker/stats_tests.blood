@@ -92,3 +92,39 @@ test "broker all_backlogs lists every subscription of every project, by name" {
         assert shown(b, "demo-pol") == "$P_SUB_A=2;$P_SUB_B=2;"
     }
 }
+
+test "broker all_backlogs gives each subscription its own parked and retrying messages" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let ord_x = "projects/demo-pol/subscriptions/ord-x"
+        let ord_y = "projects/demo-pol/subscriptions/ord-y"
+        let retry_z = "projects/demo-pol/subscriptions/retry-z"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: ord_x.clone(), topic: P_TOPIC, enable_message_ordering: true })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: ord_y.clone(), topic: P_TOPIC, enable_message_ordering: true })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: retry_z.clone(), topic: P_TOPIC, retry_policy: rpol(rdur(10, 0), rdur(25, 0)),
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("m1", "K"), ord_msg("m2", "K"), ord_msg("m3", "K")],
+        })?
+        // Ordered x: m1 leased, m2 and m3 parked behind it. Ordered y: the same.
+        assert lease_pull_pol(mut b, ord_x, 1)?.len() == 1
+        assert lease_pull_pol(mut b, ord_x, 1)?.len() == 0
+        assert lease_pull_pol(mut b, ord_y, 1)?.len() == 1
+        assert lease_pull_pol(mut b, ord_y, 1)?.len() == 0
+        // Retry z: one message nacked into a delayed redelivery, two still queued.
+        for _ in 0..5 {
+            if b.retries.len() == 1 { break }
+            let got = lease_pull_pol(mut b, retry_z, 1)?
+            b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+                subscription: retry_z.clone(), ack_ids: [got[0].ack_id.clone()], ack_deadline_seconds: 0,
+            })?
+        }
+        assert b.retries.len() == 1
+        let shown_all = ""
+        for (name, n) in b.all_backlogs() { shown_all.push("$name=$n;") }
+        assert shown_all == "$ord_x=3;$ord_y=3;$retry_z=3;"
+        for sub in [ord_x, ord_y, retry_z] { assert backlog_count(b, sub) == backlog(b, sub).len() }
+    }
+}

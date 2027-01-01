@@ -13,12 +13,15 @@ pub enum Event {
     Published { topic: str, id: str, bytes: u64, traceparent: str }
     Delivered { subscription: str, id: str, bytes: u64, attempt: i32, traceparent: str }
     Settled { subscription: str, id: str, outcome: Outcome, traceparent: str }
-    /// A snapshot of how many messages a subscription holds. The server makes these on a timer; the broker never does.
-    Backlog { subscription: str, backlog: u64 }
+    /// A snapshot of how many messages every subscription holds, by name. The server makes these on a timer; the broker
+    /// never does. It is one event for the whole server, so the queue never fills with one event per subscription.
+    Backlog { backlogs: Vec<(str, u64)> }
 }
 
-/// How a delivery ended: acked, nacked (deadline set to 0, or a push that was not accepted), expired, or forwarded to
-/// the dead-letter topic.
+/// How a delivery ended: acked, nacked (deadline set to 0, or a push that was not accepted) or expired. `DeadLettered` is
+/// not one more way a delivery ends: it is recorded when a message that ran out of delivery attempts is forwarded to its
+/// dead-letter topic, after its last delivery already ended as `Nacked` or `Expired`. So the first three add up to the
+/// deliveries, and `DeadLettered` counts forwards on top.
 @derive(std.Eq, std.Show, Copy)
 pub enum Outcome { Acked, Nacked, Expired, DeadLettered }
 

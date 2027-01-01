@@ -24,7 +24,11 @@ priv fn tally_count(mut t: Tally, e: bloopsub.broker.Event) {
         .Published { topic, .. } => bump(mut t.published, topic),
         .Delivered { subscription, .. } => bump(mut t.delivered, subscription),
         .Settled { subscription, outcome, .. } => bump(mut t.settled, "$subscription$KEY_SEP${outcome_name(outcome)}"),
-        .Backlog { subscription, backlog } => t.backlog.insert(subscription.clone(), backlog),
+        .Backlog { backlogs } => {
+            // A snapshot is the whole truth: a subscription deleted since the last one must not keep its old value.
+            t.backlog.clear()
+            for (name, n) in backlogs { t.backlog.insert(name.clone(), n) }
+        },
     }
 }
 
@@ -67,7 +71,7 @@ priv fn metrics_request(t: Tally, service: str, start_ns: u64, now_ns: u64) -> o
             let parts = key.split(KEY_SEP)
             points.push(point(parts[0], parts[1], t.settled.lookup(key) ?? 0, start_ns, now_ns))
         }
-        metrics.push(counter("bloopsub.messages.settled", "Deliveries that ended, per subscription and outcome", move points))
+        metrics.push(counter("bloopsub.messages.settled", "Deliveries that ended as acked, nacked or expired, and messages forwarded to a dead-letter topic, per subscription and outcome", move points))
     }
     if t.backlog.len() > 0 {
         let points: Vec<otel.NumberDataPoint> = []
