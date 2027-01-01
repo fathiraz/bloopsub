@@ -2,6 +2,13 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Resume a release whose tag exists but whose run failed: gh workflow run release.yml -f tag=vX.Y.Z
+  # It rebuilds that tag and finishes the draft. A release that is already public is refused.
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_call:
     inputs:
       tag:
