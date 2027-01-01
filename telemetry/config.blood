@@ -21,6 +21,8 @@ pub struct Settings {
 
 priv const MAX_EXPORT_NS: i64 = 2_000_000_000
 priv const METRIC_INTERVAL_MS: u64 = 60_000
+/// The longest metric interval accepted: a day. It keeps the interval, turned into nanoseconds, far below the u64 limit.
+priv const MAX_METRIC_INTERVAL_MS: u64 = 86_400_000
 priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1 or localhost"
 priv const NO_IPV6: str = "the collector cannot be an IPv6 address; use 127.0.0.1"
 
@@ -88,7 +90,7 @@ priv fn metric_interval_ms() -> std.Result<u64, str> needs { std.sys.Env } {
         std.Malformed { .. } => return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL"),
         std.Overflow => return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL"),
     }
-    if ms == 0 { return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL") }
+    if ms == 0 || ms > MAX_METRIC_INTERVAL_MS { return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL") }
     .Ok(ms)
 }
 

@@ -133,7 +133,8 @@ test "telemetry exports metrics every 60 s unless OTEL_METRIC_EXPORT_INTERVAL sa
 }
 
 test "telemetry turns metrics off for a bad interval and keeps traces" {
-    for bad in ["0", "soon", "-5", "1.5", "99999999999999999999999"] {
+    // The last two parse as numbers but are more than a day, and the interval is later turned into nanoseconds.
+    for bad in ["0", "soon", "-5", "1.5", "99999999999999999999999", "86400001", "18446744073709551615"] {
         assert metrics_verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", bad.clone())])? == "off: invalid OTEL_METRIC_EXPORT_INTERVAL"
         assert verdict([on(), ("OTEL_METRIC_EXPORT_INTERVAL", bad.clone())])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
     }
