@@ -81,6 +81,9 @@ stage "version.txt matches the CLI constant"
 cli_version=$(sed -nE 's/^pub const VERSION: str = "([^"]+)".*/\1/p' app/cli.blood)
 [ "$cli_version" = "$(cat version.txt)" ] || die "app/cli.blood says '$cli_version' but version.txt says '$(cat version.txt)'"
 
+stage "tap bump script"
+bash .github/scripts/tap-bump_test.sh
+
 stage "release binary and callback receiver"
 blood --frozen build bloopsub.app.main --release -o "$BIN_DIR/bloopsub"
 blood --frozen build bloopsub.tests.callback.main -o "$BIN_DIR/callback"
