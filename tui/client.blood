@@ -66,13 +66,30 @@ pub fn publish(mut ch: grpc.Channel, topic: str, text: str) -> str
     done.message_ids[0].clone()
 }
 
+/// What one unary call returned: the encoded reply, or why it failed.
+pub enum Reply { Bytes(Vec<u8>), Failed(grpc.Status) }
+
 /// Pulls up to `plan.max_messages` messages and hands every one of them straight back (deadline 0): the
 /// messages are shown, never acknowledged. Returns each message's text.
 pub fn peek(mut ch: grpc.Channel, name: str, plan: PeekPlan) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    peek_with({ path, bytes => {
+        let sent = try ch.unary(path, bytes, grpc.CallOptions.default())
+        match sent {
+            .Ok(reply) => Reply.Bytes(reply.payload.clone()),
+            .Err(e) => Reply.Failed(e),
+        }
+    } }, name, plan)?
+}
+
+/// The steps of `peek` over any way of making one unary call (the method path and the encoded request in, the
+/// encoded reply out). The only methods it ever calls are Pull and ModifyAckDeadline, which a test can check
+/// without a server.
+pub fn peek_with(call: |str, Vec<u8>| -> Reply, name: str, plan: PeekPlan) -> Vec<str> fails { grpc.Status } {
     let request = google.pubsub.v1.PullRequest { subscription: name.clone(), return_immediately: true, max_messages: plan.max_messages }
-    let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_PULL.path, google.pubsub.v1.PullRequest.encode(request), grpc.CallOptions.default())?
-    let got = google.pubsub.v1.PullResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+    let pulled = call(google.pubsub.v1.SUBSCRIBER_PULL.path, google.pubsub.v1.PullRequest.encode(request))
+    let .Bytes(payload) = pulled else { fail pulled_failure(pulled) }
+    let got = google.pubsub.v1.PullResponse.decode(payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
     let ids: Vec<str> = []
     let shown: Vec<str> = []
     for m in got.received_messages {
@@ -80,9 +97,14 @@ pub fn peek(mut ch: grpc.Channel, name: str, plan: PeekPlan) -> Vec<str>
         if m.message is .Some(body) { shown.push(std.text.from_utf8(body.data) ?? "(binary)") }
     }
     if !ids.is_empty() {
-        let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, google.pubsub.v1.ModifyAckDeadlineRequest.encode(peek_handback(name, ids)), grpc.CallOptions.default())?
+        let handed = call(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, google.pubsub.v1.ModifyAckDeadlineRequest.encode(peek_handback(name, ids)))
+        if handed is .Failed(e) { fail e }
     }
     shown
+}
+
+priv fn pulled_failure(r: Reply) -> grpc.Status {
+    if r is .Failed(e) { e.clone() } else { grpc.Status.internal("the pull returned no reply") }
 }
 
 /// How long one stats request may take, and the most of an answer that is kept.
@@ -98,7 +120,7 @@ pub fn stats(addr: std.sys.SocketAddr, project: str) -> Option<Vec<(str, u64)>> 
 pub fn stats_within(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> Option<Vec<(str, u64)>>
     needs { std.sys.Net, std.sys.Clock } {
     let answer = fetch_stats(addr, project, budget_ns) ?? ""
-    parse_stats(body_of(answer))
+    stats_answer(answer)
 }
 
 priv fn would_block(err: std.sys.IoError) -> bool {
@@ -109,14 +131,12 @@ priv fn would_block(err: std.sys.IoError) -> bool {
     }
 }
 
-// shortcut: the connect has no timeout of its own; the gRPC call to the same address already connected, so a
-// listener that accepts the one and not the other is not expected. Add one if that changes.
 priv fn fetch_stats(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let due = std.sys.Clock.now() + budget_ns
-    let fd = std.sys.Net.connect(addr, .None)?
+    let fd = std.sys.Net.connect(addr, .Some(timespec_of(budget_ns)))?
     defer { std.sys.Net.close(move fd) ?? () }
     std.sys.Net.set_nonblocking(fd, true)?
-    std.sys.Net.send(fd, std.bytes.of_str("GET /bloopsub/stats?project=$project HTTP/1.1\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n"))?
+    std.sys.Net.send(fd, std.bytes.of_str("GET ${stats_target(project)} HTTP/1.1\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n"))?
     let rx = std.bytes.Bytes.new()
     loop {
         let got = try std.sys.Net.recv_upto(fd, mut rx, 4096)

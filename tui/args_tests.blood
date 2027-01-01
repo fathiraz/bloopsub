@@ -30,4 +30,6 @@ test "tui save takes the file name after the save word" {
     assert parse_args([], .None, .Some("demo-a"))?.save.is_none()
     assert (try parse_args(["save"], .None, .Some("demo-a"))).is_err()
     assert (try parse_args(["save", "a.json", "b.json"], .None, .Some("demo-a"))).is_err()
+    // An empty name is a usage mistake, not a write failure.
+    assert (try parse_args(["save", ""], .None, .Some("demo-a"))).is_err()
 }

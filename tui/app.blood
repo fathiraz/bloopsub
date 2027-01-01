@@ -62,6 +62,17 @@ pub fn State.ask_replace(mut s: State, file: str) {
     s.mode = Mode.Replace
 }
 
+/// Whether a save to `file` may go ahead now. An existing file is not written over until the user has said so
+/// (`replace`); otherwise the screen asks and this says no.
+pub fn State.save_allowed(mut s: State, file: str, replace: bool) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(file) ?? false
+    if !replace && there {
+        s.ask_replace(file)
+        return false
+    }
+    true
+}
+
 /// The selected row, if the table has one.
 priv fn chosen(s: State) -> Option<Row> {
     let row: Option<Row> = s.table.rows.get_cloned(s.selected)

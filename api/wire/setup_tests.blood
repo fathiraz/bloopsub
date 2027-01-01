@@ -46,6 +46,9 @@ test "wire setup rejects bad JSON and unknown shapes" {
     let bad_value = refused("{\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"ackDeadlineSeconds\":\"x\"}]}")
     assert bad_value.starts_with("projects/demo-set/subscriptions/beta|") && bad_value.contains("ackDeadlineSeconds")
     assert refused("{}") == "ok"
+    // A key given twice would load both lists under ambiguous JSON rules: refuse it instead.
+    assert refused("{\"topics\":[],\"topics\":[]}").contains("|duplicate key \"topics\"")
+    assert refused("{\"subscriptions\":[],\"topics\":[],\"subscriptions\":[]}").contains("|duplicate key \"subscriptions\"")
 }
 
 test "wire setup refuses text after the closing brace but accepts trailing whitespace" {

@@ -43,3 +43,33 @@ test "broker backlogs lists only the asked project, by name" {
     // A prefix of another project ID is not that project.
     assert shown(b, "demo") == ""
 }
+
+test "broker backlog count agrees with the id list in every state" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_B, topic: P_TOPIC, retry_policy: rpol(rdur(10, 0), rdur(25, 0)),
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("a1", "A"), ord_msg("a2", "A"), ord_msg("b1", "B"), ord_msg("c1", "C")],
+        })?
+        // Ordered: a1 and b1 leased, a2 parked behind a1, c1 still queued.
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        // Retry: the first message is nacked until its redelivery is delayed; the other three stay queued.
+        for _ in 0..5 {
+            if b.retries.len() == 1 { break }
+            let got = lease_pull_pol(mut b, P_SUB_B, 1)?
+            b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+                subscription: P_SUB_B, ack_ids: [got[0].ack_id.clone()], ack_deadline_seconds: 0,
+            })?
+        }
+        assert b.retries.len() == 1
+        for sub in [P_SUB_A, P_SUB_B] {
+            assert backlog_count(b, sub) == backlog(b, sub).len()
+        }
+        assert backlog_count(b, P_SUB_A) == 4 && backlog_count(b, P_SUB_B) == 4
+    }
+}

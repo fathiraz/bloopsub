@@ -24,7 +24,7 @@ FILE is one JSON object, `{"topics":[...],"subscriptions":[...]}`, where each el
 resource with its full resource name. Before anything is announced, bloopsub creates every topic and then every
 subscription through the same checks as the API, so the order of the entries does not matter. An entry the API would
 refuse (a duplicate, a missing topic or dead-letter topic, an unknown field) or a file that is unreadable or not valid
-JSON stops the start: stderr gets `bloopsub: setup FILE: <entry>: <reason>`, the exit code is 1 and nothing is served.
+JSON stops the start: stderr gets `bloopsub: setup FILE: <entry>: <reason>` when one entry is the problem, or `bloopsub: setup FILE: <reason>` when the whole file is (unreadable, not valid JSON, an unknown or repeated key, text after the closing brace), the exit code is 1 and nothing is served.
 Every entry needs a `name`; an entry without one is refused instead of being given a generated name.
 Without the flag nothing changes.
 

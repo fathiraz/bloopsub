@@ -36,6 +36,7 @@ priv fn entry_bytes(r: Registry, type_name: str, place: str, c: std.json.Cursor)
 pub fn parse_setup(r: Registry, text: str) -> Setup fails { SetupError } {
     let setup = Setup {}
     let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let seen: Set<str> = Set.new()
     let kind = root.kind() catch { _ => fail whole("not valid JSON") }
     if kind != std.json.Kind.Object { fail whole("expected an object with topics and subscriptions") }
     loop {
@@ -48,6 +49,7 @@ pub fn parse_setup(r: Registry, text: str) -> Setup fails { SetupError } {
         } else {
             fail whole("unknown key \"${f.key_str() ?? ""}\"")
         }
+        if !seen.insert(list.clone()) { fail whole("duplicate key \"$list\"") }
         let value_kind = f.value.kind() catch { _ => fail whole("not valid JSON") }
         if value_kind != std.json.Kind.Array { fail whole("$list must be an array") }
         let items = f.value

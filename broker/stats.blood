@@ -2,8 +2,6 @@ namespace bloopsub.broker
 
 /// Each subscription of `project` with how many messages it still holds: waiting in its queue, parked behind an
 /// ordering key, leased or waiting to be redelivered. Sorted by name.
-// shortcut: this lists the ids (`backlog`) and sorts them for every subscription on every call; count without the
-// list if a stats client ever polls a subscription with a backlog in the millions.
 pub fn Broker.backlogs(b: Broker, project: str) -> Vec<(str, u64)> {
     let prefix = "projects/$project/subscriptions/"
     let names: Vec<str> = []
@@ -12,6 +10,25 @@ pub fn Broker.backlogs(b: Broker, project: str) -> Vec<(str, u64)> {
     }
     names.sort()
     let out: Vec<(str, u64)> = []
-    for name in names { out.push((name.clone(), backlog(b, name).len())) }
+    for name in names { out.push((name.clone(), backlog_count(b, name))) }
     out
+}
+
+/// How many messages `backlog` would list for `name`, counted without building the list. A test keeps the two in
+/// step.
+priv fn backlog_count(b: Broker, name: str) -> u64 {
+    let n: u64 = 0
+    if b.queues.get_view(name) is .Some(q) { n += q.len() }
+    n += ordering_parked(b, b.generations.lookup(name) ?? 0).len()
+    if b.sub_leases.get_view(name) is .Some(active) {
+        for seq in active.items_view() {
+            if b.leases.get_view(seq).is_some() { n += 1 }
+        }
+    }
+    for seq in b.retries.keys_view() {
+        if b.retries.get_view(seq) is .Some(r) {
+            if r.sub == name { n += 1 }
+        }
+    }
+    n
 }

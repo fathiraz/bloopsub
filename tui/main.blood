@@ -70,11 +70,7 @@ priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
             }
         },
         Job.Save { file, replace } => {
-            let there = std.sys.Fs.exists(file) ?? false
-            if !replace && there {
-                s.ask_replace(file)
-                return
-            }
+            if !s.save_allowed(file, replace) { return }
             let saved = try save_now(addr, s.project, file)
             match saved {
                 .Ok(_) => said(mut s, "saved the setup of ${s.project} to $file"),

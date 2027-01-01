@@ -137,3 +137,28 @@ test "tui a saved setup that start would refuse is refused with the entry named"
     let refused = try verify_setup(bad)
     assert refused is .Err(e) && e.entry.contains("orphan")
 }
+
+test "tui a stats answer counts only when its status is 200" {
+    let body = "{\"subscriptions\":[{\"name\":\"projects/demo-tui/subscriptions/a\",\"backlog\":3}]}"
+    let ok = stats_answer("HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+    assert ok is .Some(list) && list.len() == 1 && list[0].1 == 3
+    // An error page or a proxy answer that happens to hold the same JSON is not the server's stats.
+    assert stats_answer("HTTP/1.1 404 Not Found\r\ncontent-length: ${body.len()}\r\n\r\n$body").is_none()
+    assert stats_answer("HTTP/1.1 502 Bad Gateway\r\n\r\n$body").is_none()
+    assert stats_answer("HTTP/1.1 200 OK\r\n\r\nnot json").is_none()
+    assert stats_answer("").is_none()
+}
+
+test "tui the project goes into the stats request percent-encoded" {
+    assert stats_target("demo-a_1.b~c") == "/bloopsub/stats?project=demo-a_1.b~c"
+    assert stats_target("a+b") == "/bloopsub/stats?project=a%2Bb"
+    assert stats_target("a&b=c%d e") == "/bloopsub/stats?project=a%26b%3Dc%25d%20e"
+    assert stats_target("d\u{e9}") == "/bloopsub/stats?project=d%C3%A9"
+}
+
+test "tui a time budget becomes a timespec for the connect" {
+    let t = timespec_of(2_500_000_000)
+    assert t.sec == 2 && t.nsec == 500_000_000
+    let zero = timespec_of(0)
+    assert zero.sec == 0 && zero.nsec == 0
+}

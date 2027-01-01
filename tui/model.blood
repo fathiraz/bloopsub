@@ -87,6 +87,24 @@ pub fn Table.settle(prev: Table, next: Option<Vec<Row>>, why: str) -> Table {
     Table { rows: prev.rows.clone(), stale: why.clone() }
 }
 
+/// The subscriptions and backlogs of a stats answer, or none unless its status is 200 and its body is the stats JSON.
+pub fn stats_answer(answer: str) -> Option<Vec<(str, u64)>> {
+    if !answer.starts_with("HTTP/1.1 200 ") { return .None }
+    parse_stats(body_of(answer))
+}
+
+/// The request target of the stats route for `project`, with the project percent-encoded.
+pub fn stats_target(project: str) -> str {
+    let target = "/bloopsub/stats?project="
+    std.url.encode_component(mut target, project)
+    target
+}
+
+/// A time budget in nanoseconds as the `timespec` a socket call takes.
+pub fn timespec_of(ns: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+}
+
 /// The body of an HTTP/1.1 answer, or an empty string when there is no blank line after the headers.
 pub fn body_of(answer: str) -> str {
     let at: Option<u64> = try answer.find("\r\n\r\n")

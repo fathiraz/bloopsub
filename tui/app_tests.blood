@@ -203,7 +203,7 @@ test "tui a table that empties under an open box keeps the box working" {
     assert s.job is .Publish { topic, text } && topic == "projects/demo-tui/topics/events" && text == "x"
 }
 
-test "tui a file that already exists is replaced only after y" {
+test "tui the replace question replaces the file only after y" {
     let s = demo_state()
     s.ask_replace("setup.json")
     let app = screen(mut s)
@@ -231,4 +231,20 @@ test "tui the save box can be emptied and a new name typed" {
     assert app.contains("fx.json") && !app.contains("setup.json")
     let _ = on_key(mut s, key(terminal.KEY_ENTER))
     assert s.job is .Save { file, replace } && file == "fx.json" && !replace
+}
+
+test "tui a save asks first when the file exists and not otherwise" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("there.json", "old")?
+        let s = demo_state()
+        assert !s.save_allowed("there.json", false)
+        assert s.mode == Mode.Replace && s.file == "there.json"
+        let t = demo_state()
+        assert t.save_allowed("new.json", false)
+        assert t.mode == Mode.Browse
+        // After the user said y the file is written over without asking again.
+        let u = demo_state()
+        assert u.save_allowed("there.json", true)
+        assert u.mode == Mode.Browse
+    }
 }
