@@ -49,6 +49,7 @@ pub fn saved_setup(addr: std.sys.SocketAddr, project: str) -> str
     let ch = connect(addr)?
     defer grpc.Channel.close(move ch)
     let setup = bloopsub.api.wire.Setup { topics: topics(mut ch, project)?, subscriptions: subscriptions(mut ch, project)? }
+    verify_setup(setup) catch { e => fail grpc.Status.failed_precondition("not saved, start would refuse ${e.entry}: ${e.reason}") }
     let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
     bloopsub.api.wire.setup_to_json(registry, setup) catch { e => fail grpc.Status.internal("cannot write ${e.entry}: ${e.reason}") }
 }
@@ -84,23 +85,53 @@ pub fn peek(mut ch: grpc.Channel, name: str, plan: PeekPlan) -> Vec<str>
     shown
 }
 
-/// `/bloopsub/stats` of the server, or none when it is not bloopsub, not reachable or answers anything else.
-// shortcut: blocking socket without a timeout, read on the refresh task; add one if a server that accepts
-// and never answers must not stall the refresh.
-pub fn stats(addr: std.sys.SocketAddr, project: str) -> Option<Vec<(str, u64)>> needs { std.sys.Net } {
-    let answer = fetch_stats(addr, project) ?? ""
+/// How long one stats request may take, and the most of an answer that is kept.
+pub const STATS_BUDGET_NS: u64 = 2_000_000_000
+priv const STATS_MAX_BYTES: u64 = 1_048_576
+
+/// `/bloopsub/stats` of the server, or none when it is not bloopsub, not reachable, answers anything else or
+/// does not finish answering within `STATS_BUDGET_NS`.
+pub fn stats(addr: std.sys.SocketAddr, project: str) -> Option<Vec<(str, u64)>> needs { std.sys.Net, std.sys.Clock } {
+    stats_within(addr, project, STATS_BUDGET_NS)
+}
+
+pub fn stats_within(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> Option<Vec<(str, u64)>>
+    needs { std.sys.Net, std.sys.Clock } {
+    let answer = fetch_stats(addr, project, budget_ns) ?? ""
     parse_stats(body_of(answer))
 }
 
-priv fn fetch_stats(addr: std.sys.SocketAddr, project: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+priv fn would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+// shortcut: the connect has no timeout of its own; the gRPC call to the same address already connected, so a
+// listener that accepts the one and not the other is not expected. Add one if that changes.
+priv fn fetch_stats(addr: std.sys.SocketAddr, project: str, budget_ns: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let due = std.sys.Clock.now() + budget_ns
     let fd = std.sys.Net.connect(addr, .None)?
     defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
     std.sys.Net.send(fd, std.bytes.of_str("GET /bloopsub/stats?project=$project HTTP/1.1\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n"))?
     let rx = std.bytes.Bytes.new()
     loop {
-        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { break }
-        // A server that keeps the connection open after its answer (the Java emulator) never sends EOF.
-        if answer_complete(rx.to_str() ?? "") { break }
+        let got = try std.sys.Net.recv_upto(fd, mut rx, 4096)
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                // A server that keeps the connection open after its answer (the Java emulator) never sends EOF.
+                if rx.len() > STATS_MAX_BYTES || answer_complete(rx.to_str() ?? "") { break }
+            },
+            .Err(err) => {
+                if !would_block(err) { fail err }
+                if std.sys.Clock.now() >= due { return "" }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+        }
     }
     rx.to_str()?
 }

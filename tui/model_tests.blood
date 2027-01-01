@@ -119,3 +119,21 @@ test "tui paging walks every page and stops when no token is left" {
     let one = pages<str, std.tasks.NoError>({ _ => page([], "") })
     assert one.is_empty()
 }
+
+test "tui short names survive non-ASCII characters before the last slash" {
+    let odd = google.pubsub.v1.Subscription { name: "projects/dé-ééééééééééééé/subscriptions/x", topic: "projects/dé/topics/é" }
+    let shown = rows([odd], .None)
+    assert shown[0].name == "x"
+    assert peek_plan(shown[0]).max_messages == 10
+}
+
+test "tui a saved setup that start would refuse is refused with the entry named" {
+    let topic = google.pubsub.v1.Topic { name: "projects/demo-tui/topics/orders" }
+    let fine = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/fine", topic: "projects/demo-tui/topics/orders" }
+    let orphan = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/orphan", topic: "_deleted-topic_" }
+    let ok = bloopsub.api.wire.Setup { topics: [topic.clone()], subscriptions: [fine.clone()] }
+    assert (try verify_setup(ok)).is_ok()
+    let bad = bloopsub.api.wire.Setup { topics: [topic.clone()], subscriptions: [fine.clone(), orphan.clone()] }
+    let refused = try verify_setup(bad)
+    assert refused is .Err(e) && e.entry.contains("orphan")
+}

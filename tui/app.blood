@@ -7,10 +7,10 @@ pub enum Msg {
 }
 
 @derive(Copy, Eq)
-pub enum Mode { Browse, Compose, Confirm, Save }
+pub enum Mode { Browse, Compose, Confirm, Save, Replace }
 
 /// A call the screen wants made; `main` makes it, because the calls need the network.
-pub enum Job { Idle, Refresh, Publish(str), Peek, Save(str) }
+pub enum Job { Idle, Refresh, Publish { topic: str, text: str }, Peek { row: Row }, Save { file: str, replace: bool } }
 
 pub struct State {
     pub project: str,
@@ -20,6 +20,11 @@ pub struct State {
     pub mode: Mode,
     pub input: tui.TextInputState,
     pub job: Job,
+    /// The row a box was opened for. A poll can reorder the table while the box is open, so the box keeps
+    /// its own copy instead of reading the selection again.
+    pub target: Option<Row>,
+    /// The file a save found already there, while the screen asks whether to replace it.
+    pub file: str,
     /// The outcome of the last publish or peek, for the lines under the table.
     pub notes: Vec<str>,
 }
@@ -27,7 +32,7 @@ pub struct State {
 pub fn State.new(project: str, addr: str) -> State {
     State {
         project: project.clone(), addr: addr.clone(), table: Table {}, selected: 0, mode: Mode.Browse,
-        input: tui.TextInputState.single_line(), job: Job.Idle, notes: [],
+        input: tui.TextInputState.single_line(), job: Job.Idle, target: .None, file: "", notes: [],
     }
 }
 
@@ -51,6 +56,12 @@ pub fn update(mut s: State, msg: Msg) -> tui.Action {
     }
 }
 
+/// Asks whether to replace `file`, which `main` found already there.
+pub fn State.ask_replace(mut s: State, file: str) {
+    s.file = file.clone()
+    s.mode = Mode.Replace
+}
+
 /// The selected row, if the table has one.
 priv fn chosen(s: State) -> Option<Row> {
     let row: Option<Row> = s.table.rows.get_cloned(s.selected)
@@ -65,9 +76,16 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
                 Mode.Browse => browse_key(mut s, code),
                 Mode.Compose => compose_key(mut s, code, mods, kind),
                 Mode.Save => compose_key(mut s, code, mods, kind),
+                Mode.Replace => {
+                    s.mode = Mode.Browse
+                    if code == 'y' { s.job = Job.Save { file: s.file.clone(), replace: true } }
+                    s.file = ""
+                    tui.Action.Redraw
+                },
                 Mode.Confirm => {
                     s.mode = Mode.Browse
-                    if code == 'y' { s.job = Job.Peek }
+                    if code == 'y' { if s.target is .Some(row) { s.job = Job.Peek { row: row.clone() } } }
+                    s.target = .None
                     tui.Action.Redraw
                 },
             }
@@ -100,11 +118,17 @@ priv fn browse_key(mut s: State, code: u32) -> tui.Action {
     let .Some(row) = chosen(s) else { return tui.Action.None }
     if code == 'p' {
         s.input.clear()
+        s.target = .Some(row.clone())
         s.mode = Mode.Compose
         return tui.Action.Redraw
     }
     if code == 'k' {
-        if peek_plan(row).warn_dead_letter { s.mode = Mode.Confirm } else { s.job = Job.Peek }
+        if peek_plan(row).warn_dead_letter {
+            s.target = .Some(row.clone())
+            s.mode = Mode.Confirm
+        } else {
+            s.job = Job.Peek { row: row.clone() }
+        }
         return tui.Action.Redraw
     }
     tui.Action.None
@@ -113,13 +137,21 @@ priv fn browse_key(mut s: State, code: u32) -> tui.Action {
 priv fn compose_key(mut s: State, code: u32, mods: u8, kind: u8) -> tui.Action {
     if code == terminal.KEY_ESCAPE {
         s.mode = Mode.Browse
+        s.target = .None
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
         let text = s.input.text()
         let saving = s.mode == Mode.Save
         s.mode = Mode.Browse
-        if !text.is_empty() { s.job = if saving { Job.Save(text) } else { Job.Publish(text) } }
+        if !text.is_empty() {
+            if saving {
+                s.job = Job.Save { file: text.clone(), replace: false }
+            } else if s.target is .Some(row) {
+                s.job = Job.Publish { topic: row.topic.clone(), text: text.clone() }
+            }
+        }
+        s.target = .None
         s.input.clear()
         return tui.Action.Redraw
     }
@@ -160,23 +192,33 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         if s.mode == Mode.Compose { compose_modal(mut s, mut v) }
         if s.mode == Mode.Save { save_modal(mut s, mut v) }
         if s.mode == Mode.Confirm { confirm_modal(s, mut v) }
+        if s.mode == Mode.Replace { replace_modal(s, mut v) }
     }
 }
 
 priv fn compose_modal(mut s: State, mut v: tui.View<Msg>) {
-    let .Some(row) = chosen(s) else { return }
-    tui.kit.modal(mut v, "compose", "Publish to ${short(row.topic)}") { mut v =>
+    let .Some(row) = s.target.clone() else { return }
+    tui.kit.modal(mut v, "compose", "Publish a message") { mut v =>
+        v.text_untrusted("to topic ${short(row.topic)}")
         tui.text_input(mut v, "message", mut s.input, "message text")
         v.text("enter sends   esc cancels", .{ dim: true })
     }
 }
 
 priv fn confirm_modal(s: State, mut v: tui.View<Msg>) {
-    let .Some(row) = chosen(s) else { return }
-    tui.kit.modal(mut v, "confirm", "Peek at ${short(row.full)}?") { mut v =>
+    let .Some(row) = s.target.clone() else { return }
+    tui.kit.modal(mut v, "confirm", "Peek at messages?") { mut v =>
+        v.text_untrusted("Subscription ${short(row.full)}.")
         v.text("Peeking counts as a delivery attempt for each message,")
         v.text_untrusted("so they can be forwarded to the dead-letter topic ${row.dead_letter}.")
         v.text("y peeks   any other key cancels", .{ dim: true })
+    }
+}
+
+priv fn replace_modal(s: State, mut v: tui.View<Msg>) {
+    tui.kit.modal(mut v, "replace", "Replace the file?") { mut v =>
+        v.text_untrusted("${s.file} exists.")
+        v.text("y replaces it   any other key cancels", .{ dim: true })
     }
 }
 

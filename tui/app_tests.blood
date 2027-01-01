@@ -50,14 +50,14 @@ test "tui p opens a text box, enter publishes what was typed and escape cancels"
     let s = demo_state()
     assert on_key(mut s, key('p')) == tui.Action.Redraw
     assert s.mode == Mode.Compose
-    assert screen(mut s).contains("Publish to events")
+    assert screen(mut s).contains("Publish a message") && screen(mut s).contains("to topic events")
     for c in "hi".chars() {
         let code: u32 = c
         let _ = on_key(mut s, key(code))
     }
     assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
     assert s.mode == Mode.Browse
-    assert s.job is .Publish(text) && text == "hi"
+    assert s.job is .Publish { text, .. } && text == "hi"
     let t = demo_state()
     let _ = on_key(mut t, key('p'))
     let _ = on_key(mut t, key('x'))
@@ -74,14 +74,14 @@ test "tui k on a dead-letter subscription asks first and y confirms" {
     assert s.mode == Mode.Browse && s.job is .Idle
     let _ = on_key(mut s, key('k'))
     let _ = on_key(mut s, key('y'))
-    assert s.mode == Mode.Browse && s.job is .Peek
+    assert s.mode == Mode.Browse && s.job is .Peek { .. }
 }
 
 test "tui k on a subscription without dead letter peeks at once" {
     let s = demo_state()
     let _ = on_key(mut s, key(terminal.KEY_DOWN))
     let _ = on_key(mut s, key('k'))
-    assert s.mode == Mode.Browse && s.job is .Peek
+    assert s.mode == Mode.Browse && s.job is .Peek { .. }
 }
 
 test "tui a failed poll keeps the table and says it is out of date" {
@@ -134,13 +134,13 @@ test "tui s asks for a file name, offers setup.json and saves to what is typed" 
     assert app.contains("Save the setup to") && app.contains("setup.json")
     assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
     assert s.mode == Mode.Browse
-    assert s.job is .Save(file) && file == "setup.json"
+    assert s.job is .Save { file, replace } && file == "setup.json" && !replace
     let t = demo_state()
     let _ = on_key(mut t, key('s'))
     let _ = on_key(mut t, key(terminal.KEY_BACKSPACE))
     let _ = on_key(mut t, key('x'))
     let _ = on_key(mut t, key(terminal.KEY_ENTER))
-    assert t.job is .Save(file) && file == "setup.jsox"
+    assert t.job is .Save { file, replace } && file == "setup.jsox" && !replace
     let u = demo_state()
     let _ = on_key(mut u, key('s'))
     let _ = on_key(mut u, key(terminal.KEY_ESCAPE))
@@ -150,4 +150,85 @@ test "tui s asks for a file name, offers setup.json and saves to what is typed" 
 test "tui s works on an empty project too" {
     let s = State.new("demo-tui", "127.0.0.1:8085")
     assert on_key(mut s, key('s')) == tui.Action.Redraw && s.mode == Mode.Save
+}
+
+test "tui never draws control characters from a server in the boxes either" {
+    let sub = google.pubsub.v1.Subscription {
+        name: "projects/demo-tui/subscriptions/evil\u{1b}[2Jname", topic: "projects/demo-tui/topics/top\u{1b}[2Jic",
+        dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-tui/topics/dl\u{1b}[2Jq", max_delivery_attempts: 5 }),
+    }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([sub], .None), failure: "" })
+    let _ = on_key(mut s, key('p'))
+    let compose = screen(mut s)
+    assert compose.contains("topic") && !compose.contains("[2J") && !compose.ansi_str().contains("\u{1b}[2J")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    let _ = on_key(mut s, key('k'))
+    let confirm = screen(mut s)
+    assert confirm.contains("evilname") && !confirm.contains("[2J") && !confirm.ansi_str().contains("\u{1b}[2J")
+}
+
+test "tui a poll while a box is open does not change where the message goes" {
+    let mine = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/b-sub", topic: "projects/demo-tui/topics/tb" }
+    let earlier = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/a-sub", topic: "projects/demo-tui/topics/ta" }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([mine.clone()], .None), failure: "" })
+    let _ = on_key(mut s, key('p'))
+    let _ = on_key(mut s, key('x'))
+    // A subscription that sorts before the chosen one appears while the box is open: row 0 is now a-sub.
+    let _ = update(mut s, Msg.Polled { rows: rows([earlier, mine], .None), failure: "" })
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.job is .Publish { topic, text } && topic == "projects/demo-tui/topics/tb" && text == "x"
+}
+
+test "tui a poll while the dead-letter question is open does not change what is peeked" {
+    let dead = google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-tui/topics/dead", max_delivery_attempts: 5 }
+    let mine = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/b-sub", topic: "projects/demo-tui/topics/tb", dead_letter_policy: .Some(dead) }
+    let earlier = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/a-sub", topic: "projects/demo-tui/topics/ta" }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([mine.clone()], .None), failure: "" })
+    let _ = on_key(mut s, key('k'))
+    let _ = update(mut s, Msg.Polled { rows: rows([earlier, mine], .None), failure: "" })
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Peek { row } && row.full == "projects/demo-tui/subscriptions/b-sub"
+}
+
+test "tui a table that empties under an open box keeps the box working" {
+    let s = demo_state()
+    let _ = on_key(mut s, key('p'))
+    let _ = on_key(mut s, key('x'))
+    let _ = update(mut s, Msg.Polled { rows: [], failure: "" })
+    assert screen(mut s).contains("Publish a message")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.job is .Publish { topic, text } && topic == "projects/demo-tui/topics/events" && text == "x"
+}
+
+test "tui a file that already exists is replaced only after y" {
+    let s = demo_state()
+    s.ask_replace("setup.json")
+    let app = screen(mut s)
+    assert app.contains("Replace the file?") && app.contains("setup.json exists")
+    assert on_key(mut s, key('n')) == tui.Action.Redraw
+    assert s.mode == Mode.Browse && s.job is .Idle
+    s.ask_replace("setup.json")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.mode == Mode.Browse && s.job is .Idle
+    s.ask_replace("other.json")
+    let _ = on_key(mut s, key('y'))
+    assert s.mode == Mode.Browse && s.job is .Save { file, replace } && file == "other.json" && replace
+}
+
+test "tui the save box can be emptied and a new name typed" {
+    let s = demo_state()
+    let _ = on_key(mut s, key('s'))
+    for _ in 0..10 { let _ = on_key(mut s, key(terminal.KEY_BACKSPACE)) }
+    for c in "fx.json".chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, key(code))
+    }
+    assert s.input.text() == "fx.json"
+    let app = screen(mut s)
+    assert app.contains("fx.json") && !app.contains("setup.json")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.job is .Save { file, replace } && file == "fx.json" && !replace
 }

@@ -1,0 +1,42 @@
+namespace bloopsub.tui
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
+}
+
+test "tui a server that accepts and never answers gives up on the stats at the deadline" {
+    provide { std.sys.Host } {
+        let quiet = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move quiet) ?? () }
+        let port = std.sys.Net.local_port(quiet)?
+        let before = std.sys.Clock.now()
+        let got = stats_within(loopback(port), "demo-tui", 300_000_000)
+        let spent = std.sys.Clock.now() - before
+        assert got.is_none()
+        assert spent >= 300_000_000 && spent < 5_000_000_000
+    }
+}
+
+test "tui stats come back from a server that keeps the connection open after its answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let quiet = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move quiet) ?? () }
+        let port = std.sys.Net.local_port(quiet)?
+        let got: Option<Vec<(str, u64)>> = .None
+        scope {
+            let fake: std.tasks.Task<(), std.sys.IoError> = fork {
+                let conn = std.sys.Net.accept(quiet)?
+                defer { std.sys.Net.close(move conn) ?? () }
+                let rx = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                let body = "{\"subscriptions\":[{\"name\":\"projects/demo-tui/subscriptions/a\",\"backlog\":3}]}"
+                std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\n\r\n$body"))?
+                // Like the Java emulator, leave the connection open until the client hangs up.
+                let _ = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move fake) }
+            got = stats_within(loopback(port), "demo-tui", 3_000_000_000)
+        }
+        assert got is .Some(list) && list.len() == 1 && list[0].0 == "projects/demo-tui/subscriptions/a" && list[0].1 == 3
+    }
+}

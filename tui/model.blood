@@ -17,13 +17,8 @@ pub struct Row {
 
 /// The part of a resource name after its last slash.
 priv fn short(name: str) -> str {
-    let at: Option<u64> = .None
-    let i: u64 = 0
-    for c in name.chars() {
-        if c == '/' { at = .Some(i + 1) }
-        i += 1
-    }
-    if at is .Some(start) { name[start..].clone() } else { name.clone() }
+    let parts = name.split("/")
+    parts[parts.len() - 1].clone()
 }
 
 /// The table for `subs`. `stats` is what `/bloopsub/stats` answered, or none when the server is not bloopsub.
@@ -133,4 +128,11 @@ pub fn pages<T: std.Clone, E>(fetch: |str| -> (Vec<T>, str) fails E) -> Vec<T> f
         token = page.1.clone()
     }
     out
+}
+
+/// Applies `setup` to a throwaway broker, the way `start --setup` will, so a file that start would refuse
+/// (for example a subscription left behind by a deleted topic) is never written.
+pub fn verify_setup(setup: bloopsub.api.wire.Setup) fails { bloopsub.api.wire.SetupError } {
+    let scratch = bloopsub.broker.Broker.new()
+    scratch.apply_setup(setup)?
 }

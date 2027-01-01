@@ -3,6 +3,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "bloopsub.api" }
+        Dep { name: "bloopsub.broker" }
         Dep { name: "google.pubsub" }
         Dep { name: "proto", source: .Blood }
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

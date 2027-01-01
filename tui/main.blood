@@ -62,23 +62,26 @@ priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
         Job.Refresh => {
             let _ = update(mut s, poll(addr, s.project))
         },
-        Job.Publish(text) => {
-            let .Some(row) = chosen(s) else { return }
-            let sent = try publish_now(addr, row.topic, text)
+        Job.Publish { topic, text } => {
+            let sent = try publish_now(addr, topic, text)
             match sent {
-                .Ok(id) => said(mut s, "published to ${short(row.topic)}: message $id"),
+                .Ok(id) => said(mut s, "published to ${short(topic)}: message $id"),
                 .Err(e) => said(mut s, "publish failed: ${why(e)}"),
             }
         },
-        Job.Save(file) => {
+        Job.Save { file, replace } => {
+            let there = std.sys.Fs.exists(file) ?? false
+            if !replace && there {
+                s.ask_replace(file)
+                return
+            }
             let saved = try save_now(addr, s.project, file)
             match saved {
                 .Ok(_) => said(mut s, "saved the setup of ${s.project} to $file"),
                 .Err(e) => said(mut s, "save failed: ${e.message}"),
             }
         },
-        Job.Peek => {
-            let .Some(row) = chosen(s) else { return }
+        Job.Peek { row } => {
             let seen = try peek_now(addr, row)
             match seen {
                 .Ok(texts) => {
