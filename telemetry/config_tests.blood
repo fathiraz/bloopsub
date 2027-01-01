@@ -1,0 +1,87 @@
+namespace bloopsub.telemetry
+
+/// What `telemetry_config` makes of `pairs` as the whole environment: `off`, `off: <reason>` or `on <service> <url>`.
+priv fn verdict(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .Off => "off",
+            .Refused(reason) => "off: $reason",
+            .On(s) => "on ${s.service} ${s.traces.url(.Traces)}",
+        }
+    }
+}
+
+/// A collector address that is accepted.
+priv fn on() -> (str, str) { ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318") }
+
+priv fn refusal(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    let text = verdict(pairs)?
+    assert text.starts_with("off: ")
+    text[5..text.len()].clone()
+}
+
+test "telemetry is off and silent without OTLP variables" {
+    assert verdict([])? == "off"
+    assert verdict([("PATH", "/usr/bin"), ("OTEL_SERVICE_NAME", "shop")])? == "off"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])? == "off"
+}
+
+test "telemetry accepts loopback endpoints" {
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/")])? == "on bloopsub http://localhost:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318")])? == "on bloopsub http://[::1]:4318/v1/traces"
+    assert verdict([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9/custom")])? == "on bloopsub http://127.0.0.1:9/custom"
+    assert verdict([("OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP://LOCALHOST:4318")])? == "on bloopsub HTTP://LOCALHOST:4318/v1/traces"
+}
+
+test "telemetry names the service bloopsub unless OTEL_SERVICE_NAME says otherwise" {
+    assert verdict([on(), ("OTEL_SERVICE_NAME", "shop-test")])? == "on shop-test http://127.0.0.1:4318/v1/traces"
+    assert verdict([on(), ("OTEL_SERVICE_NAME", "  ")])? == "on bloopsub http://127.0.0.1:4318/v1/traces"
+}
+
+test "telemetry refuses another host with a reason" {
+    let bad = [
+        "http://collector.example.com:4318", "http://127.0.0.2:4318", "http://0.0.0.0:4318",
+        "https://127.0.0.1:4318", "https://localhost:4318", "http://localhost.example.com:4318",
+        "http://[::2]:4318", "http://10.0.0.5:4318",
+    ]
+    for endpoint in bad {
+        let reason = refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.clone())])?
+        assert reason == "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+    }
+    // A signal-specific endpoint is checked as well.
+    let reason = refusal([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector.example.com:4318")])?
+    assert reason == "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+}
+
+test "telemetry refuses grpc protocol bad url bad headers and bad timeout with a reason" {
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])? == "unsupported OTLP protocol: grpc"
+    assert refusal([("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])? == "unsupported OTLP protocol: grpc"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "not a url")])? == "the collector address is not a usable http URL"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://127.0.0.1:4318")])? == "the collector address is not a usable http URL"
+    assert refusal([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://user:pw@127.0.0.1:4318")])? == "the collector address must not carry credentials"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_HEADERS", "no-equals-sign")])? == "invalid OTLP header pair"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "soon")])? == "invalid OTLP timeout: soon"
+    assert refusal([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "0")])? != ""
+}
+
+test "telemetry reasons never echo a header value or a credential" {
+    let secret = "SENTINEL-0000"
+    let cases: Vec<Vec<(str, str)>> = [
+        [on(), ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=$secret,broken")],
+        [on(), ("OTEL_EXPORTER_OTLP_HEADERS", "bad name=$secret")],
+        [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://$secret:$secret@127.0.0.1:4318")],
+        [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.com:4318/$secret?token=$secret")],
+    ]
+    for pairs in cases {
+        let text = verdict(pairs.view_of())?
+        assert text.starts_with("off: ")
+        assert !text.contains(secret)
+    }
+}
+
+test "telemetry accepts headers and a timeout that parse" {
+    assert verdict([on(), ("OTEL_EXPORTER_OTLP_HEADERS", "x-scope=demo"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")])?
+        == "on bloopsub http://127.0.0.1:4318/v1/traces"
+}

@@ -1,8 +1,9 @@
 Workspace {
-    members: ["api", "api/gen/google", "broker", "server", "app", "tools", "tests", "tui"]
+    members: ["api", "api/gen/google", "broker", "server", "app", "tools", "tests", "tui", "telemetry"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["otel.http", "log"], source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
 }

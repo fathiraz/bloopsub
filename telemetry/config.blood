@@ -1,0 +1,55 @@
+namespace bloopsub.telemetry
+
+/// What the OTLP environment asks for: nothing, something unusable (with the reason `main` prints) or an export setup.
+pub enum Telemetry {
+    Off
+    Refused(str)
+    On(Settings)
+}
+
+/// A usable export setup. `traces` is the OTLP/HTTP target for spans.
+pub struct Settings {
+    pub service: str
+    pub traces: otel.http.Config
+}
+
+priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1, localhost or [::1]"
+
+/// Telemetry is on only when some `OTEL_EXPORTER_OTLP_*` variable has a value.
+priv fn asked() -> bool needs { std.sys.Env } {
+    for pair in std.sys.Env.vars() {
+        if pair.0.starts_with("OTEL_EXPORTER_OTLP_") && !std.text.trim_matches(pair.1, " \t").is_empty() { return true }
+    }
+    false
+}
+
+/// Collectors are local: a span names topics and subscriptions, so it does not leave the machine.
+priv fn plain_loopback(url: str) -> bool {
+    let parsed = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") { return false }
+    std.text.eq_ignore_ascii_case(parsed.host, "127.0.0.1") || std.text.eq_ignore_ascii_case(parsed.host, "localhost")
+        || std.text.eq_ignore_ascii_case(parsed.host, "[::1]")
+}
+
+/// The setup the environment asks for. Every unusable setting is a `Refused` reason, never a failure, so the server
+/// starts either way. A reason names the setting and never repeats a header value or a credential.
+pub fn telemetry_config() -> Telemetry needs { std.sys.Env } {
+    if !asked() { return .Off }
+    let traces = try { otel.http.Config.from_env(.Traces)? } catch {
+        otel.Error.InvalidConfig { detail } => return .Refused(detail),
+        otel.http.Error.InvalidEndpoint { .. } => return .Refused("the collector address is not a usable http URL"),
+        otel.http.Error.UserinfoNotAllowed => return .Refused("the collector address must not carry credentials"),
+        otel.http.Error.InvalidHeader { name } => return .Refused("invalid OTLP header $name"),
+        otel.http.Error.InvalidDuration { field } => return .Refused("invalid OTLP $field"),
+        otel.Error.InvalidTraceId { .. } | otel.Error.InvalidSpanId { .. } | otel.Error.InvalidTraceState { .. }
+            | otel.Error.InvalidBaggage { .. } | otel.Error.Proto { .. } | otel.Error.Encode { .. } | otel.Error.Shutdown
+            | otel.http.Error.Transport { .. } | otel.http.Error.UnsupportedProtocol | otel.http.Error.InvalidQueueCapacity
+            | otel.http.Error.InvalidBatchSize => return .Refused("invalid OTLP setting"),
+    }
+    if !plain_loopback(traces.url(.Traces)) { return .Refused(LOOPBACK_ONLY) }
+    let name: str = std.sys.Env.var("OTEL_SERVICE_NAME") ?? ""
+    let service = std.text.trim_matches(name, " \t")
+    .On(Settings { service: if service.is_empty() { "bloopsub" } else { service.clone() }, traces: move traces })
+}
