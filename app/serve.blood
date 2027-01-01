@@ -1,0 +1,43 @@
+namespace bloopsub.app
+
+/// How many broker events wait for the export worker before new ones are dropped.
+priv const EVENT_QUEUE: u64 = 2_048
+
+/// How long shutdown waits for the worker's final flush: a little over one export deadline (2 s).
+priv const SHUTDOWN_GRACE_NS: u64 = 2_500_000_000
+
+/// Serves until `stop` is set or a signal arrives. With telemetry on, the broker records its events, the server hands
+/// them to a bounded queue without waiting, and one worker exports them as spans; with it off this is `run_with`
+/// alone. At shutdown the worker flushes what it holds for at most 2.5 s, then it is cancelled.
+pub fn serve(move listener: bloopsub.server.Listener, move broker: bloopsub.broker.Broker,
+    move telemetry: bloopsub.telemetry.Telemetry, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    match move telemetry {
+        .On(settings) => {
+            broker.observe()
+            let events = std.sync.Channel.new<bloopsub.broker.Event>(EVENT_QUEUE)
+            let ran: Option<std.sys.IoError> = .None
+            scope {
+                let worker = fork { bloopsub.telemetry.export_events(settings, events) }
+                let result = try bloopsub.server.run_with(move listener, stop, bloopsub.server.Limits {}, move broker, .Some(events.sink()))
+                ran = result.err()
+                events.close()
+                // A collector that stops accepting can hold the worker past its export deadline, so wait a bounded time
+                // for the final flush and then cancel it.
+                let until = std.sys.Clock.now() + SHUTDOWN_GRACE_NS
+                while !worker.is_finished() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(10)) ?? () }
+                if worker.is_finished() {
+                    let failed = std.tasks.Task.join_ok(move worker)
+                    if failed > 0 { std.sys.Stdio.eprintln("bloopsub: telemetry: $failed exports failed and their spans were dropped") }
+                } else {
+                    std.tasks.Task.cancel(move worker)
+                    std.sys.Stdio.eprintln("bloopsub: telemetry: the collector did not answer; the spans still queued were dropped")
+                }
+            }
+            std.sync.Channel.release(move events)
+            if ran is .Some(e) { fail e }
+        },
+        .Off | .Refused(_) => bloopsub.server.run_with(move listener, stop, bloopsub.server.Limits {}, move broker)?,
+    }
+}

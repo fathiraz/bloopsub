@@ -15,6 +15,7 @@ pub struct Settings {
     pub batch: otel.BatchConfig = otel.BatchConfig {}
 }
 
+priv const MAX_EXPORT_NS: i64 = 2_000_000_000
 priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1 or localhost"
 priv const NO_IPV6: str = "the collector cannot be an IPv6 address; use 127.0.0.1"
 
@@ -67,6 +68,9 @@ pub fn telemetry_config() -> Telemetry needs { std.sys.Env } {
         .Exact(ep) => .Exact(numeric(ep)),
     }
     traces.endpoint = endpoint
+    // shortcut: one export may take at most 2 s whatever OTEL_EXPORTER_OTLP_TIMEOUT says, so a collector that never
+    // answers holds the final flush at shutdown for 2 s and not 10; raise it if a collector on loopback is ever slower.
+    if traces.timeout.ns > MAX_EXPORT_NS { traces.timeout = std.time.millis(2_000) }
     let name: str = std.sys.Env.var("OTEL_SERVICE_NAME") ?? ""
     let service = std.text.trim_matches(name, " \t")
     .On(Settings { service: if service.is_empty() { "bloopsub" } else { service.clone() }, traces: move traces })

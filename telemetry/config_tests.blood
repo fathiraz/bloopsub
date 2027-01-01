@@ -91,3 +91,21 @@ test "telemetry accepts headers and a timeout that parse" {
     assert verdict([on(), ("OTEL_EXPORTER_OTLP_HEADERS", "x-scope=demo"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")])?
         == "on bloopsub http://127.0.0.1:4318/v1/traces"
 }
+
+/// The export deadline of the settings that `telemetry_config` makes from `pairs`, in milliseconds.
+priv fn deadline_ms(pairs: [(str, str)]) -> i64 fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match telemetry_config() {
+            .On(s) => s.traces.timeout.ns / 1_000_000,
+            .Off | .Refused(_) => -1,
+        }
+    }
+}
+
+test "telemetry never waits more than two seconds on one export" {
+    // The final flush at shutdown is one export per batch, so this is how long a silent collector can hold Ctrl-C.
+    assert deadline_ms([on()])? == 2000
+    assert deadline_ms([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "30000")])? == 2000
+    assert deadline_ms([on(), ("OTEL_EXPORTER_OTLP_TIMEOUT", "500")])? == 500
+}

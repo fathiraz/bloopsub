@@ -7,15 +7,14 @@ priv const WAIT_NS: u64 = 50_000_000
 /// left. A failed export drops its batch: telemetry never fails or slows the server, it only loses spans. The result is
 /// how many exports failed, for the caller to report. Only plain http to 127.0.0.1 is ever attempted
 /// (`telemetry_config` refuses anything else), so no TLS stack and no name lookup.
-pub fn export_events(move settings: Settings, events: std.sync.Channel<bloopsub.broker.Event>) -> u64
+pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broker.Event>) -> u64
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let Settings { service, traces, batch } = move settings
-    let fetch = traces.client_fetch_config()
+    let fetch = settings.traces.client_fetch_config()
     let tracer = try { otel.Tracer.new(otel.TracerConfig {})? } catch {
         std.os.Errno { .. } => return 0,
     }
-    let pending = otel.BatchProcessor.new(otel.Resource.with_service_name(service), batch)
-    let exporter = otel.http.Exporter.new(move traces)
+    let pending = otel.BatchProcessor.new(otel.Resource.with_service_name(settings.service), settings.batch)
+    let exporter = otel.http.Exporter.new(settings.traces.clone())
     let failed: u64 = 0
     provide { http.LiteralLookup, tls.Disabled, http.ClientFetch(fetch) } {
         loop {
