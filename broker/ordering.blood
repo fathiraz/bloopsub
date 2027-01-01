@@ -38,8 +38,15 @@ priv fn ordering_leased(mut b: Broker, generation: u64, id: u64) {
     let _ = b.park_rank.remove(rank_key(generation, id))
 }
 
-/// The last lease of a key returns the messages parked behind it to the front of the queue. Messages returned
-/// earlier still wait there, so the two groups are merged by rank to keep the order across keys.
+/// A key whose last lease ended, and the messages parked behind it that are due back in the queue.
+priv struct Freed {
+    sub: str
+    generation: u64
+    slot: str
+}
+
+/// Counts one lease of `key` down. When it was the last, the messages parked behind the key go back to the queue at
+/// once, or with the rest of the batch when the caller is releasing many leases (`ordering_defer`).
 priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
     if key.is_empty() { return }
     let slot = ordering_slot(generation, key)
@@ -48,7 +55,40 @@ priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
         b.in_flight_keys.insert(slot, count - 1)
         return
     }
-    let .Some(ids) = b.blocked.remove(slot) else { return }
+    b.ordering_freed.push(Freed { sub: sub.clone(), generation, slot })
+    if !b.ordering_defer { ordering_restore(mut b) }
+}
+
+/// Returns the messages parked behind every key freed since the last call to the front of their queues, in one pass
+/// per subscription: restoring key by key would merge and sort everything restored so far again for each key.
+priv fn ordering_restore(mut b: Broker) {
+    let freed = std.mem.take(mut b.ordering_freed)
+    let generations: Vec<u64> = []
+    for f in freed {
+        if !generations.contains(f.generation) { generations.push(f.generation) }
+    }
+    for generation in generations {
+        let sub = ""
+        let slots: Vec<str> = []
+        for f in freed {
+            if f.generation == generation {
+                sub = f.sub.clone()
+                slots.push(f.slot.clone())
+            }
+        }
+        ordering_restore_group(mut b, sub, generation, slots)
+    }
+}
+
+/// Messages returned earlier still wait in the queue, so the two groups are merged by rank to keep the order across keys.
+priv fn ordering_restore_group(mut b: Broker, sub: str, generation: u64, slots: Vec<str>) {
+    let ids: Vec<u64> = []
+    for slot in slots.view_of() {
+        if b.blocked.remove(slot) is .Some(parked) {
+            for id in parked { ids.push(id) }
+        }
+    }
+    if ids.is_empty() { return }
     let .Some(q) = b.queues.remove(sub) else { return }
     let waiting: Vec<u64> = []
     loop {
@@ -57,7 +97,8 @@ priv fn ordering_release(mut b: Broker, sub: str, generation: u64, key: str) {
         let .Some(id) = q.pop_front() else { break }
         waiting.push(id)
     }
-    if !waiting.is_empty() {
+    // One key's parked messages are already in rank order. Several keys, or earlier ones, are not.
+    if !waiting.is_empty() || slots.len() > 1 {
         for id in ids { waiting.push(id) }
         std.sort.sort_by_key(mut waiting.items.slice_mut(0, waiting.len()), { id => b.park_rank.lookup(rank_key(generation, id)) ?? 0 })
         ids = waiting
