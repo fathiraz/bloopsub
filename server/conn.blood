@@ -43,9 +43,10 @@ pub struct State {
     pub json: bloopsub.api.wire.Registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
 }
 
-priv fn simple(which: Target) -> bloopsub.server.rest.Response {
+priv fn simple(which: Target, path: str, state: State) -> bloopsub.server.rest.Response {
     match which {
         .Health => bloopsub.server.rest.Response { status: 200 },
+        .Stats => bloopsub.server.rest.stats(path, state.broker),
         .MethodNotAllowed { allow } => bloopsub.server.rest.Response { status: 405, allow: allow.clone() },
         _ => {
             let (status, _, body) = bloopsub.server.rest.not_found()
@@ -133,7 +134,7 @@ priv fn h1(mut c: Conn, mut state: State) needs { std.sys.Clock } {
                         .Parked(id) => c.waiting.insert(0, Wait { id, until: std.sys.Clock.now() + 90_000_000_000 }),
                     }
                 } else {
-                    reply_h1(mut c, simple(which), head.method is .Head)
+                    reply_h1(mut c, simple(which, path, state), head.method is .Head)
                 }
                 off += total
                 if head.chunked {
@@ -285,7 +286,7 @@ priv fn dispatch(mut c: Conn, mut h: http.H2Conn, move event: http.H2StreamEvent
                 },
                 .Rest => c.bodies.insert(stream, Request { method, path }),
                 _ => {
-                    send_http(mut c, mut h, stream, simple(which), method == "HEAD")?
+                    send_http(mut c, mut h, stream, simple(which, path, state), method == "HEAD")?
                     return
                 },
             }

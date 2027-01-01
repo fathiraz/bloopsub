@@ -28,6 +28,12 @@ JSON stops the start: stderr gets `bloopsub: setup FILE: <entry>: <reason>`, the
 Every entry needs a `name`; an entry without one is refused instead of being given a generated name.
 Without the flag nothing changes.
 
+`GET /bloopsub/stats?project=P` is also a bloopsub extension that the Java emulator does not have. It is served on the
+same listener as `/healthz`, is never under `/v1`, and answers
+`{"subscriptions":[{"name":"projects/P/subscriptions/S","backlog":N}]}` with each subscription of project `P`, sorted by
+name, and the messages it still holds: queued, parked behind an ordering key, leased or waiting to be redelivered. It
+carries names and counts only. A missing `project` is a 400 and any method but GET is a 405 with `Allow: GET`.
+
 A single event loop serves HTTP/1.1 and cleartext HTTP/2. The server accepts
 gRPC POSTs on HTTP/2 with the gRPC media type. It routes unary REST under
 `/v1/` with JSON or no Content-Type. GET and HEAD on `/healthz` return 200.

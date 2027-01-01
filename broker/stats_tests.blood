@@ -1,0 +1,45 @@
+namespace bloopsub.broker
+
+/// `name=backlog` for each entry, in the order `backlogs` returns them.
+priv fn shown(b: Broker, project: str) -> str {
+    let out = ""
+    for (name, n) in b.backlogs(project) { out.push("$name=$n;") }
+    out
+}
+
+test "broker backlogs counts queued parked and leased messages" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_B, topic: P_TOPIC })?
+        assert shown(b, "demo-pol") == "$P_SUB_A=0;$P_SUB_B=0;"
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("a1", "A"), ord_msg("a2", "A"), ord_msg("b1", "B")],
+        })?
+        // Ordered: a1 is leased, then b1, and a2 waits behind a1. Unordered: one leased and two queued.
+        assert lease_pull_pol(mut b, P_SUB_A, 1)?.len() == 1
+        assert lease_pull_pol(mut b, P_SUB_A, 10)?.len() == 1
+        let first = lease_pull_pol(mut b, P_SUB_B, 1)?
+        assert shown(b, "demo-pol") == "$P_SUB_A=3;$P_SUB_B=3;"
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_B, ack_ids: [first[0].ack_id.clone()] })?
+        assert shown(b, "demo-pol") == "$P_SUB_A=3;$P_SUB_B=2;"
+    }
+}
+
+test "broker backlogs lists only the asked project, by name" {
+    let b = Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/demo-pol/topics/events" })?
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/demo-other/topics/events" })?
+    for name in ["projects/demo-pol/subscriptions/zulu", "projects/demo-pol/subscriptions/alpha"] {
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: name.clone(), topic: "projects/demo-pol/topics/events" })?
+    }
+    let _ = b.create_subscription(google.pubsub.v1.Subscription {
+        name: "projects/demo-other/subscriptions/alpha", topic: "projects/demo-other/topics/events",
+    })?
+    assert shown(b, "demo-pol") == "projects/demo-pol/subscriptions/alpha=0;projects/demo-pol/subscriptions/zulu=0;"
+    assert shown(b, "demo-other") == "projects/demo-other/subscriptions/alpha=0;"
+    assert shown(b, "demo-none") == ""
+    // A prefix of another project ID is not that project.
+    assert shown(b, "demo") == ""
+}

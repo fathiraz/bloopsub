@@ -1,0 +1,17 @@
+namespace bloopsub.broker
+
+/// Each subscription of `project` with how many messages it still holds: waiting in its queue, parked behind an
+/// ordering key, leased or waiting to be redelivered. Sorted by name.
+// shortcut: this lists the ids (`backlog`) and sorts them for every subscription on every call; count without the
+// list if a stats client ever polls a subscription with a backlog in the millions.
+pub fn Broker.backlogs(b: Broker, project: str) -> Vec<(str, u64)> {
+    let prefix = "projects/$project/subscriptions/"
+    let names: Vec<str> = []
+    for name in b.subs.keys_view() {
+        if name.starts_with(prefix) { names.push(name.clone()) }
+    }
+    names.sort()
+    let out: Vec<(str, u64)> = []
+    for name in names { out.push((name.clone(), backlog(b, name).len())) }
+    out
+}

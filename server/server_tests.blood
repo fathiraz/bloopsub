@@ -839,3 +839,36 @@ test "server serves the broker it is given" {
         assert ok.load(std.sync.Ordering.Acquire) == 1
     }
 }
+
+test "server serves stats over h1 and h2c" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let broker = l.broker()
+        // `?` here would leave the linear listener unconsumed; a failed create shows as the answers below.
+        let _ = broker.create_topic(google.pubsub.v1.Topic { name: "projects/demo-srv/topics/events" }) ?? google.pubsub.v1.Topic {}
+        let _ = broker.create_subscription(google.pubsub.v1.Subscription {
+            name: "projects/demo-srv/subscriptions/worker", topic: "projects/demo-srv/topics/events",
+        }) ?? google.pubsub.v1.Subscription {}
+        let stop = std.sync.Atomic.new<bool>(false)
+        let ok = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let text = exchange(port, b"GET /bloopsub/stats?project=demo-srv HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") ?? ""
+                if text.starts_with("HTTP/1.1 200 ") && text.contains("Content-Type: application/json\r\n")
+                    && text.ends_with("{\"subscriptions\":[{\"name\":\"projects/demo-srv/subscriptions/worker\",\"backlog\":0}]}") {
+                    let _ = ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                }
+                let wrong = exchange(port, b"POST /bloopsub/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? ""
+                if wrong.starts_with("HTTP/1.1 405 ") && wrong.contains("\r\nAllow: GET\r\n") { let _ = ok.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let missing = exchange(port, b"GET /bloopsub/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") ?? ""
+                if missing.starts_with("HTTP/1.1 400 ") { let _ = ok.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if (h2c_status(port, "/bloopsub/stats?project=demo-srv") ?? "") == "200" { let _ = ok.fetch_add(1, std.sync.Ordering.AcqRel) }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move cli) }
+            run_with(move l, stop, Limits {}, move broker)?
+        }
+        assert ok.load(std.sync.Ordering.Acquire) == 4
+    }
+}

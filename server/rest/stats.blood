@@ -1,0 +1,38 @@
+namespace bloopsub.server.rest
+
+/// The value of the `project` query parameter of `raw_target`, or an empty string without one.
+priv fn project_of(raw_target: str) -> str {
+    let found: Option<u64> = try raw_target.find("?")
+    let .Some(at) = found else { return "" }
+    let query = raw_target[at + 1..].clone()
+    for item in query.split("&") {
+        let pair = item.clone()
+        let eq = pair.find("=") ?? pair.len()
+        if pair[0..eq] != "project" || eq >= pair.len() { continue }
+        return decode_segment(pair[eq + 1..].clone().replace("+", " ")) ?? ""
+    }
+    ""
+}
+
+/// The answer to `GET /bloopsub/stats?project=P`, a bloopsub extension: each subscription of the project with its
+/// backlog, as `{"subscriptions":[{"name":"projects/P/subscriptions/S","backlog":N}]}`.
+pub fn stats(raw_target: str, b: bloopsub.broker.Broker) -> Response {
+    let project = project_of(raw_target)
+    if project.is_empty() {
+        return error_response(bloopsub.api.wire.Status { code: .InvalidArgument, message: "project is required" })
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"subscriptions\":[")
+    let first = true
+    for (name, backlog) in b.backlogs(project) {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, name)
+        out.push_str(",\"backlog\":")
+        out.push_u64(backlog)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    Response { status: 200, content_type: "application/json", body: out.to_str() ?? "" }
+}

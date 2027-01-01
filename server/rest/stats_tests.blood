@@ -1,0 +1,52 @@
+namespace bloopsub.server.rest
+
+priv fn seeded() -> bloopsub.broker.Broker needs { std.sys.Clock } {
+    let b = bloopsub.broker.Broker.new()
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: "projects/demo-stat/topics/events" }) ?? google.pubsub.v1.Topic {}
+    for name in ["projects/demo-stat/subscriptions/beta", "projects/demo-stat/subscriptions/alpha"] {
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: name.clone(), topic: "projects/demo-stat/topics/events",
+        }) ?? google.pubsub.v1.Subscription {}
+    }
+    let _ = b.publish(google.pubsub.v1.PublishRequest {
+        topic: "projects/demo-stat/topics/events", messages: [google.pubsub.v1.PubsubMessage { data: b"one" }],
+    }) ?? google.pubsub.v1.PublishResponse {}
+    b
+}
+
+test "rest stats lists each subscription with its backlog" {
+    provide { std.sys.Clock.Test } {
+        let b = seeded()
+        let r = stats("/bloopsub/stats?project=demo-stat", b)
+        assert r.status == 200
+        assert r.content_type == "application/json"
+        assert r.body == "{\"subscriptions\":[{\"name\":\"projects/demo-stat/subscriptions/alpha\",\"backlog\":1},{\"name\":\"projects/demo-stat/subscriptions/beta\",\"backlog\":1}]}"
+    }
+}
+
+test "rest stats for a project without subscriptions is an empty list" {
+    provide { std.sys.Clock.Test } {
+        let b = seeded()
+        let r = stats("/bloopsub/stats?project=demo-none", b)
+        assert r.status == 200 && r.body == "{\"subscriptions\":[]}"
+    }
+}
+
+test "rest stats reads the project from among other parameters and decodes it" {
+    provide { std.sys.Clock.Test } {
+        let b = seeded()
+        assert stats("/bloopsub/stats?x=1&project=demo%2Dstat&y=2", b).body.contains("\"backlog\":1")
+        assert stats("/bloopsub/stats?project=demo-stat&project=demo-none", b).status == 200
+    }
+}
+
+test "rest stats needs a project" {
+    provide { std.sys.Clock.Test } {
+        let b = seeded()
+        for target in ["/bloopsub/stats", "/bloopsub/stats?", "/bloopsub/stats?project=", "/bloopsub/stats?other=demo-stat"] {
+            let r = stats(target, b)
+            assert r.status == 400
+            assert r.body.contains("project is required")
+        }
+    }
+}

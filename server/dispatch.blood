@@ -9,6 +9,7 @@ pub enum Target {
     Grpc,
     Rest,
     Health,
+    Stats,
     NotFound,
     MethodNotAllowed { allow: str },
 }
@@ -19,7 +20,7 @@ priv fn media(content_type: str) -> str {
     std.text.ascii_lower_str(content_type[0..semi].trim())
 }
 
-/// Routes one request. `/healthz` is matched exactly (only the query is ignored). gRPC needs h2,
+/// Routes one request. `/healthz` and `/bloopsub/stats` are matched exactly (only the query is ignored). gRPC needs h2,
 /// an `application/grpc[+x]` media type and POST. REST needs HTTP/1.1 or h2, a `/v1/` path and a
 /// JSON media type or none.
 priv fn classify(h2: bool, http10: bool, method: str, raw_path: str, content_type: Option<str>) -> Target {
@@ -27,6 +28,10 @@ priv fn classify(h2: bool, http10: bool, method: str, raw_path: str, content_typ
     if path == "/healthz" {
         if method == "GET" || method == "HEAD" { return .Health }
         return .MethodNotAllowed { allow: "GET, HEAD" }
+    }
+    if path == "/bloopsub/stats" {
+        if method == "GET" { return .Stats }
+        return .MethodNotAllowed { allow: "GET" }
     }
     let m = if content_type is .Some(ct) { media(ct) } else { "" }
     if m == "application/grpc" || m.starts_with("application/grpc+") {
