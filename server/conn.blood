@@ -1,6 +1,7 @@
 namespace bloopsub.server
 
 /// Request bytes one connection may hold for unfinished calls: two maximum-size messages.
+// shortcut: up to MAX_CLIENTS (200) connections may each hold this much, about 12.5 GiB in the worst case, add a shared byte budget if untrusted or many heavy clients ever connect
 priv const INBOUND_LIMIT: u64 = 2 * bloopsub.api.wire.MAX_MESSAGE_BYTES
 
 pub struct Conn {
@@ -14,6 +15,7 @@ pub struct Conn {
     priv calls: Map<u32, bloopsub.server.rpc.Call> = Map.new()
     priv bodies: Map<u32, Request> = Map.new()
     priv waiting: Map<u32, Wait> = Map.new()
+    priv out_wait: Map<u32, OutWait> = Map.new()
     priv sniff: bool = true
     priv h2: Option<http.H2Conn> = .None
     priv scan: u64 = 0
@@ -36,6 +38,13 @@ priv struct Request {
 priv struct Wait {
     id: u64
     until: u64
+}
+
+/// Reply bytes a stream still holds behind HTTP/2 flow control, and when they last shrank.
+@derive(Copy)
+priv struct OutWait {
+    queued: u64
+    moved: u64
 }
 
 pub struct State {
@@ -155,13 +164,17 @@ priv fn field(headers: Vec<http.H2Field>, name: str) -> Option<str> {
     .None
 }
 
-priv fn send_http(mut c: Conn, mut h: http.H2Conn, stream: u32, reply: bloopsub.server.rest.Response, head: bool) fails { http.H2Error } {
+priv fn send_http(mut c: Conn, mut h: http.H2Conn, stream: u32, reply: bloopsub.server.rest.Response, head: bool)
+    needs { std.sys.Clock } fails { http.H2Error } {
     let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "${reply.status}")]
     if !reply.allow.is_empty() { fields.push(http.H2Field.new("allow", reply.allow)) }
     if !reply.content_type.is_empty() { fields.push(http.H2Field.new("content-type", reply.content_type)) }
     let empty = reply.body.is_empty() || head
     h.send_headers(stream, move fields, empty, mut c.tx)?
-    if !empty { h.send_data(stream, reply.body, true, mut c.tx)? }
+    if !empty {
+        h.send_data(stream, reply.body, true, mut c.tx)?
+        note_out(mut c, h, stream)
+    }
 }
 
 priv fn finish(mut c: Conn, mut h: http.H2Conn, stream: u32, started: bool, status: grpc.Status) fails { http.H2Error } {
@@ -172,13 +185,15 @@ priv fn finish(mut c: Conn, mut h: http.H2Conn, stream: u32, started: bool, stat
     }
 }
 
-priv fn send_rpc(mut c: Conn, mut h: http.H2Conn, stream: u32, mut call: bloopsub.server.rpc.Call, data: [u8]) fails { http.H2Error } {
+priv fn send_rpc(mut c: Conn, mut h: http.H2Conn, stream: u32, mut call: bloopsub.server.rpc.Call, data: [u8])
+    needs { std.sys.Clock } fails { http.H2Error } {
     let payload = grpc.frame_message(data, .Identity, bloopsub.server.rpc.limits()) ?? fail http.H2Error { stream, code: .Internal }
     if !call.started {
         h.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false, mut c.tx)?
         call.started = true
     }
     h.send_data(stream, payload, false, mut c.tx)?
+    note_out(mut c, h, stream)
 }
 
 /// Request bytes this connection holds for calls and REST bodies that have not finished.
@@ -193,12 +208,32 @@ priv fn buffered(c: Conn) -> u64 {
     total
 }
 
+/// A peer that stops granting credit leaves its reply queued in the HTTP/2 layer while `tx` stays empty, so the write
+/// stall cannot see it. This records what `stream` still holds, and keeps the time of the last drop.
+priv fn note_out(mut c: Conn, h: http.H2Conn, stream: u32) needs { std.sys.Clock } {
+    let queued = h.queued_out(stream)
+    if queued == 0 {
+        let _ = c.out_wait.remove(stream)
+        return
+    }
+    let moved = std.sys.Clock.now()
+    if c.out_wait.get_view(stream) is .Some(w) {
+        if queued >= w.queued { moved = w.moved }
+    }
+    c.out_wait.insert(stream, OutWait { queued, moved })
+}
+
+priv fn refresh_out(mut c: Conn, h: http.H2Conn) needs { std.sys.Clock } {
+    for stream in c.out_wait.keys_view().to_vec() { note_out(mut c, h, stream) }
+}
+
 priv fn cancel(mut c: Conn, stream: u32, mut b: bloopsub.broker.Broker) {
     if c.calls.remove(stream) is .Some(call) {
         if call.waiter is .Some(id) { b.close_waiter(id) }
     }
     if c.waiting.remove(stream) is .Some(w) { b.close_waiter(w.id) }
     let _ = c.bodies.remove(stream)
+    let _ = c.out_wait.remove(stream)
 }
 
 /// A send that failed on one stream resets that stream and leaves the connection and its other streams running.
@@ -329,6 +364,7 @@ priv fn receive_h2(mut c: Conn, mut h: http.H2Conn, mut state: State) needs { st
         }
     }
     c.rx.consume(at)
+    refresh_out(mut c, h)
 }
 
 priv fn h2_config() -> http.H2Config {
@@ -377,15 +413,26 @@ pub fn Conn.sent(mut c: Conn, n: u64, now: u64) {
 priv fn idle_for(now: u64, since: u64) -> u64 { if now > since { now - since } else { 0 } }
 
 /// True when the peer holds the connection without progress: a request that stopped arriving part
-/// way, or queued output it does not read. A parked pull or an open stream waits on the broker,
-/// not on the peer, so it is never stalled.
+/// way, queued output it does not read, or a reply it stopped granting flow-control credit for.
+/// A parked pull or an open stream waits on the broker, not on the peer, so it is never stalled.
 pub fn Conn.stalled(c: Conn, now: u64, stall_ns: u64) -> bool {
+    for stream in c.out_wait.keys_view() {
+        if c.out_wait.get_view(stream) is .Some(w) {
+            if idle_for(now, w.moved) > stall_ns { return true }
+        }
+    }
     let partial = buffered(c) > 0 || (!c.rx.is_empty() && c.waiting.is_empty() && c.tx.is_empty())
     if partial && idle_for(now, c.last_rx) > stall_ns { return true }
     !c.tx.is_empty() && idle_for(now, c.last_tx) > stall_ns
 }
 
 pub fn Conn.pending(c: Conn) -> bool { !c.waiting.is_empty() || !c.calls.is_empty() }
+
+/// True when nothing on the connection waits on the peer or the broker: no call, reply or partial request in flight.
+/// Closing it costs that client a reconnect and nothing else.
+pub fn Conn.idle(c: Conn) -> bool {
+    c.rx.is_empty() && c.tx.is_empty() && c.calls.is_empty() && c.waiting.is_empty() && c.bodies.is_empty() && c.out_wait.is_empty()
+}
 
 priv fn wake_stream(mut c: Conn, mut h: http.H2Conn, mut b: bloopsub.broker.Broker, stream: u32, now: u64, ids: Vec<u64>)
     needs { std.sys.Clock } fails { http.H2Error } {
@@ -465,6 +512,7 @@ pub fn Conn.wake(mut c: Conn, mut state: State, ids: Vec<u64>, now: u64)
     }
     if std.mem.replace(mut c.h2, .None) is .Some(h) {
         wake_streams(mut c, mut h, mut state.broker, now, ids)?
+        refresh_out(mut c, h)
         c.h2 = .Some(move h)
     }
 }

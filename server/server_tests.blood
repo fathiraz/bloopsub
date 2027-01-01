@@ -572,6 +572,121 @@ test "server conn that never reads is stalled" {
     assert c.stalled(500 + STALL_NS + 1, STALL_NS)
 }
 
+/// A client that reads what the server sent and gives the stream its credit back, so the server may send more.
+priv fn grant(mut client: http.H2Conn, mut c: Conn) fails { http.H2Error } {
+    let at: u64 = 0
+    loop {
+        let next = client.receive_stream(c.tx, mut at, mut c.rx)?
+        let .Some(event) = next else { break }
+        match move event {
+            .Data { stream, bytes, .. } => client.release_stream_capacity(stream, bytes.len(), mut c.rx)?,
+            _ => (),
+        }
+    }
+    c.tx.consume(at)
+}
+
+/// A Pull of one 8 KiB message over a client whose stream window is 1 KiB, so most of the reply waits on flow control.
+/// Returns the client and the stream. The server's first burst, 1 KiB of the reply, is in `c.tx`.
+priv fn stuck_pull(mut c: Conn, mut state: State) -> (http.H2Conn, u32)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, http.H2Error, http.BadUrl, grpc.Status } {
+    let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+    let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+    let msg = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(8192, 0x61) }
+    let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+    let config = http.H2Config.streaming()
+    config.initial_stream_window = 1024
+    let client = http.H2Conn.open(.Client, config, mut c.rx)
+    let stream = unary(mut client, mut c, "/google.pubsub.v1.Subscriber/Pull", google.pubsub.v1.PullRequest { subscription: SUB, max_messages: 1 }.encode())?
+    c.receive(mut state)
+    (client, stream)
+}
+
+/// Unsent reply bytes the server holds for `stream`.
+priv fn held(c: Conn, stream: u32) -> u64 {
+    if c.h2 is .Some(h) { return h.queued_out(stream) }
+    0
+}
+
+test "server conn with an h2 response stuck on flow control is stalled" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let (_, stream) = stuck_pull(mut c, mut state)?
+        // The socket took the first burst. The client never gives the stream more credit.
+        c.tx.clear()
+        assert !c.closing && !c.pending()
+        assert held(c, stream) > 4096
+        let queued = std.sys.Clock.now()
+        assert !c.stalled(queued + STALL_NS, STALL_NS)
+        assert c.stalled(queued + STALL_NS + 1, STALL_NS)
+    }
+}
+
+test "server conn with an h2 response that keeps moving is not stalled" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let (client, stream) = stuck_pull(mut c, mut state)?
+        // The peer returns 1 KiB of credit every 30 s: 90 s in all, longer than one stall timeout.
+        for _ in 0..3 {
+            std.sys.Clock.Test.advance(std.time.nanos(30_000_000_000))
+            let before = held(c, stream)
+            grant(mut client, mut c)?
+            c.receive(mut state)
+            // The socket is taking the output as it appears, so only the reply's flow control can stall.
+            c.last_tx = std.sys.Clock.now()
+            assert held(c, stream) > 0 && held(c, stream) < before
+            assert !c.stalled(std.sys.Clock.now(), STALL_NS)
+        }
+        c.tx.clear()
+        let moved = std.sys.Clock.now()
+        assert !c.stalled(moved + STALL_NS, STALL_NS)
+        assert c.stalled(moved + STALL_NS + 1, STALL_NS)
+    }
+}
+
+test "server conn is idle only when nothing is pending" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+        let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+        let fresh = Conn.new(-1)
+        assert fresh.idle()
+        // A keep-alive client that was answered is idle again once the reply is written.
+        let served = Conn.new(-1)
+        served.rx.push_str("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        served.receive(mut state)
+        assert !served.tx.is_empty() && !served.idle()
+        served.tx.clear()
+        assert served.idle()
+        let half = Conn.new(-1)
+        half.rx.push_str("POST /v1/$TOPIC:publish HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+        half.receive(mut state)
+        assert !half.idle()
+        let unread = Conn.new(-1)
+        unread.tx.push_str("HTTP/1.1 200 OK\r\n")
+        assert !unread.idle()
+        let parked = Conn.new(-1)
+        let body = "{\"maxMessages\":1}"
+        parked.rx.push_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        parked.receive(mut state)
+        assert parked.pending() && !parked.idle()
+        let streaming = Conn.new(-1)
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut streaming.rx)
+        let req = google.pubsub.v1.StreamingPullRequest { subscription: SUB, stream_ack_deadline_seconds: 10 }
+        let _ = incoming(mut client, mut streaming, grpc.frame_message(req.encode(), .Identity, grpc.EnvelopeLimits {})?)?
+        streaming.receive(mut state)
+        streaming.tx.clear()
+        assert !streaming.idle()
+        let other = State {}
+        let stuck = Conn.new(-1)
+        let _ = stuck_pull(mut stuck, mut other)?
+        stuck.tx.clear()
+        assert !stuck.idle()
+    }
+}
+
 /// True when the server closes `fd` within `ns`. Polls without blocking, so a server that never closes fails the test.
 priv fn closed_within(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
@@ -603,33 +718,149 @@ priv fn healthy(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoE
     }
 }
 
+/// Creates the topic and the subscription the parked-pull tests use, over short connections.
+priv fn make_subscription(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let _ = exchange(port, b"PUT /v1/projects/demo-srv/topics/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+    let body = "{\"topic\":\"$TOPIC\"}"
+    let _ = exchange(port, std.bytes.of_str("PUT /v1/$SUB HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+}
+
+/// A client whose REST pull is parked on the empty subscription.
+priv fn parked_pull(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(loopback(port), .None)?
+    errdefer { std.sys.Net.close(move fd) ?? () }
+    let body = "{\"maxMessages\":1}"
+    std.sys.Net.send(fd, std.bytes.of_str("POST /v1/$SUB:pull HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+    // The loop looks at its sockets at least every 100 ms, so by now the pull is parked.
+    std.sys.Clock.sleep(std.time.millis(300))
+    fd
+}
+
+/// One keep-alive HTTP/1.1 response with a Content-Length body.
+priv fn response(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            err => {
+                if blocked(err) {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                }
+                break
+            },
+        }
+        if n == 0 { break }
+        let text = rx.to_str()?
+        let parts = text.split("\r\n\r\n")
+        if parts.len() < 2 { continue }
+        let want: u64 = 0
+        for line in parts[0].lines() {
+            if line.starts_with("Content-Length: ") { want = std.num.parse_u64(line[16..line.len()]) ?? 0 }
+        }
+        if parts[1].len() >= want { break }
+    }
+    rx.to_str()?
+}
+
 test "server refuses clients past the cap" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bind(loopback(0))?
         let port = l.port()
         let stop = std.sync.Atomic.new<bool>(false)
-        let served = std.sync.Atomic.new<u64>(0)
         let refused = std.sync.Atomic.new<u64>(0)
+        let kept = std.sync.Atomic.new<u64>(0)
         scope {
             let cli: std.tasks.Task<(), std.sys.IoError> = fork {
                 defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
-                // A reply proves each of the two admitted clients is registered before the third connects.
-                let first = std.sys.Net.connect(loopback(port), .None)?
+                make_subscription(port) ?? ()
+                // Both admitted clients are waiting on the broker, so neither can give up its place.
+                let first = parked_pull(port)?
                 defer { std.sys.Net.close(move first) ?? () }
-                let second = std.sys.Net.connect(loopback(port), .None)?
+                let second = parked_pull(port)?
                 defer { std.sys.Net.close(move second) ?? () }
-                if (healthy(first) ?? false) && (healthy(second) ?? false) { let _ = served.fetch_add(1, std.sync.Ordering.AcqRel) }
                 let third = std.sys.Net.connect(loopback(port), .None)?
                 defer { std.sys.Net.close(move third) ?? () }
                 if closed_within(third, 2_000_000_000)? { let _ = refused.fetch_add(1, std.sync.Ordering.AcqRel) }
-                if (healthy(first) ?? false) && (healthy(second) ?? false) { let _ = served.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if !closed_within(first, 500_000_000)? && !closed_within(second, 500_000_000)? { let _ = kept.fetch_add(1, std.sync.Ordering.AcqRel) }
             }
             defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
             let broker = l.broker()
             run_with(move l, stop, Limits { max_clients: 2, stall_ns: STALL_NS }, move broker)?
         }
         assert refused.load(std.sync.Ordering.Acquire) == 1
-        assert served.load(std.sync.Ordering.Acquire) == 2
+        assert kept.load(std.sync.Ordering.Acquire) == 1
+    }
+}
+
+test "server admits a new client by closing the longest-idle one at the cap" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let quiet = std.sync.Atomic.new<u64>(0)
+        let admitted = std.sync.Atomic.new<u64>(0)
+        let evicted = std.sync.Atomic.new<u64>(0)
+        let spared = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let first = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move first) ?? () }
+                let second = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move second) ?? () }
+                // At the cap and silent: nothing is evicted until somebody else needs the place.
+                if !closed_within(first, 1_500_000_000)? { let _ = quiet.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let third = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move third) ?? () }
+                if healthy(third) ?? false { let _ = admitted.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if closed_within(first, 2_000_000_000)? { let _ = evicted.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if healthy(second) ?? false { let _ = spared.fetch_add(1, std.sync.Ordering.AcqRel) }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
+            let broker = l.broker()
+            run_with(move l, stop, Limits { max_clients: 2, stall_ns: STALL_NS }, move broker)?
+        }
+        assert quiet.load(std.sync.Ordering.Acquire) == 1
+        assert admitted.load(std.sync.Ordering.Acquire) == 1
+        assert evicted.load(std.sync.Ordering.Acquire) == 1
+        assert spared.load(std.sync.Ordering.Acquire) == 1
+    }
+}
+
+test "server never evicts a connection with a parked pull" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let served = std.sync.Atomic.new<u64>(0)
+        let woke = std.sync.Atomic.new<u64>(0)
+        let evicted = std.sync.Atomic.new<u64>(0)
+        scope {
+            let cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                make_subscription(port) ?? ()
+                // The parked client is the oldest, but only the silent one may give up its place.
+                let busy = parked_pull(port)?
+                defer { std.sys.Net.close(move busy) ?? () }
+                let silent = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move silent) ?? () }
+                let newcomer = std.sys.Net.connect(loopback(port), .None)?
+                defer { std.sys.Net.close(move newcomer) ?? () }
+                let body = "{\"messages\":[{\"data\":\"aGk=\"}]}"
+                std.sys.Net.send(newcomer, std.bytes.of_str("POST /v1/$TOPIC:publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+                if (response(newcomer) ?? "").starts_with("HTTP/1.1 200 OK\r\n") { let _ = served.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if (response(busy) ?? "").contains("receivedMessages") { let _ = woke.fetch_add(1, std.sync.Ordering.AcqRel) }
+                if closed_within(silent, 2_000_000_000)? { let _ = evicted.fetch_add(1, std.sync.Ordering.AcqRel) }
+            }
+            defer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move cli) }
+            let broker = l.broker()
+            run_with(move l, stop, Limits { max_clients: 2, stall_ns: STALL_NS }, move broker)?
+        }
+        assert served.load(std.sync.Ordering.Acquire) == 1
+        assert woke.load(std.sync.Ordering.Acquire) == 1
+        assert evicted.load(std.sync.Ordering.Acquire) == 1
     }
 }
 

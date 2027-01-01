@@ -232,6 +232,12 @@ the request, such as `$alt` and `prettyPrint`, are ignored as on Java.
   [Size tests](../tests/compat/limits_tests.blood) cover the exact boundary
   and a 9 MiB delivery to default and tuned clients. The default 4 MiB client
   rejects that delivery. A 32 MiB client receives the original bytes.
+- Bloopsub serves up to 200 clients at once. It closes a client that holds a
+  half-sent request, an unread reply or a reply it stopped granting flow-control
+  credit for, for 60 seconds. At the cap it closes the idle client that has been
+  quiet the longest, and refuses a new client only when every client is busy.
+  Each client may hold up to 64 MiB of unfinished requests, so a full house of
+  large uploads could hold about 12.5 GiB.
 
 ## Run the compatibility suite
 
