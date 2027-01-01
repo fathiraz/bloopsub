@@ -65,6 +65,32 @@ priv fn close_clients(mut clients: Map<u64, Conn>) needs { std.sys.Net } {
     }
 }
 
+/// Drops a client the loop no longer serves: releases its broker waiters and its descriptor.
+priv fn close_client(mut c: Conn, mut poll: std.sys.Poller, mut b: bloopsub.broker.Broker) needs { std.sys.Net, std.sys.Poll } {
+    c.disconnect(mut b)
+    std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+    std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+}
+
+/// The idle client that has been quiet the longest, if any: the one whose place a newcomer may take.
+/// A lower token is an older connection, so it breaks ties between equally quiet clients.
+priv fn longest_idle(clients: Map<u64, Conn>) -> Option<u64> {
+    let found = false
+    let best_key: u64 = 0
+    let best_at: u64 = 0
+    for key in clients.keys_view() {
+        let .Some(c) = clients.get_view(key) else { continue }
+        if !c.idle() { continue }
+        let at = std.num.max(c.last_rx, c.last_tx)
+        if !found || at < best_at || (at == best_at && key < best_key) {
+            found = true
+            best_key = key
+            best_at = at
+        }
+    }
+    if found { .Some(best_key) } else { .None }
+}
+
 /// Tokens are unique across descriptor reuse, including stale events in the same poll batch.
 pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
@@ -114,8 +140,14 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
                     let .Ok(client) = next else { break }
                     let raw = std.os.into_raw(move client)
                     if clients.len() >= limits.max_clients {
-                        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
-                        continue
+                        // Silent clients must not lock everyone else out, so the quietest idle one makes room.
+                        // With every client busy the newcomer is the one refused.
+                        let room: Option<Conn> = if longest_idle(clients) is .Some(old) { clients.remove(old) } else { .None }
+                        let .Some(evicted) = room else {
+                            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                            continue
+                        }
+                        close_client(mut evicted, mut poll, mut state.broker)
                     }
                     token += 1
                     if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, read)).is_err() {
@@ -137,9 +169,8 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
                 let _ = std.os.into_raw(move socket_fd)
                 clients.insert(key, move c)
             } else {
-                c.disconnect(mut state.broker)
-                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
-                std.sys.Net.close(move socket_fd) ?? ()
+                let _ = std.os.into_raw(move socket_fd)
+                close_client(mut c, mut poll, mut state.broker)
             }
         }
         let now = std.sys.Clock.now()
@@ -149,9 +180,7 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
                 let .Some(current) = clients.get_view(key) else { continue }
                 if !current.stalled(now, limits.stall_ns) { continue }
                 let .Some(c) = clients.remove(key) else { continue }
-                c.disconnect(mut state.broker)
-                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
-                std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+                close_client(mut c, mut poll, mut state.broker)
             }
         }
         let _ = state.broker.expire(now)
@@ -164,9 +193,7 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
             let was_empty = c.tx.is_empty()
             if was_empty { c.last_tx = now }
             if (try c.wake(mut state, ids, now)).is_err() {
-                c.disconnect(mut state.broker)
-                std.sys.Poll.deregister(mut poll, c.fd) ?? ()
-                std.sys.Net.close(std.os.from_raw(c.fd)) ?? ()
+                close_client(mut c, mut poll, mut state.broker)
                 continue
             }
             let fd = c.fd
