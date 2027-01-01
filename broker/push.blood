@@ -87,6 +87,7 @@ priv fn reset_push(mut b: Broker, name: str) {
             if b.queues.remove(name) is .Some(q) {
                 q.push_front(lease.msg_id)
                 b.queues.insert(name.clone(), move q)
+                ordering_front(mut b, name, lease.generation, lease.msg_id)
             }
         }
     }

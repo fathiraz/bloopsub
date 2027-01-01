@@ -699,3 +699,35 @@ test "broker ordering batch ack wakes a parked pull with the messages it restore
         assert msg_text(woken.received_messages[0])? == "A2" && msg_text(woken.received_messages[1])? == "B2"
     }
 }
+
+test "broker ordering keeps a push retry ahead of restored messages when push configuration changes" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+            push_config: .Some(google.pubsub.v1.PushConfig { push_endpoint: CALLBACK }),
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("C1", "C"), ord_msg("A2", "A"), ord_msg("B2", "B")],
+        })?
+        let leased = lease_pull_pol(mut b, P_SUB_A, 2)?
+        assert leased.len() == 2 && msg_text(leased[0])? == "A1" && msg_text(leased[1])? == "B1"
+        let pushed = b.next_push(0) ?? fail NotFound {}
+        assert msg_text_of(pushed.msg) == "C1"
+        // A2 and B2 wait behind the leased keys.
+        assert lease_pull_pol(mut b, P_SUB_A, 10)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [leased[0].ack_id.clone()] })?
+        // A new endpoint cancels the delivery in flight and puts C1 back at the front.
+        b.modify_push(P_SUB_A, .Some(google.pubsub.v1.PushConfig { push_endpoint: "http://127.0.0.1:27001/other" }))?
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [leased[1].ack_id.clone()] })?
+        let rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_A, 10)? { rest.push(msg_text(m)?) }
+        assert rest == "C1A2B2"
+    }
+}
+
+priv fn msg_text_of(m: google.pubsub.v1.PubsubMessage) -> str {
+    std.text.from_utf8(m.data) ?? ""
+}
