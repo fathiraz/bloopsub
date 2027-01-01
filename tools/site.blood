@@ -107,8 +107,8 @@ priv fn markdown(page: str, source: str, mut pages: Map<str, str>) -> str
 priv const FILM: str = "assets/launch-film.mp4"
 priv const POSTER: str = "assets/launch-poster.webp"
 priv const CAPTIONS: str = "assets/launch-captions.vtt"
-priv const SHOTS: [str; 4] = ["assets/tui-table.png", "assets/tui-publish.png", "assets/tui-peek.png", "assets/tui-save.png"]
-priv const MEDIA: [str; 7] = [FILM, POSTER, CAPTIONS, SHOTS[0], SHOTS[1], SHOTS[2], SHOTS[3]]
+priv const SHOTS: [str; 7] = ["assets/tui-table.png", "assets/tui-filter.png", "assets/tui-palette.png", "assets/tui-light.png", "assets/tui-publish.png", "assets/tui-peek.png", "assets/tui-save.png"]
+priv const MEDIA: [str; 10] = [FILM, POSTER, CAPTIONS, SHOTS[0], SHOTS[1], SHOTS[2], SHOTS[3], SHOTS[4], SHOTS[5], SHOTS[6]]
 
 priv fn launch_film() -> str {
     """

@@ -1,0 +1,348 @@
+namespace bloopsub.tui
+
+priv fn shop_sub(name: str) -> google.pubsub.v1.Subscription {
+    google.pubsub.v1.Subscription { name: "projects/demo-shop/subscriptions/$name", topic: "projects/demo-shop/topics/orders", ack_deadline_seconds: 10 }
+}
+
+priv fn shop_push(name: str) -> google.pubsub.v1.Subscription {
+    let sub = shop_sub(name)
+    sub.push_config = .Some(google.pubsub.v1.PushConfig { push_endpoint: "http://127.0.0.1:9/x" })
+    sub
+}
+
+priv fn board(subs: [google.pubsub.v1.Subscription], stats: Option<Vec<(str, u64)>>) -> State {
+    let s = State.new("demo-shop", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows(subs, stats), failure: "" })
+    s
+}
+
+priv fn crowd(n: u64) -> State {
+    let subs: Vec<google.pubsub.v1.Subscription> = []
+    for i in 0..n { subs.push(shop_sub("sub-$i")) }
+    board(subs, .None)
+}
+
+priv fn frame_of(mut s: State, cols: u16, h: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, h)
+    app.draw { mut v => draw(mut s, mut v) }
+    app
+}
+
+priv fn frame_mono(mut s: State, cols: u16, h: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new_mono<Msg>(cols, h)
+    app.draw { mut v => draw(mut s, mut v) }
+    app
+}
+
+priv fn press(code: u32) -> terminal.Event { terminal.Event.Key { code: code, mods: 0, kind: terminal.KEY_PRESS } }
+
+priv fn type_in(mut s: State, text: str) {
+    for c in text.chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, press(code))
+    }
+}
+
+/// Where the escape sequence that ends a run of parameters is: the first ASCII letter.
+priv fn sgr_end(part: str) -> u64 {
+    let i: u64 = 0
+    while i < part.len() {
+        let b = part.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return i }
+        i += 1
+    }
+    part.len()
+}
+
+/// Apply one SGR parameter list to the ink in force: the foreground and background as "R;G;B" or "", and
+/// whether the text is bold.
+priv fn apply(mut fg: str, mut bg: str, mut bold: bool, params: str) {
+    let parts = params.split(";")
+    let n = parts.len()
+    let i: u64 = 0
+    while i < n {
+        let p = parts[i].clone()
+        if p == "0" || p == "" {
+            fg = ""
+            bg = ""
+            bold = false
+        } else if p == "1" {
+            bold = true
+        } else if p == "22" {
+            bold = false
+        } else if p == "39" {
+            fg = ""
+        } else if p == "49" {
+            bg = ""
+        } else if (p == "38" || p == "48") && i + 4 < n && parts[i + 1] == "2" {
+            let rgb = "${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}"
+            if p == "38" { fg = rgb } else { bg = rgb }
+            i += 4
+        }
+        i += 1
+    }
+}
+
+/// A run can end with the box's right border when it is drawn in the same ink; the border is not the text.
+priv fn strip_border(text: str) -> str {
+    if text.ends_with("│") { text[..text.len() - 3].trim() } else { text.clone() }
+}
+
+/// The ink the first run of text ending in `word` was drawn in, as "fg R;G;B bg R;G;B" plus " bold" when it
+/// was bold, or "none". The screen only re-sends a color when it changes, so this follows the stream.
+priv fn style_of(ansi: str, word: str) -> str {
+    let fg = ""
+    let bg = ""
+    let bold = false
+    for part in ansi.split("\u{1b}[") {
+        let end = sgr_end(part)
+        if end >= part.len() { continue }
+        let last = part.byte(end)
+        let text = part[end + 1..].clone()
+        if last == 109 {
+            apply(mut fg, mut bg, mut bold, part[..end].clone())
+        }
+        let body = strip_border(text.trim())
+        if !body.is_empty() && body.ends_with(word) {
+            return "fg $fg bg $bg${if bold { " bold" } else { "" }}"
+        }
+    }
+    "none"
+}
+
+test "tui screen header names the project and shows whether the table is live" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let app = frame_of(mut s, 100, 24)
+    assert app.contains("bloopsub-tui") && app.contains("project demo-shop") && app.contains("127.0.0.1:8085")
+    assert app.contains("● live")
+    assert style_of(app.ansi_str(), "● live").contains("fg 124;205;142")
+    let _ = update(mut s, Msg.Polled { rows: [], failure: "cannot reach 127.0.0.1:8085" })
+    let late = frame_of(mut s, 100, 24)
+    assert late.contains("○ out of date") && !late.contains("● live")
+    assert style_of(late.ansi_str(), "○ out of date").contains("fg 224;174;87")
+    assert style_of(late.ansi_str(), stale_line("cannot reach 127.0.0.1:8085")).contains("fg 224;174;87")
+}
+
+test "tui screen marks the selected row with a bar and a marker that follow the selection" {
+    let s = board([shop_sub("orders-worker"), shop_sub("orders-audit")], .None)
+    let app = frame_of(mut s, 100, 24)
+    assert app.contains("> orders-worker") && !app.contains("> orders-audit")
+    assert app.ansi_str().contains("48;2;35;41;48")
+    let empty = board([], .None)
+    assert !frame_of(mut empty, 100, 24).ansi_str().contains("48;2;35;41;48")
+    let _ = on_key(mut s, press(terminal.KEY_DOWN))
+    assert frame_of(mut s, 100, 24).contains("> orders-audit")
+}
+
+test "tui screen colors pull blue and push green and always spells the kind out" {
+    let s = board([shop_sub("orders-worker"), shop_push("payments-hook")], .None)
+    let app = frame_of(mut s, 100, 24)
+    let ansi = app.ansi_str()
+    assert app.contains("pull") && app.contains("push")
+    assert style_of(ansi, "pull").contains("fg 147;186;237")
+    assert style_of(ansi, "push").contains("fg 124;205;142")
+    let plain = frame_mono(mut s, 100, 24)
+    assert plain.contains("pull") && plain.contains("push") && plain.contains("> orders-worker")
+}
+
+test "tui screen shows a waiting backlog in amber and an empty or unknown one in the quiet ink, which stays readable" {
+    let stats: Vec<(str, u64)> = []
+    stats.push(("projects/demo-shop/subscriptions/orders-worker", 42))
+    stats.push(("projects/demo-shop/subscriptions/orders-audit", 0))
+    let s = board([shop_sub("orders-worker"), shop_sub("orders-audit"), shop_sub("payments-hook")], .Some(stats))
+    let ansi = frame_of(mut s, 100, 24).ansi_str()
+    assert style_of(ansi, "42").contains("fg 224;174;87")
+    assert style_of(ansi, "0").contains("fg 154;159;166")
+    assert style_of(ansi, "-").contains("fg 154;159;166")
+}
+
+test "tui screen scrolls a long table to keep the selected row in view and says where it is" {
+    let s = crowd(30)
+    let top = frame_of(mut s, 100, 14)
+    assert top.contains("sub-0") && !top.contains("sub-29") && top.contains("of 30")
+    for _ in 0..29 { let _ = on_key(mut s, press(terminal.KEY_DOWN)) }
+    let end = frame_of(mut s, 100, 14)
+    assert end.contains("sub-29") && !end.contains("sub-0") && end.contains("of 30")
+    assert s.top > 0 && s.page > 0 && s.page < 14
+}
+
+test "tui screen keeps the selected row and the key hints on a short terminal and hides the detail pane" {
+    let s = crowd(30)
+    for _ in 0..29 { let _ = on_key(mut s, press(terminal.KEY_DOWN)) }
+    let short = frame_of(mut s, 100, 10)
+    assert short.contains("sub-29") && short.row(9).contains("select") && !short.contains("delivery")
+    assert frame_of(mut s, 100, 30).contains("delivery")
+}
+
+test "tui screen still shows the title, the state, the name and the kind 40 columns wide" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let app = frame_of(mut s, 40, 24)
+    assert app.contains("bloopsub-tui") && app.contains("● live") && app.contains("orders-worker") && app.contains("pull")
+    assert !app.contains("127.0.0.1:8085")
+    assert frame_of(mut s, 100, 24).contains("127.0.0.1:8085")
+}
+
+test "tui screen keeps the last keys whole at every width and drops the first ones that do not fit" {
+    let s = board([shop_sub("orders-worker")], .None)
+    for cols in [40u16, 60, 70, 100] {
+        let hints = frame_of(mut s, cols, 24).row(23)
+        assert hints.contains("^p commands  ? keys  q quit")
+    }
+    assert frame_of(mut s, 100, 24).row(23).contains("k peek  s save")
+    assert frame_of(mut s, 60, 24).row(23).contains("k peek") && !frame_of(mut s, 60, 24).row(23).contains("/ filter")
+    assert frame_of(mut s, 40, 24).row(23).contains("s save") && !frame_of(mut s, 40, 24).row(23).contains("k peek")
+}
+
+test "tui screen cuts a long name with an ellipsis and shows the whole name in the detail pane" {
+    let name = "orders-dead-letter-replay-worker-eu"
+    let s = board([shop_sub(name)], .None)
+    let app = frame_of(mut s, 46, 24)
+    assert app.contains("…") && app.contains(name)
+}
+
+test "tui screen shows the selected subscription in full below the table and follows the selection" {
+    let sub = shop_sub("orders-worker")
+    sub.filter = "attributes.kind = \"paid\" AND hasPrefix(attributes.region, \"eu\")"
+    sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-shop/topics/orders-dlq", max_delivery_attempts: 5 })
+    let s = board([sub, shop_sub("orders-audit")], .None)
+    let app = frame_of(mut s, 70, 26)
+    assert app.contains("delivery") && app.contains("ack 10 s") && app.contains("topic")
+    assert app.contains("dead-letter") && app.contains("orders-dlq")
+    assert app.contains("hasPrefix") && app.contains("paid")
+    let _ = on_key(mut s, press(terminal.KEY_DOWN))
+    let next = frame_of(mut s, 70, 26)
+    assert !next.contains("orders-dlq") && !next.contains("hasPrefix")
+}
+
+test "tui screen keeps the key hints on the last row even when a filter is very long" {
+    let long = ""
+    for _ in 0..40 { long.push("attributes.region = \"eu\" OR ") }
+    let sub = shop_sub("orders-worker")
+    sub.filter = long
+    let s = board([sub], .None)
+    for h in [14u16, 22, 26, 40] {
+        let app = frame_of(mut s, 60, h)
+        assert app.row((h - 1).to_u64()).contains("q quit")
+    }
+}
+
+test "tui screen never draws control characters from a server in the detail pane or the header" {
+    let sub = shop_sub("orders-worker")
+    sub.topic = "projects/demo-shop/topics/t\u{1b}[2Jp"
+    sub.filter = "a\u{1b}[2Jb"
+    sub.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-shop/topics/d\u{1b}[2Jlq", max_delivery_attempts: 5 })
+    let s = State.new("dem\u{1b}[2Jo", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([sub], .None), failure: "" })
+    let app = frame_of(mut s, 100, 30)
+    assert app.contains("ab") && app.contains("dlq") && app.contains("demo")
+    assert !app.contains("[2J") && !app.ansi_str().contains("\u{1b}[2J")
+}
+
+test "tui screen explains an empty project and a filter that hides every row" {
+    let s = board([], .None)
+    assert frame_of(mut s, 100, 24).contains("No subscriptions in this project yet")
+    let t = board([shop_sub("orders-worker")], .None)
+    let _ = on_key(mut t, press('/'))
+    type_in(mut t, "zzz")
+    let hid = frame_of(mut t, 100, 24)
+    assert hid.contains("No subscriptions match “zzz”") && hid.contains("zzz") && hid.contains("enter keep") && hid.contains("esc clear")
+}
+
+test "tui screen colors outcomes and marks each with a symbol so they read without color" {
+    let s = board([shop_sub("orders-worker")], .None)
+    s.notes.push(Note { kind: NoteKind.Ok, text: "published to orders: message 1001" })
+    s.notes.push(Note { kind: NoteKind.Fail, text: "publish failed: the topic does not exist" })
+    s.notes.push(Note { kind: NoteKind.Plain, text: "  order 1001 paid" })
+    let app = frame_of(mut s, 100, 26)
+    let ansi = app.ansi_str()
+    assert style_of(ansi, "✓ published to orders: message 1001").contains("fg 124;205;142")
+    assert style_of(ansi, "✗ publish failed: the topic does not exist").contains("fg 251;152;144")
+    assert app.contains("order 1001 paid")
+    let plain = frame_mono(mut s, 100, 26)
+    assert plain.contains("✓ published to orders: message 1001") && plain.contains("✗ publish failed")
+}
+
+test "tui screen caps the outcome lines and says how many it left out" {
+    let s = board([shop_sub("orders-worker")], .None)
+    for i in 0..14 { s.notes.push(Note { kind: NoteKind.Plain, text: "line $i" }) }
+    let app = frame_of(mut s, 100, 30)
+    assert app.contains("line 0") && app.contains("… and ") && app.contains(" more") && !app.contains("line 13")
+    assert app.row(29).contains("select")
+}
+
+test "tui screen shows every line of a full peek on a tall terminal" {
+    let s = board([shop_sub("orders-worker")], .None)
+    s.notes.push(Note { kind: NoteKind.Ok, text: "peek at orders-worker: 10 messages" })
+    for i in 0..10 { s.notes.push(Note { kind: NoteKind.Plain, text: "  order $i paid" }) }
+    let app = frame_of(mut s, 100, 30)
+    assert app.contains("peek at orders-worker: 10 messages") && app.contains("order 9 paid") && !app.contains("… and ")
+}
+
+test "tui screen gives the table the room on a short terminal and says how many outcome lines it left out" {
+    let s = board([shop_sub("orders-a"), shop_sub("orders-b"), shop_sub("orders-c")], .None)
+    for i in 0..20 { s.notes.push(Note { kind: NoteKind.Plain, text: "line $i" }) }
+    let _ = on_key(mut s, press(terminal.KEY_DOWN))
+    let app = frame_of(mut s, 100, 12)
+    assert app.contains("> orders-b") && app.contains("… and ") && app.contains("line 0")
+    assert app.row(11).contains("q quit")
+}
+
+test "tui screen wears the light theme after t and the dark one again after another t" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let dark = frame_of(mut s, 100, 24).ansi_str()
+    assert dark.contains("48;2;15;18;22") && !dark.contains("48;2;244;247;251")
+    let _ = on_key(mut s, press('t'))
+    let light = frame_of(mut s, 100, 24).ansi_str()
+    assert light.contains("48;2;244;247;251") && !light.contains("48;2;15;18;22")
+    let _ = on_key(mut s, press('t'))
+    assert frame_of(mut s, 100, 24).ansi_str().contains("48;2;15;18;22")
+}
+
+test "tui screen shows the keys as caps on the last row" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let app = frame_of(mut s, 100, 24)
+    let hints = app.row(23)
+    assert hints.contains("↑↓ select") && hints.contains("/ filter") && hints.contains("p publish") && hints.contains("k peek")
+    assert hints.contains("s save") && hints.contains("^p commands") && hints.contains("? keys") && hints.contains("q quit")
+    assert style_of(app.ansi_str(), "q").contains("fg 232;96;91")
+}
+
+test "tui screen draws the replace question with a danger border and the peek question with a warning border" {
+    let calm = board([shop_sub("orders-worker")], .None)
+    let calm_ansi = frame_of(mut calm, 100, 24).ansi_str()
+    assert !calm_ansi.contains("38;2;251;152;144") && !calm_ansi.contains("38;2;224;174;87")
+    let s = board([shop_sub("orders-worker")], .None)
+    s.ask_replace("setup.json")
+    let ask = frame_of(mut s, 100, 24)
+    assert ask.ansi_str().contains("38;2;251;152;144") && ask.contains("y replace") && ask.contains("esc cancel")
+    assert ask.contains("Replacing it cannot be undone.") && style_of(ask.ansi_str(), "cannot be undone.").contains("fg 251;152;144")
+    assert frame_mono(mut s, 100, 24).contains("Replacing it cannot be undone.")
+    let dl = shop_sub("orders-worker")
+    dl.dead_letter_policy = .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-shop/topics/orders-dlq", max_delivery_attempts: 5 })
+    let t = board([dl], .None)
+    let _ = on_key(mut t, press('k'))
+    let peek = frame_of(mut t, 100, 24)
+    assert peek.ansi_str().contains("38;2;224;174;87") && peek.contains("y peek") && peek.contains("esc cancel")
+}
+
+test "tui screen lists the commands with their keys, marks the picked one and narrows as you type" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let _ = on_key(mut s, terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    let app = frame_of(mut s, 100, 30)
+    assert app.contains("Commands") && app.contains("> Refresh") && app.contains("Switch theme") && app.contains("Quit")
+    let _ = on_key(mut s, press(terminal.KEY_DOWN))
+    assert frame_of(mut s, 100, 30).contains("> Publish a message")
+    type_in(mut s, "thm")
+    let narrow = frame_of(mut s, 100, 30)
+    assert narrow.contains("Switch theme") && !narrow.contains("Refresh")
+    type_in(mut s, "zzzz")
+    assert frame_of(mut s, 100, 30).contains("No command matches “thmzzzz”")
+}
+
+test "tui screen lists every key in the help box" {
+    let s = board([shop_sub("orders-worker")], .None)
+    let _ = on_key(mut s, press('?'))
+    let app = frame_of(mut s, 100, 30)
+    assert app.contains("Keys") && app.contains("Refresh") && app.contains("Show keys") && app.contains("PgUp") && app.contains("^p")
+    assert app.contains("r         Refresh") && !app.contains("Refresh read")
+}

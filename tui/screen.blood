@@ -1,0 +1,280 @@
+namespace bloopsub.tui
+
+/// Rows that are always there: the status bar, the column titles, the line under the table and the key hints.
+priv const FIXED_ROWS: u64 = 4
+/// Table rows that stay in view before the detail pane may take the room.
+priv const MIN_TABLE_ROWS: u64 = 3
+/// The most outcome lines shown under the table: a peek's ten messages, the line above them and the note
+/// that says what was left out.
+priv const NOTE_ROWS: u64 = 12
+priv const FILTER_ROWS: u64 = 1
+/// Column widths of the table; the name takes what is left.
+priv const KIND_WIDTH: u16 = 4
+priv const ACK_WIDTH: u16 = 5
+priv const BACKLOG_WIDTH: u16 = 7
+
+/// Text in one of the theme's inks.
+priv fn ink(pen: tui.InkPen) -> tui.TextOptions {
+    tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes }
+}
+
+/// Text in one of the theme's inks, across `width`.
+priv fn ink_across(pen: tui.InkPen, width: tui.Sizing) -> tui.TextOptions {
+    tui.TextOptions { width, ..ink(pen) }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let mode = if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let th = tui.Theme.from(mode, v.color_depth())
+    let base = th.base
+    v.with_theme(th) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill, background: base }) { mut v =>
+            paint(mut s, mut v, th)
+        }
+    }
+}
+
+priv fn paint(mut s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    let h = v.height().to_u64()
+    let w = v.width().to_u64()
+    let idx = shown(s.table.rows, s.filter)
+    let inner = if w > 2 { w - 2 } else { 1 }
+    let stale = if s.table.stale.is_empty() { 0 } else { wrapped_rows(stale_line(s.table.stale), inner) }
+    let lead = FIXED_ROWS + (if s.mode == Mode.Filter { FILTER_ROWS } else { 0 }) + stale
+    let floor = if idx.len() < MIN_TABLE_ROWS { idx.len() } else { MIN_TABLE_ROWS }
+    // The outcome lines give way to the table: on a short terminal only what is left after the table's
+    // first rows is theirs.
+    let room = if h > lead + floor { h - lead - floor } else { 0 }
+    let notes = visible_notes(s.notes, std.num.clamp(room, 2, NOTE_ROWS))
+    let spent = lead + note_rows(notes, inner)
+    let picked = chosen(s)
+    let wanted: u64 = if picked is .Some(row) { detail_rows(row, w) } else { 0 }
+    let with_detail = wanted > 0 && h >= spent + wanted + floor
+    let left = h - (if h > spent { spent } else { h })
+    let cap = if with_detail { left - wanted } else { left }
+    let page = if cap > 0 { cap } else { 1 }
+    s.page = page
+    s.top = follow(s.top, s.selected, page, idx.len())
+    let end = if s.top + page < idx.len() { s.top + page } else { idx.len() }
+
+    status_bar(s, mut v, th)
+    // The body clips, so an overflow can never push the key hints off the last row.
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        table_header(mut v, th)
+        let i = s.top
+        while i < end {
+            table_row(mut v, th, s.table.rows[idx[i]], i == s.selected)
+            i += 1
+        }
+        if s.table.rows.is_empty() {
+            note_row(mut v, "No subscriptions in this project yet. Create one with the Pub/Sub API, or start bloopsub with --setup FILE.", th.quiet)
+        } else if idx.is_empty() {
+            note_row(mut v, "No subscriptions match “${s.filter}”. Press esc to clear the filter.", th.quiet)
+        }
+        let place = position(s.top, end, idx.len(), s.table.rows.len())
+        if !place.is_empty() { note_row(mut v, place, th.quiet) }
+        if !s.table.stale.is_empty() { note_row(mut v, stale_line(s.table.stale), th.warn) }
+        if with_detail { if picked is .Some(row) { detail(mut v, th, row) } }
+        for note in notes {
+            match note.kind {
+                NoteKind.Ok => note_row(mut v, "✓ ${note.text}", th.ok),
+                NoteKind.Fail => note_row(mut v, "✗ ${note.text}", th.danger),
+                NoteKind.Plain => note_row(mut v, note.text, th.text),
+            }
+        }
+    }
+    if s.mode == Mode.Filter { filter_row(mut s, mut v, th) }
+    hints(s, mut v)
+
+    if s.mode == Mode.Compose { compose_modal(mut s, mut v) }
+    if s.mode == Mode.Save { save_modal(mut s, mut v) }
+    if s.mode == Mode.Confirm { confirm_modal(s, mut v, th) }
+    if s.mode == Mode.Replace { replace_modal(s, mut v, th) }
+    if s.mode == Mode.Palette { palette_modal(mut s, mut v, th) }
+    if s.mode == Mode.Help { help_modal(mut v, th) }
+}
+
+/// Rows the outcome lines take when each wraps inside `width` cells.
+priv fn note_rows(notes: [Note], width: u64) -> u64 {
+    let n: u64 = 0
+    for note in notes { n += wrapped_rows("  ${note.text}", width) }
+    n
+}
+
+/// The top row: what this is, which project, and whether the table on screen is live. What does not fit
+/// goes whole (the address first, then the project) rather than as stubs.
+priv fn status_bar(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    let live = s.table.stale.is_empty()
+    let state = if live { "● live" } else { "○ out of date" }
+    let state_ink = if live { th.ok } else { th.warn }
+    let level = status_level(v.width().to_u64(), s.project, s.addr, state)
+    v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised }) { mut v =>
+        v.text("bloopsub-tui", tui.TextOptions { bold: true, ..ink(th.title) })
+        if level >= 1 { v.text_untrusted("· project ${s.project}", ink(th.quiet)) }
+        v.spacer(.Fill, .fixed(1))
+        v.text(state, tui.TextOptions { bold: true, ..ink(state_ink) })
+        if level >= 2 { v.text_untrusted(s.addr, ink(th.quiet)) }
+    }
+}
+
+priv fn table_header(mut v: tui.View<Msg>, th: tui.Theme) {
+    v.row(tui.Box { width: .Fill, gap: 1, padding: .x(1) }) { mut v =>
+        v.text(" ", ink_across(th.quiet, .fixed(1)))
+        v.text("subscription", ink_across(th.quiet, .Fill))
+        v.text("kind", ink_across(th.quiet, .fixed(KIND_WIDTH)))
+        v.text("ack", tui.TextOptions { align: .End, ..ink_across(th.quiet, .fixed(ACK_WIDTH)) })
+        v.text("backlog", tui.TextOptions { align: .End, ..ink_across(th.quiet, .fixed(BACKLOG_WIDTH)) })
+    }
+}
+
+/// One subscription: the selected one gets a bar, a marker and bold text, and a waiting backlog is amber.
+priv fn table_row(mut v: tui.View<Msg>, th: tui.Theme, row: Row, marked: bool) {
+    let bar = if marked { th.selected } else { ui.tokens.PackedColor.default() }
+    let kind_ink = if row.delivery == "push" { th.ok } else { th.link }
+    let level = backlog_level(row.backlog)
+    let backlog_ink = match level {
+        Level.Waiting => th.warn,
+        Level.Empty => th.quiet,
+        Level.Unknown => th.quiet,
+    }
+    v.row(tui.Box { width: .Fill, gap: 1, padding: .x(1), background: bar }) { mut v =>
+        v.text(if marked { ">" } else { " " }, tui.TextOptions { bold: true, ..ink_across(th.accent, .fixed(1)) })
+        v.text_untrusted(row.name, tui.TextOptions { bold: marked, ..ink_across(th.text, .Fill) })
+        v.text(row.delivery, ink_across(kind_ink, .fixed(KIND_WIDTH)))
+        v.text("${row.ack_seconds}s", tui.TextOptions { align: .End, ..ink_across(th.quiet, .fixed(ACK_WIDTH)) })
+        v.text(row.backlog, tui.TextOptions { align: .End, bold: level == Level.Waiting, ..ink_across(backlog_ink, .fixed(BACKLOG_WIDTH)) })
+    }
+}
+
+/// One line of plain text under the table.
+priv fn note_row(mut v: tui.View<Msg>, text: str, pen: tui.InkPen) {
+    v.row(tui.Box { width: .Fill, padding: .x(1) }) { mut v =>
+        v.text_untrusted(text, tui.TextOptions { wrap: true, ..ink_across(pen, .Fill) })
+    }
+}
+
+/// The selected subscription in full: what the table has to cut or leave out.
+priv fn detail(mut v: tui.View<Msg>, th: tui.Theme, row: Row) {
+    v.row(tui.Box { width: .Fill, padding: .x(1) }) { mut v =>
+        tui.kit.card(mut v, "detail", tui.Box { width: .Fill }) { mut v =>
+            v.text_untrusted(row.name, tui.TextOptions { wrap: true, bold: true, ..ink_across(th.title, .Fill) })
+            fact(mut v, th, "topic", short(row.topic))
+            fact(mut v, th, "delivery", delivery_line(row))
+            if !row.dead_letter.is_empty() { fact(mut v, th, "dead-letter", row.dead_letter) }
+            if !row.filter.is_empty() { fact(mut v, th, "filter", row.filter) }
+        }
+    }
+}
+
+priv fn fact(mut v: tui.View<Msg>, th: tui.Theme, label: str, value: str) {
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text(label, ink_across(th.quiet, .fixed(DETAIL_LABEL_WIDTH.to_u16())))
+        v.text_untrusted(value, tui.TextOptions { wrap: true, ..ink_across(th.text, .Fill) })
+    }
+}
+
+priv fn filter_row(mut s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    v.row(tui.Box { width: .Fill, gap: 1, padding: .x(1) }) { mut v =>
+        v.text("/", tui.TextOptions { bold: true, ..ink_across(th.accent, .fixed(1)) })
+        tui.text_input(mut v, "filter", mut s.input, "name or topic")
+    }
+}
+
+/// The keys of the moment, as caps on the last row. When the row is too narrow the first keys go and the
+/// last ones (commands, keys, quit) stay whole.
+priv fn hints(s: State, mut v: tui.View<Msg>) {
+    let head: Vec<tui.kit.KeyHint> = [cap("↑↓", "select"), cap("/", "filter"), cap("p", "publish"), cap("k", "peek"), cap("s", "save")]
+    let tail: Vec<tui.kit.KeyHint> = [cap("^p", "commands"), cap("?", "keys"), cap("q", "quit")]
+    let list: Vec<tui.kit.KeyHint> = [cap("enter", "keep"), cap("esc", "clear"), cap("↑↓", "select")]
+    if s.mode != Mode.Filter {
+        list = head.slice(head.len() - hints_fit(head, tail, v.width().to_u64()), head.len())
+        for t in tail { list.push(t.clone()) }
+    }
+    tui.kit.key_hints(mut v, "hints", list)
+}
+
+/// The box that asks something: its border says how much is at stake (the accent for a plain question,
+/// warning or danger for the two that can cost something).
+priv fn asking(border: ui.tokens.PackedColor) -> tui.Overlay {
+    tui.Overlay { border_color: border }
+}
+
+priv fn compose_modal(mut s: State, mut v: tui.View<Msg>) {
+    let .Some(row) = s.target.clone() else { return }
+    tui.kit.modal(mut v, "compose", "Publish a message") { mut v =>
+        v.text_untrusted("to topic ${short(row.topic)}")
+        tui.text_input(mut v, "message", mut s.input, "order 1001 paid")
+        tui.kit.key_hints(mut v, "compose-hints", [cap("enter", "send"), cap("esc", "cancel")])
+    }
+}
+
+priv fn confirm_modal(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    let .Some(row) = s.target.clone() else { return }
+    tui.kit.modal(mut v, "confirm", "Peek at messages?", asking(th.warn.foreground)) { mut v =>
+        v.text_untrusted("Subscription ${short(row.full)}.")
+        v.text("Peeking counts as a delivery attempt for each message,")
+        v.text_untrusted("so they can be forwarded to the dead-letter topic ${row.dead_letter}.")
+        tui.kit.key_hints(mut v, "confirm-hints", [cap("y", "peek"), cap("esc", "cancel")])
+    }
+}
+
+priv fn replace_modal(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    tui.kit.modal(mut v, "replace", "Replace the file?", asking(th.danger.foreground)) { mut v =>
+        v.text_untrusted("${s.file} exists.")
+        v.text("Replacing it cannot be undone.", ink(th.danger))
+        tui.kit.key_hints(mut v, "replace-hints", [cap("y", "replace"), cap("esc", "cancel")])
+    }
+}
+
+priv fn save_modal(mut s: State, mut v: tui.View<Msg>) {
+    tui.kit.modal(mut v, "save", "Save setup") { mut v =>
+        v.text("File name")
+        tui.text_input(mut v, "file", mut s.input, "setup.json")
+        tui.kit.key_hints(mut v, "save-hints", [cap("enter", "save"), cap("esc", "cancel")])
+    }
+}
+
+/// The command list: a search box, then the commands that match, the picked one on a bar.
+priv fn palette_modal(mut s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    let list = commands()
+    let matches = palette_matches(s.input.text())
+    tui.kit.modal(mut v, "palette", "Commands", tui.Overlay { min_width: 56 }) { mut v =>
+        tui.text_input(mut v, "palette-query", mut s.input, "type a command")
+        let i: u64 = 0
+        for at in matches {
+            let spec = list[at]
+            let picked = i == s.pick
+            let bar = if picked { th.selected } else { ui.tokens.PackedColor.default() }
+            v.row(tui.Box { width: .Fill, gap: 1, background: bar }) { mut v =>
+                v.text(if picked { ">" } else { " " }, tui.TextOptions { bold: true, ..ink_across(th.accent, .fixed(1)) })
+                v.text(spec.title, tui.TextOptions { bold: picked, ..ink_across(th.text, .fixed(22)) })
+                v.text(spec.hint, ink_across(th.quiet, .Fill))
+                v.text(spec.shortcut, tui.TextOptions { bold: true, align: .End, ..ink_across(th.accent, .fixed(3)) })
+            }
+            i += 1
+        }
+        if matches.is_empty() { v.text_untrusted("No command matches “${s.input.text()}”.", ink(th.quiet)) }
+        tui.kit.key_hints(mut v, "palette-hints", [cap("enter", "run"), cap("esc", "close"), cap("↑↓", "pick")])
+    }
+}
+
+/// Every command with its key, then the keys that are not commands.
+priv fn help_modal(mut v: tui.View<Msg>, th: tui.Theme) {
+    let list = commands()
+    tui.kit.modal(mut v, "help", "Keys", tui.Overlay { min_width: 56 }) { mut v =>
+        for spec in list { key_row(mut v, th, spec.shortcut, spec.title) }
+        key_row(mut v, th, "↑↓", "Move the selection")
+        key_row(mut v, th, "PgUp PgDn", "Move a page")
+        key_row(mut v, th, "Home End", "First and last")
+        key_row(mut v, th, "^p", "Command list")
+        key_row(mut v, th, "esc", "Clear the filter")
+        v.text("Any key closes this box.", ink(th.quiet))
+    }
+}
+
+priv fn key_row(mut v: tui.View<Msg>, th: tui.Theme, key: str, what: str) {
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text(key, tui.TextOptions { bold: true, ..ink_across(th.accent, .fixed(9)) })
+        v.text(what, ink_across(th.text, .Fill))
+    }
+}
