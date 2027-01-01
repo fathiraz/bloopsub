@@ -171,9 +171,14 @@ jobs:
           fi
           if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
             # An earlier run pushed the branch and stopped before opening the pull request: open it from there.
+            # The pull request would carry the whole branch, so it must differ from the default branch in the formula
+            # only, and the formula must be this release's.
             git fetch -q --depth 1 origin "$branch"
-            git show FETCH_HEAD:Formula/bloopsub.rb | cmp -s - Formula/bloopsub.rb \
-              || { echo "$branch exists with a different formula; delete it in $TAP_REPO and run again" >&2; exit 1; }
+            if [ "$(git diff --name-only HEAD FETCH_HEAD)" != "Formula/bloopsub.rb" ] \
+              || ! git show FETCH_HEAD:Formula/bloopsub.rb | cmp -s - Formula/bloopsub.rb; then
+              echo "$branch is not only this release's formula change; delete it in $TAP_REPO and run again" >&2
+              exit 1
+            fi
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
