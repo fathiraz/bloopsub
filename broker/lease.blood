@@ -124,6 +124,7 @@ pub fn Broker.next_deadline(b: Broker) -> Option<u64> {
 /// its subscription queue and waking waiters on affected subscriptions.
 pub fn Broker.expire(mut b: Broker, now_ns: u64) -> u64 {
     let expired: u64 = 0
+    ordering_batch_begin(mut b)
     loop {
         let .Some(seq) = deadline_pop_due(mut b.deadlines, now_ns) else { break }
         if seq >= RETRY_TAG {
@@ -133,6 +134,7 @@ pub fn Broker.expire(mut b: Broker, now_ns: u64) -> u64 {
         }
         expired += 1
     }
+    ordering_batch_end(mut b)
     expired
 }
 
@@ -144,18 +146,24 @@ priv fn require_subscription(b: Broker, name: str) fails { bloopsub.api.wire.Sta
 }
 
 priv fn apply_ack(mut b: Broker, sub: str, seqs: [u64]) {
+    // A settled lease requeues nothing, so the messages parked behind all its keys can come back in one pass.
+    ordering_batch_begin(mut b)
     for seq in seqs {
         let owned = if b.leases.get_view(seq) is .Some(l) { l.sub == sub } else { false }
         if owned { release_lease(mut b, seq, true, true, true, 0) }
     }
+    ordering_batch_end(mut b)
 }
 
 priv fn apply_modack(mut b: Broker, sub: str, seqs: [u64], seconds: i32, now_ns: u64) {
     if seconds == 0 {
+        // A requeued message goes to the queue back, so the parked ones can still come back to its front in one pass.
+        ordering_batch_begin(mut b)
         for seq in seqs {
             let owned = if b.leases.get_view(seq) is .Some(l) { l.sub == sub } else { false }
             if owned { release_lease(mut b, seq, false, true, true, now_ns) }
         }
+        ordering_batch_end(mut b)
         return
     }
     let due_ns = saturating_add_secs(now_ns, seconds.to_u64())

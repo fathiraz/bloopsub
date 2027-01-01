@@ -582,3 +582,204 @@ test "broker ordering keeps publish order across keys when parked messages retur
         }
     }
 }
+
+/// An ordered subscription where every one of `keys` keys has its first message leased and its second parked behind it.
+priv fn leased_keys_with_parked_successors(mut b: Broker, keys: u64) -> Vec<str>
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+    let _ = b.create_subscription(google.pubsub.v1.Subscription {
+        name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true, ack_deadline_seconds: 600,
+    })?
+    for label in ["f", "s"] {
+        for chunk in 0..keys / 1_000 {
+            let batch: Vec<google.pubsub.v1.PubsubMessage> = []
+            for i in 0..1_000 { batch.push(ord_msg("$label${chunk * 1_000 + i}", "k${chunk * 1_000 + i}")) }
+            let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: batch })?
+        }
+    }
+    let acks: Vec<str> = []
+    for _ in 0..keys / 1_000 {
+        for m in lease_pull_pol(mut b, P_SUB_A, 1_000)? { acks.push(m.ack_id.clone()) }
+    }
+    assert acks.len() == keys
+    // Every second message waits behind its key's first, so the pull parks them all.
+    assert lease_pull_pol(mut b, P_SUB_A, 1_000)?.is_empty()
+    acks
+}
+
+/// Pulls everything that is ready and checks it is the second message of every key, in publish order.
+priv fn drain_successors(mut b: Broker, keys: u64) needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let next: u64 = 0
+    for _ in 0..keys / 1_000 {
+        for m in lease_pull_pol(mut b, P_SUB_A, 1_000)? {
+            assert msg_text(m)? == "s$next"
+            next += 1
+        }
+    }
+    assert next == keys
+}
+
+test "broker ordered batch ack scales with the number of keys" {
+    provide { std.sys.Host } {
+        let keys: u64 = 5_000
+        let b = Broker.new()
+        let acks = leased_keys_with_parked_successors(mut b, keys)?
+        let start = std.sys.Clock.now()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: acks })?
+        let took = std.sys.Clock.now() - start
+        assert took < 1_000_000_000
+        drain_successors(mut b, keys)?
+    }
+}
+
+test "broker ordered batch nack scales with the number of keys" {
+    provide { std.sys.Host } {
+        let b = Broker.new()
+        let acks = leased_keys_with_parked_successors(mut b, 5_000)?
+        let start = std.sys.Clock.now()
+        b.modify_ack_deadline(google.pubsub.v1.ModifyAckDeadlineRequest {
+            subscription: P_SUB_A, ack_ids: acks, ack_deadline_seconds: 0,
+        })?
+        let took = std.sys.Clock.now() - start
+        assert took < 1_000_000_000
+        drain_successors(mut b, 5_000)?
+    }
+}
+
+test "broker ordered mass expiry scales with the number of keys" {
+    provide { std.sys.Host } {
+        let b = Broker.new()
+        let _ = leased_keys_with_parked_successors(mut b, 5_000)?
+        let start = std.sys.Clock.now()
+        assert b.expire(start + 700_000_000_000) == 5_000
+        let took = std.sys.Clock.now() - start
+        assert took < 1_000_000_000
+        drain_successors(mut b, 5_000)?
+    }
+}
+
+test "broker ordered streaming nack scales with the number of keys" {
+    provide { std.sys.Host } {
+        let b = Broker.new()
+        let acks = leased_keys_with_parked_successors(mut b, 5_000)?
+        let now: Vec<i32> = []
+        for _ in 0..5_000 { now.push(0) }
+        let start = std.sys.Clock.now()
+        let _ = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: P_SUB_A, stream_ack_deadline_seconds: 60, modify_deadline_ack_ids: acks, modify_deadline_seconds: now,
+        })?
+        let took = std.sys.Clock.now() - start
+        assert took < 1_000_000_000
+        drain_successors(mut b, 5_000)?
+    }
+}
+
+test "broker ordered expiry restores each subscription's own parked messages" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        // Two topics with one ordered subscription each, and the same key on both: the payloads tell the results apart.
+        let other = "projects/demo-pol/topics/other"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: other.clone() })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_B, topic: other.clone(), enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("a-f", "K"), ord_msg("a-s", "K")],
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: other.clone(), messages: [ord_msg("b-f", "K"), ord_msg("b-s", "K")],
+        })?
+        for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 1)?.len() == 1 }
+        for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 10)?.is_empty() }
+        assert b.expire(std.sys.Clock.now() + 1_000_000_000_000) == 2
+        let a_rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_A, 10)? { a_rest.push(msg_text(m)?) }
+        let b_rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_B, 10)? { b_rest.push(msg_text(m)?) }
+        // Each subscription gets back its own two messages and none of the other's.
+        assert a_rest.len() == 6 && a_rest.contains("a-s") && a_rest.contains("a-f")
+        assert b_rest.len() == 6 && b_rest.contains("b-s") && b_rest.contains("b-f")
+    }
+}
+
+test "broker ordering keeps rank order when a batch acks its keys in reverse" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("A2", "A"), ord_msg("A3", "A"), ord_msg("B2", "B")],
+        })?
+        let leased = lease_pull_pol(mut b, P_SUB_A, 2)?
+        // A2 and A3 park behind A1, B2 behind B1; A2 parked first.
+        assert lease_pull_pol(mut b, P_SUB_A, 10)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest {
+            subscription: P_SUB_A, ack_ids: [leased[1].ack_id.clone(), leased[0].ack_id.clone()],
+        })?
+        let rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_A, 10)? { rest.push(msg_text(m)?) }
+        assert rest == "A2A3B2"
+    }
+}
+
+test "broker ordering batch ack wakes a parked pull with the messages it restores" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("A2", "A"), ord_msg("B2", "B")],
+        })?
+        let leased = lease_pull_pol(mut b, P_SUB_A, 2)?
+        assert leased.len() == 2
+        // A2 and B2 wait behind the leased keys, so this pull parks.
+        let .Parked(w) = b.pull(google.pubsub.v1.PullRequest { subscription: P_SUB_A, max_messages: 2 })? else { fail NotFound {} }
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest {
+            subscription: P_SUB_A, ack_ids: [leased[0].ack_id.clone(), leased[1].ack_id.clone()],
+        })?
+        assert b.take_ready().contains(w)
+        let woken = b.resume_pull(w)? ?? fail NotFound {}
+        assert woken.received_messages.len() == 2
+        assert msg_text(woken.received_messages[0])? == "A2" && msg_text(woken.received_messages[1])? == "B2"
+    }
+}
+
+test "broker ordering keeps a push retry ahead of restored messages when push configuration changes" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription {
+            name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
+            push_config: .Some(google.pubsub.v1.PushConfig { push_endpoint: CALLBACK }),
+        })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC,
+            messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("C1", "C"), ord_msg("A2", "A"), ord_msg("B2", "B")],
+        })?
+        let leased = lease_pull_pol(mut b, P_SUB_A, 2)?
+        assert leased.len() == 2 && msg_text(leased[0])? == "A1" && msg_text(leased[1])? == "B1"
+        let pushed = b.next_push(0) ?? fail NotFound {}
+        assert msg_text_of(pushed.msg) == "C1"
+        // A2 and B2 wait behind the leased keys.
+        assert lease_pull_pol(mut b, P_SUB_A, 10)?.is_empty()
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [leased[0].ack_id.clone()] })?
+        // A new endpoint cancels the delivery in flight and puts C1 back at the front.
+        b.modify_push(P_SUB_A, .Some(google.pubsub.v1.PushConfig { push_endpoint: "http://127.0.0.1:27001/other" }))?
+        b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: [leased[1].ack_id.clone()] })?
+        let rest = ""
+        for m in lease_pull_pol(mut b, P_SUB_A, 10)? { rest.push(msg_text(m)?) }
+        assert rest == "C1A2B2"
+    }
+}
+
+priv fn msg_text_of(m: google.pubsub.v1.PubsubMessage) -> str {
+    std.text.from_utf8(m.data) ?? ""
+}
