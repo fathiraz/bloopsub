@@ -34,6 +34,13 @@ priv fn ordering_park(mut b: Broker, generation: u64, key: str, id: u64) {
     b.blocked.insert(slot, move ids)
 }
 
+/// A message a configuration change puts back at the queue front has no rank, so the merge in `ordering_restore_group`
+/// would stop at it and place messages restored later ahead of it. Rank 0 sorts before every parked message.
+priv fn ordering_front(mut b: Broker, sub: str, generation: u64, id: u64) {
+    let ordered = if b.subs.get_view(sub) is .Some(s) { s.enable_message_ordering } else { false }
+    if ordered { b.park_rank.insert(rank_key(generation, id), 0) }
+}
+
 priv fn ordering_leased(mut b: Broker, generation: u64, id: u64) {
     let _ = b.park_rank.remove(rank_key(generation, id))
 }
