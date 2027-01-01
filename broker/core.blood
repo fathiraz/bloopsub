@@ -41,7 +41,7 @@ pub struct Broker {
     priv park_rank: Map<str, u64> = Map.new()
     priv park_count: u64 = 0
     priv ordering_freed: Vec<Freed> = []
-    priv ordering_defer: bool = false
+    priv ordering_defer: u64 = 0
     priv held: std.VecDeque<DeadLetter> = std.VecDeque.new()
     priv permanent_held: Vec<DeadLetter> = []
     priv forward_left: u64 = 0

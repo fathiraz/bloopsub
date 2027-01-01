@@ -607,6 +607,18 @@ priv fn leased_keys_with_parked_successors(mut b: Broker, keys: u64) -> Vec<str>
     acks
 }
 
+/// Pulls everything that is ready and checks it is the second message of every key, in publish order.
+priv fn drain_successors(mut b: Broker, keys: u64) needs { std.sys.Clock } fails { bloopsub.api.wire.Status, NotFound } {
+    let next: u64 = 0
+    for _ in 0..keys / 1_000 {
+        for m in lease_pull_pol(mut b, P_SUB_A, 1_000)? {
+            assert msg_text(m)? == "s$next"
+            next += 1
+        }
+    }
+    assert next == keys
+}
+
 test "broker ordered batch ack scales with the number of keys" {
     provide { std.sys.Host } {
         let keys: u64 = 5_000
@@ -616,15 +628,7 @@ test "broker ordered batch ack scales with the number of keys" {
         b.acknowledge(google.pubsub.v1.AcknowledgeRequest { subscription: P_SUB_A, ack_ids: acks })?
         let took = std.sys.Clock.now() - start
         assert took < 1_000_000_000
-        // All the parked messages come back, in the order they were published.
-        let next: u64 = 0
-        for _ in 0..keys / 1_000 {
-            for m in lease_pull_pol(mut b, P_SUB_A, 1_000)? {
-                assert msg_text(m)? == "s$next"
-                next += 1
-            }
-        }
-        assert next == keys
+        drain_successors(mut b, keys)?
     }
 }
 
@@ -638,7 +642,7 @@ test "broker ordered batch nack scales with the number of keys" {
         })?
         let took = std.sys.Clock.now() - start
         assert took < 1_000_000_000
-        assert !lease_pull_pol(mut b, P_SUB_A, 1_000)?.is_empty()
+        drain_successors(mut b, 5_000)?
     }
 }
 
@@ -650,7 +654,49 @@ test "broker ordered mass expiry scales with the number of keys" {
         assert b.expire(start + 700_000_000_000) == 5_000
         let took = std.sys.Clock.now() - start
         assert took < 1_000_000_000
-        assert !lease_pull_pol(mut b, P_SUB_A, 1_000)?.is_empty()
+        drain_successors(mut b, 5_000)?
+    }
+}
+
+test "broker ordered streaming nack scales with the number of keys" {
+    provide { std.sys.Host } {
+        let b = Broker.new()
+        let acks = leased_keys_with_parked_successors(mut b, 5_000)?
+        let now: Vec<i32> = []
+        for _ in 0..5_000 { now.push(0) }
+        let start = std.sys.Clock.now()
+        let _ = b.open_stream(google.pubsub.v1.StreamingPullRequest {
+            subscription: P_SUB_A, stream_ack_deadline_seconds: 60, modify_deadline_ack_ids: acks, modify_deadline_seconds: now,
+        })?
+        let took = std.sys.Clock.now() - start
+        assert took < 1_000_000_000
+        drain_successors(mut b, 5_000)?
+    }
+}
+
+test "broker ordered expiry restores each subscription's own parked messages" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        for name in [P_SUB_A, P_SUB_B] {
+            let _ = b.create_subscription(google.pubsub.v1.Subscription {
+                name: name.clone(), topic: P_TOPIC, enable_message_ordering: true,
+            })?
+        }
+        let _ = b.publish(google.pubsub.v1.PublishRequest {
+            topic: P_TOPIC, messages: [ord_msg("f0", "K0"), ord_msg("f1", "K1"), ord_msg("s0", "K0"), ord_msg("s1", "K1")],
+        })?
+        // One lease at a time, alternating subscriptions, so the keys of both expire interleaved.
+        for _ in 0..2 {
+            for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 1)?.len() == 1 }
+        }
+        for name in [P_SUB_A, P_SUB_B] { assert lease_pull_pol(mut b, name, 10)?.is_empty() }
+        assert b.expire(std.sys.Clock.now() + 1_000_000_000_000) == 4
+        for name in [P_SUB_A, P_SUB_B] {
+            let rest = ""
+            for m in lease_pull_pol(mut b, name, 10)? { rest.push(msg_text(m)?) }
+            assert rest.contains("s0") && rest.contains("s1")
+        }
     }
 }
 
@@ -662,17 +708,17 @@ test "broker ordering keeps rank order when a batch acks its keys in reverse" {
             name: P_SUB_A, topic: P_TOPIC, enable_message_ordering: true,
         })?
         let _ = b.publish(google.pubsub.v1.PublishRequest {
-            topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("A2", "A"), ord_msg("B2", "B")],
+            topic: P_TOPIC, messages: [ord_msg("A1", "A"), ord_msg("B1", "B"), ord_msg("A2", "A"), ord_msg("A3", "A"), ord_msg("B2", "B")],
         })?
         let leased = lease_pull_pol(mut b, P_SUB_A, 2)?
-        // A2 parks first, then B2.
+        // A2 and A3 park behind A1, B2 behind B1; A2 parked first.
         assert lease_pull_pol(mut b, P_SUB_A, 10)?.is_empty()
         b.acknowledge(google.pubsub.v1.AcknowledgeRequest {
             subscription: P_SUB_A, ack_ids: [leased[1].ack_id.clone(), leased[0].ack_id.clone()],
         })?
         let rest = ""
         for m in lease_pull_pol(mut b, P_SUB_A, 10)? { rest.push(msg_text(m)?) }
-        assert rest == "A2B2"
+        assert rest == "A2A3B2"
     }
 }
 
