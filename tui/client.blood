@@ -1,5 +1,9 @@
 namespace bloopsub.tui
 
+/// A failure as one line for the screen.
+@derive(Eq, Show)
+pub struct Reason { pub message: str }
+
 /// The answer to one RPC that failed, as one line for the screen.
 pub fn why(s: grpc.Status) -> str {
     if s.message.is_empty() { "the call failed" } else { s.message.clone() }
@@ -20,17 +24,33 @@ priv fn decoded(e: proto.Error) -> grpc.Status { grpc.Status.internal("the serve
 /// Every subscription of `project`, across all pages.
 pub fn subscriptions(mut ch: grpc.Channel, project: str) -> Vec<google.pubsub.v1.Subscription>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
-    let out: Vec<google.pubsub.v1.Subscription> = []
-    let token = ""
-    loop {
+    pages<google.pubsub.v1.Subscription, grpc.Status>({ token => {
         let request = google.pubsub.v1.ListSubscriptionsRequest { project: "projects/$project", page_size: 100, page_token: token.clone() }
         let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS.path, google.pubsub.v1.ListSubscriptionsRequest.encode(request), grpc.CallOptions.default())?
         let page = google.pubsub.v1.ListSubscriptionsResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
-        for s in page.subscriptions { out.push(s.clone()) }
-        if page.next_page_token.is_empty() { break }
-        token = page.next_page_token.clone()
-    }
-    out
+        (page.subscriptions.clone(), page.next_page_token.clone())
+    } })?
+}
+
+/// Every topic of `project`, across all pages.
+pub fn topics(mut ch: grpc.Channel, project: str) -> Vec<google.pubsub.v1.Topic>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    pages<google.pubsub.v1.Topic, grpc.Status>({ token => {
+        let request = google.pubsub.v1.ListTopicsRequest { project: "projects/$project", page_size: 100, page_token: token.clone() }
+        let reply = ch.unary(google.pubsub.v1.PUBLISHER_LIST_TOPICS.path, google.pubsub.v1.ListTopicsRequest.encode(request), grpc.CallOptions.default())?
+        let page = google.pubsub.v1.ListTopicsResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+        (page.topics.clone(), page.next_page_token.clone())
+    } })?
+}
+
+/// The setup file for every topic and subscription of `project`.
+pub fn saved_setup(addr: std.sys.SocketAddr, project: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let ch = connect(addr)?
+    defer grpc.Channel.close(move ch)
+    let setup = bloopsub.api.wire.Setup { topics: topics(mut ch, project)?, subscriptions: subscriptions(mut ch, project)? }
+    let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    bloopsub.api.wire.setup_to_json(registry, setup) catch { e => fail grpc.Status.internal("cannot write ${e.entry}: ${e.reason}") }
 }
 
 /// Publishes `text` to `topic` and returns the message ID the server gave it.

@@ -125,3 +125,29 @@ test "tui taking an idle job keeps the notes and taking a real job clears them" 
     assert s.notes.is_empty()
     assert s.job is .Idle
 }
+
+test "tui s asks for a file name, offers setup.json and saves to what is typed" {
+    let s = demo_state()
+    assert on_key(mut s, key('s')) == tui.Action.Redraw
+    assert s.mode == Mode.Save
+    let app = screen(mut s)
+    assert app.contains("Save the setup to") && app.contains("setup.json")
+    assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.mode == Mode.Browse
+    assert s.job is .Save(file) && file == "setup.json"
+    let t = demo_state()
+    let _ = on_key(mut t, key('s'))
+    let _ = on_key(mut t, key(terminal.KEY_BACKSPACE))
+    let _ = on_key(mut t, key('x'))
+    let _ = on_key(mut t, key(terminal.KEY_ENTER))
+    assert t.job is .Save(file) && file == "setup.jsox"
+    let u = demo_state()
+    let _ = on_key(mut u, key('s'))
+    let _ = on_key(mut u, key(terminal.KEY_ESCAPE))
+    assert u.mode == Mode.Browse && u.job is .Idle
+}
+
+test "tui s works on an empty project too" {
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    assert on_key(mut s, key('s')) == tui.Action.Redraw && s.mode == Mode.Save
+}

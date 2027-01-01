@@ -21,3 +21,13 @@ test "tui args refuse a missing project, an unknown flag and a flag without a va
     assert (try parse_args(["--project="], .None, .None)).is_err()
     assert (try parse_args(["--host-port", "not-an-address", "--project", "demo"], .None, .None)).is_err()
 }
+
+test "tui save takes the file name after the save word" {
+    let got = parse_args(["save", "setup.json", "--project", "demo-a"], .None, .None)?
+    assert got.save is .Some(file) && file == "setup.json"
+    let before = parse_args(["--project=demo-a", "save", "out.json"], .None, .None)?
+    assert before.save is .Some(file) && file == "out.json"
+    assert parse_args([], .None, .Some("demo-a"))?.save.is_none()
+    assert (try parse_args(["save"], .None, .Some("demo-a"))).is_err()
+    assert (try parse_args(["save", "a.json", "b.json"], .None, .Some("demo-a"))).is_err()
+}

@@ -47,3 +47,37 @@ test "wire setup rejects bad JSON and unknown shapes" {
     assert bad_value.starts_with("projects/demo-set/subscriptions/beta|") && bad_value.contains("ackDeadlineSeconds")
     assert refused("{}") == "ok"
 }
+
+priv fn sample() -> Setup {
+    let setup = Setup {}
+    setup.topics.push(google.pubsub.v1.Topic { name: "projects/demo-set/topics/zulu" })
+    setup.topics.push(google.pubsub.v1.Topic {
+        name: "projects/demo-set/topics/alpha",
+        labels: [google.pubsub.v1.Topic_LabelsEntry { key: "env", value: "test" }],
+    })
+    setup.subscriptions.push(google.pubsub.v1.Subscription {
+        name: "projects/demo-set/subscriptions/worker", topic: "projects/demo-set/topics/alpha", ack_deadline_seconds: 30,
+        filter: "attributes.kind = \"a\"",
+        push_config: .Some(google.pubsub.v1.PushConfig { push_endpoint: "http://127.0.0.1:9/hook" }),
+        dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-set/topics/zulu", max_delivery_attempts: 5 }),
+    })
+    setup.subscriptions.push(google.pubsub.v1.Subscription { name: "projects/demo-set/subscriptions/audit", topic: "projects/demo-set/topics/zulu" })
+    setup
+}
+
+test "wire setup is written sorted by name and reads back to the same file" {
+    let first = setup_to_json(pubsub(), sample())?
+    let parsed = parse_setup(pubsub(), first)?
+    assert parsed.topics.len() == 2 && parsed.topics[0].name == "projects/demo-set/topics/alpha"
+    assert parsed.subscriptions[0].name == "projects/demo-set/subscriptions/audit"
+    assert parsed.subscriptions[1].dead_letter_policy is .Some(d) && d.max_delivery_attempts == 5
+    // Writing what was read changes nothing, byte for byte.
+    assert setup_to_json(pubsub(), parsed)? == first
+    assert first.ends_with("}\n")
+}
+
+test "wire setup writes an empty setup as two empty lists" {
+    let text = setup_to_json(pubsub(), Setup {})?
+    assert parse_setup(pubsub(), text)?.topics.is_empty()
+    assert text.contains("\"topics\": []") && text.contains("\"subscriptions\": []")
+}

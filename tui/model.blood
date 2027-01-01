@@ -120,3 +120,17 @@ pub fn answer_complete(answer: str) -> bool {
     let .Some(n) = want else { return false }
     answer[at + 4..].len() >= n
 }
+
+/// Every item of a paged list: calls `fetch` with the page token ("" for the first page) until the token it
+/// returns is empty.
+pub fn pages<T: std.Clone, E>(fetch: |str| -> (Vec<T>, str) fails E) -> Vec<T> fails E {
+    let out: Vec<T> = []
+    let token = ""
+    loop {
+        let page = fetch(token)?
+        for item in page.0 { out.push(item.clone()) }
+        if page.1.is_empty() { break }
+        token = page.1.clone()
+    }
+    out
+}

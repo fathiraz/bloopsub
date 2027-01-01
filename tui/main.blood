@@ -31,6 +31,13 @@ priv fn refresher(addr: std.sys.SocketAddr, project: str, inbox: std.sync.Channe
     }
 }
 
+/// Writes the setup of `project` to `file`. The error is one line for the screen.
+priv fn save_now(addr: std.sys.SocketAddr, project: str, file: str) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.Fs } fails { Reason } {
+    let text = saved_setup(addr, project) catch { e => fail Reason { message: why(e) } }
+    std.sys.write_text(file, text) catch { _ => fail Reason { message: "cannot write $file" } }
+}
+
 priv fn said(mut s: State, line: str) { s.notes.push(line.clone()) }
 
 priv fn publish_now(addr: std.sys.SocketAddr, topic: str, text: str) -> str
@@ -49,7 +56,7 @@ priv fn peek_now(addr: std.sys.SocketAddr, row: Row) -> Vec<str>
 
 /// Makes the call the last key asked for and leaves its outcome in the notes.
 priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.Fs } {
     match s.take_job() {
         Job.Idle => (),
         Job.Refresh => {
@@ -61,6 +68,13 @@ priv fn run_job(mut s: State, addr: std.sys.SocketAddr)
             match sent {
                 .Ok(id) => said(mut s, "published to ${short(row.topic)}: message $id"),
                 .Err(e) => said(mut s, "publish failed: ${why(e)}"),
+            }
+        },
+        Job.Save(file) => {
+            let saved = try save_now(addr, s.project, file)
+            match saved {
+                .Ok(_) => said(mut s, "saved the setup of ${s.project} to $file"),
+                .Err(e) => said(mut s, "save failed: ${e.message}"),
             }
         },
         Job.Peek => {
@@ -89,6 +103,19 @@ pub fn main() -> u8 {
             },
         }
         let addr = target(opts.host) catch { std.Malformed { .. } => return 2 }
+        if opts.save is .Some(file) {
+            let done = try save_now(addr, opts.project, file)
+            match done {
+                .Ok(_) => {
+                    std.sys.Stdio.eprintln("bloopsub-tui: saved the setup of ${opts.project} to $file")
+                    return 0
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bloopsub-tui: save: ${e.message}")
+                    return 1
+                },
+            }
+        }
         let config = tui.RunConfig { title: "bloopsub-tui" }
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()

@@ -7,10 +7,10 @@ pub enum Msg {
 }
 
 @derive(Copy, Eq)
-pub enum Mode { Browse, Compose, Confirm }
+pub enum Mode { Browse, Compose, Confirm, Save }
 
 /// A call the screen wants made; `main` makes it, because the calls need the network.
-pub enum Job { Idle, Refresh, Publish(str), Peek }
+pub enum Job { Idle, Refresh, Publish(str), Peek, Save(str) }
 
 pub struct State {
     pub project: str,
@@ -64,6 +64,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             match s.mode {
                 Mode.Browse => browse_key(mut s, code),
                 Mode.Compose => compose_key(mut s, code, mods, kind),
+                Mode.Save => compose_key(mut s, code, mods, kind),
                 Mode.Confirm => {
                     s.mode = Mode.Browse
                     if code == 'y' { s.job = Job.Peek }
@@ -91,6 +92,11 @@ priv fn browse_key(mut s: State, code: u32) -> tui.Action {
         s.selected += 1
         return tui.Action.Redraw
     }
+    if code == 's' {
+        s.input.set_text("setup.json")
+        s.mode = Mode.Save
+        return tui.Action.Redraw
+    }
     let .Some(row) = chosen(s) else { return tui.Action.None }
     if code == 'p' {
         s.input.clear()
@@ -111,8 +117,9 @@ priv fn compose_key(mut s: State, code: u32, mods: u8, kind: u8) -> tui.Action {
     }
     if code == terminal.KEY_ENTER {
         let text = s.input.text()
+        let saving = s.mode == Mode.Save
         s.mode = Mode.Browse
-        if !text.is_empty() { s.job = Job.Publish(text) }
+        if !text.is_empty() { s.job = if saving { Job.Save(text) } else { Job.Publish(text) } }
         s.input.clear()
         return tui.Action.Redraw
     }
@@ -149,8 +156,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         if s.table.rows.is_empty() { v.text("no subscriptions in this project", .{ dim: true }) }
         if !s.table.stale.is_empty() { v.text_untrusted("out of date: ${s.table.stale}", .{ dim: true }) }
         for note in s.notes { v.text_untrusted(note) }
-        v.text("up/down select   r refresh   p publish   k peek   q quit", .{ dim: true })
+        v.text("up/down select   r refresh   p publish   k peek   s save setup   q quit", .{ dim: true })
         if s.mode == Mode.Compose { compose_modal(mut s, mut v) }
+        if s.mode == Mode.Save { save_modal(mut s, mut v) }
         if s.mode == Mode.Confirm { confirm_modal(s, mut v) }
     }
 }
@@ -169,5 +177,12 @@ priv fn confirm_modal(s: State, mut v: tui.View<Msg>) {
         v.text("Peeking counts as a delivery attempt for each message,")
         v.text_untrusted("so they can be forwarded to the dead-letter topic ${row.dead_letter}.")
         v.text("y peeks   any other key cancels", .{ dim: true })
+    }
+}
+
+priv fn save_modal(mut s: State, mut v: tui.View<Msg>) {
+    tui.kit.modal(mut v, "save", "Save the setup to") { mut v =>
+        tui.text_input(mut v, "file", mut s.input, "setup.json")
+        v.text("enter saves   esc cancels", .{ dim: true })
     }
 }

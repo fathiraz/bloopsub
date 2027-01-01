@@ -100,3 +100,22 @@ test "tui an http answer is complete once its body has the announced length" {
     assert !answer_complete("HTTP/1.1 200 OK\r\n\r\n{}")
     assert answer_complete("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
 }
+
+priv fn page(items: [str], next: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    for x in items { out.push(x.clone()) }
+    (out, next.clone())
+}
+
+test "tui paging walks every page and stops when no token is left" {
+    // Three pages: "" -> "p2" -> "p3" -> "".
+    let seen: Vec<str> = []
+    let all = pages<str, std.tasks.NoError>({ token => {
+        seen.push(token.clone())
+        if token == "" { page(["a", "b"], "p2") } else if token == "p2" { page(["c"], "p3") } else { page(["d", "e"], "") }
+    } })
+    assert all.len() == 5 && all[0] == "a" && all[4] == "e"
+    assert seen.len() == 3 && seen[1] == "p2" && seen[2] == "p3"
+    let one = pages<str, std.tasks.NoError>({ _ => page([], "") })
+    assert one.is_empty()
+}

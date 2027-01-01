@@ -68,3 +68,24 @@ pub fn parse_setup(r: Registry, text: str) -> Setup fails { SetupError } {
     }
     setup
 }
+
+priv fn put(mut list: Vec<str>, r: Registry, type_name: str, name: str, bin: [u8]) fails { SetupError } {
+    let json = r.to_json(type_name, bin) catch { _ => fail SetupError { entry: name.clone(), reason: "cannot be written as JSON" } }
+    list.push(json.trim().clone())
+}
+
+/// The setup file for `s`, the same JSON `parse_setup` reads: topics and then subscriptions, each sorted by name, as
+/// pretty JSON with a trailing newline. Writing what was read back gives the same text, byte for byte.
+pub fn setup_to_json(r: Registry, s: Setup) -> str fails { SetupError } {
+    let topics = s.topics.clone()
+    std.sort.sort_by_key(mut topics.items.slice_mut(0, topics.len()), { t => t.name.clone() })
+    let subscriptions = s.subscriptions.clone()
+    std.sort.sort_by_key(mut subscriptions.items.slice_mut(0, subscriptions.len()), { x => x.name.clone() })
+    let topic_json: Vec<str> = []
+    for t in topics { put(mut topic_json, r, "google.pubsub.v1.Topic", t.name, google.pubsub.v1.Topic.encode(t))? }
+    let sub_json: Vec<str> = []
+    for x in subscriptions { put(mut sub_json, r, "google.pubsub.v1.Subscription", x.name, google.pubsub.v1.Subscription.encode(x))? }
+    let raw = "{\"topics\":[${std.text.join(topic_json, ",")}],\"subscriptions\":[${std.text.join(sub_json, ",")}]}"
+    let pretty = std.json.format_pretty(raw) catch { _ => fail whole("cannot be written as JSON") }
+    "$pretty\n"
+}

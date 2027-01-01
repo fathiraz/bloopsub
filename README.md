@@ -92,7 +92,9 @@ blood --frozen build bloopsub.tui.main --release -o target/bloopsub-tui
 target/bloopsub-tui --host-port 127.0.0.1:8085 --project demo
 ```
 
-`--host-port` and `--project` default to `PUBSUB_EMULATOR_HOST` and `PUBSUB_PROJECT_ID`. Keys: up and down select, `r` refreshes, `p` publishes, `k` peeks, `q` quits. The table refreshes every two seconds.
+`--host-port` and `--project` default to `PUBSUB_EMULATOR_HOST` and `PUBSUB_PROJECT_ID`. Keys: up and down select, `r` refreshes, `p` publishes, `k` peeks, `s` saves the setup, `q` quits. The table refreshes every two seconds.
+
+`bloopsub-tui save setup.json --project demo` writes every topic and subscription of the project to a file without opening the screen, and the `s` key does the same after asking for the file name. The file is the one `start --setup` reads: saving, starting with it and saving again gives the same file, byte for byte. A subscription whose topic lives in another project is saved, but `--setup` refuses it unless that topic is in the file too, and schemas are not saved.
 
 The backlog column comes from bloopsub's [stats route](docs/compatibility.md) and shows `-` against the Java emulator. Peeking pulls up to ten messages and hands them straight back unacknowledged, but each peek counts as a delivery attempt, so on a subscription with a dead-letter policy the tool asks first. See [ADR 0002](docs/adr/0002-extras.md) for why this is a separate binary.
 
