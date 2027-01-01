@@ -64,7 +64,7 @@ test "site hero uses the local Pub/Sub pitch" {
     }
     provide { std.sys.Host } {
         let pages: Map<str, str> = Map.new()
-        let home = landing("## Install\n\n## Launch film\n\n## Measured on loopback\n", data, mut pages)?
+        let home = landing("## Launch film\n\n## Install\n\n## Measured on loopback\n", data, mut pages)?
         assert home.contains("Local Pub/Sub for development")
         assert home.contains("Keep your SDK, project ID, and emulator host")
     }
@@ -118,7 +118,8 @@ test "site presents Homebrew first and keeps benchmark details expandable" {
         let quick = source.find("## Quick start\n")?
         let film = source.find("## Launch film\n")?
         let benchmark = source.find("## Measured on loopback\n")?
-        assert install < quick && quick < film && film < benchmark
+        // The film plays right under the title, before the installation steps.
+        assert film < install && install < quick && quick < benchmark
         let pages: Map<str, str> = Map.new()
         let home = landing(source, data, mut pages)?
         assert home.contains("id=\"install\"") && home.contains("id=\"measured-on-loopback\"")
@@ -145,7 +146,7 @@ test "site landing shows each terminal screenshot with a description and ships t
             let tag = rest[..rest.find(">")?].clone()
             assert tag.contains("alt=\"") && !tag.contains("alt=\"\"")
         }
-        // The pictures sit inside the terminal section, before the launch film and benchmark sections that follow.
+        // The pictures sit inside the terminal section, before the benchmark section that follows.
         assert home.find("src=\"assets/tui-table.png\"")? > home.find("id=\"browse-from-a-terminal\"")?
     }
 }
