@@ -426,6 +426,12 @@ pub fn Conn.stalled(c: Conn, now: u64, stall_ns: u64) -> bool {
 
 pub fn Conn.pending(c: Conn) -> bool { !c.waiting.is_empty() || !c.calls.is_empty() }
 
+/// True when nothing on the connection waits on the peer or the broker: no call, reply or partial request in flight.
+/// Closing it costs that client a reconnect and nothing else.
+pub fn Conn.idle(c: Conn) -> bool {
+    c.rx.is_empty() && c.tx.is_empty() && c.calls.is_empty() && c.waiting.is_empty() && c.bodies.is_empty() && c.out_wait.is_empty()
+}
+
 priv fn wake_stream(mut c: Conn, mut h: http.H2Conn, mut b: bloopsub.broker.Broker, stream: u32, now: u64, ids: Vec<u64>)
     needs { std.sys.Clock } fails { http.H2Error } {
     let .Some(call) = c.calls.remove(stream) else { return }
