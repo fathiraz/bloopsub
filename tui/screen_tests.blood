@@ -145,7 +145,7 @@ test "tui screen colors pull blue and push green and always spells the kind out"
     assert plain.contains("pull") && plain.contains("push") && plain.contains("> orders-worker")
 }
 
-test "tui screen shows a waiting backlog in amber, an empty one quietly and an unknown one faintly" {
+test "tui screen shows a waiting backlog in amber and an empty or unknown one in the quiet ink, which stays readable" {
     let stats: Vec<(str, u64)> = []
     stats.push(("projects/demo-shop/subscriptions/orders-worker", 42))
     stats.push(("projects/demo-shop/subscriptions/orders-audit", 0))
@@ -153,7 +153,7 @@ test "tui screen shows a waiting backlog in amber, an empty one quietly and an u
     let ansi = frame_of(mut s, 100, 24).ansi_str()
     assert style_of(ansi, "42").contains("fg 224;174;87")
     assert style_of(ansi, "0").contains("fg 154;159;166")
-    assert style_of(ansi, "-").contains("fg 115;120;127")
+    assert style_of(ansi, "-").contains("fg 154;159;166")
 }
 
 test "tui screen scrolls a long table to keep the selected row in view and says where it is" {

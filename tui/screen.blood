@@ -135,7 +135,7 @@ priv fn table_row(mut v: tui.View<Msg>, th: tui.Theme, row: Row, marked: bool) {
     let backlog_ink = match level {
         Level.Waiting => th.warn,
         Level.Empty => th.quiet,
-        Level.Unknown => th.faint,
+        Level.Unknown => th.quiet,
     }
     v.row(tui.Box { width: .Fill, gap: 1, padding: .x(1), background: bar }) { mut v =>
         v.text(if marked { ">" } else { " " }, tui.TextOptions { bold: true, ..ink_across(th.accent, .fixed(1)) })
