@@ -110,6 +110,16 @@ target/bloopsub-tui --host-port 127.0.0.1:8085 --project demo
 
 The backlog column comes from bloopsub's [stats route](docs/compatibility.md) and shows `-` against the Java emulator. See [ADR 0002](docs/adr/0002-extras.md) for why this is a separate binary.
 
+## Export telemetry
+
+Bloopsub can export spans and metrics to an OpenTelemetry collector on your machine. It is off until you set an OTLP variable:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 target/bloopsub start --project demo
+```
+
+Each publish, delivery and settle becomes a span that joins the publisher's trace, and the counters `bloopsub.messages.published`, `bloopsub.messages.delivered` and `bloopsub.messages.settled` plus the gauge `bloopsub.subscription.backlog` are sent every 60 s, or every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds. Only names, IDs, sizes and counts leave the process, never message data. The collector must be plain HTTP on `127.0.0.1` or `localhost`; anything else turns telemetry off with a line on stderr and the server still starts. See [compatibility](docs/compatibility.md) for the exact rules.
+
 ## Launch film
 
 https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6

@@ -3,10 +3,18 @@ namespace bloopsub.telemetry
 /// How long the worker waits for an event before it looks at the clock again.
 priv const WAIT_NS: u64 = 50_000_000
 
-/// Turns broker events into spans and exports them in batches, until `events` is closed and empty, then exports what is
-/// left. A failed export drops its batch: telemetry never fails or slows the server, it only loses spans. The result is
-/// how many exports failed, for the caller to report. Only plain http to 127.0.0.1 is ever attempted
-/// (`telemetry_config` refuses anything else), so no TLS stack and no name lookup.
+/// Exports what `tally` holds as metrics, and says how many exports failed: 0 or 1.
+priv fn send_metrics(mut exporter: otel.http.Exporter, tally: Tally, service: str, start_ns: u64, now_ns: u64) -> u64
+    needs { http.Client, std.sys.Clock } {
+    let sent: Option<otel.ExportMetricsResponse> = try exporter.export_metrics(metrics_request(tally, service, start_ns, now_ns))
+    if sent.is_none() { 1 } else { 0 }
+}
+
+/// Turns broker events into spans and exports them in batches, and counts them into metrics exported every
+/// `metrics_every_ms`, until `events` is closed and empty, then exports what is left. A failed export drops its batch:
+/// telemetry never fails or slows the server, it only loses data. The result is how many exports failed, for the caller
+/// to report. Only plain http to 127.0.0.1 is ever attempted (`telemetry_config` refuses anything else), so no TLS stack
+/// and no name lookup.
 pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broker.Event>) -> u64
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let fetch = settings.traces.client_fetch_config()
@@ -15,23 +23,39 @@ pub fn export_events(settings: Settings, events: std.sync.Channel<bloopsub.broke
     }
     let pending = otel.BatchProcessor.new(otel.Resource.with_service_name(settings.service), settings.batch)
     let exporter = otel.http.Exporter.new(settings.traces.clone())
+    let metrics_on = settings.metrics.is_some()
+    let metrics_exporter = otel.http.Exporter.new(match settings.metrics {
+        .Some(cfg) => cfg.clone(),
+        .None => otel.http.Config {},
+    })
+    let tally = new_tally()
+    let start_ns = std.sys.Clock.now()
+    let every_ns = settings.metrics_every_ms * 1_000_000
+    let next_metrics = start_ns + every_ns
     let failed: u64 = 0
     provide { http.LiteralLookup, tls.Disabled, http.ClientFetch(fetch) } {
         loop {
             match events.recv_timeout(WAIT_NS) {
                 .Ok(e) => {
+                    tally_count(mut tally, e)
                     if span_of(mut tracer, e) is .Some(span) { let _ = pending.on_end(span) }
                 },
                 .Err(.Timeout) => {},
                 .Err(.Closed) => {
                     let flushed: Option<otel.BatchStats> = try exporter.flush_all(mut pending)
                     if flushed.is_none() { failed += 1 }
+                    if metrics_on { failed += send_metrics(mut metrics_exporter, tally, settings.service, start_ns, std.sys.Clock.now()) }
                     return failed
                 },
             }
-            if pending.should_flush(std.sys.Clock.now() / 1_000_000) {
+            let now = std.sys.Clock.now()
+            if pending.should_flush(now / 1_000_000) {
                 let sent: Option<otel.ExportTraceResponse> = try exporter.flush_batch(mut pending)
                 if sent.is_none() { failed += 1 }
+            }
+            if metrics_on && now >= next_metrics {
+                next_metrics = now + every_ns
+                failed += send_metrics(mut metrics_exporter, tally, settings.service, start_ns, now)
             }
         }
     }

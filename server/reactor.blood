@@ -113,10 +113,11 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
     run_with(move l, stop, Limits {}, move broker)?
 }
 
-/// With an `observer`, the broker's events go to it after every turn of the loop. The send never waits, so a full queue
-/// drops events and the server is not slowed. The observer is released when the loop ends.
+/// With an `observer`, the broker's events go to it after every turn of the loop, and with `backlog_every_ns` above 0
+/// so does a `Backlog` event for every subscription at that interval. The sends never wait, so a full queue drops
+/// events and the server is not slowed. The observer is released when the loop ends.
 pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, move broker: bloopsub.broker.Broker,
-    move observer: Option<std.sync.Sink<bloopsub.broker.Event>> = .None)
+    move observer: Option<std.sync.Sink<bloopsub.broker.Event>> = .None, backlog_every_ns: u64 = 0)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
     defer {
         match move observer {
@@ -141,6 +142,7 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, m
     std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 0 }, read)?
     let token: u64 = 0
     let next_sweep: u64 = 0
+    let next_backlog: u64 = 0
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     while !stop.load(std.sync.Ordering.Acquire) {
         let before = std.sys.Clock.now()
@@ -201,10 +203,14 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, m
                 close_client(mut c, mut poll, mut state.broker)
             }
         }
+        let now = std.sys.Clock.now()
         if observer is .Some(sink) {
+            if backlog_every_ns > 0 && now >= next_backlog {
+                next_backlog = now + backlog_every_ns
+                for (name, n) in state.broker.all_backlogs() { let _ = sink.try_send(.Backlog { subscription: name.clone(), backlog: n }) }
+            }
             for e in state.broker.take_events() { let _ = sink.try_send(e.clone()) }
         }
-        let now = std.sys.Clock.now()
         if now >= next_sweep {
             next_sweep = now + SWEEP_NS
             for key in clients.keys_view().to_vec() {

@@ -3,7 +3,15 @@ namespace bloopsub.telemetry
 priv const TOPIC: str = "projects/demo-tel/topics/events"
 priv const SUB: str = "projects/demo-tel/subscriptions/alpha"
 
-/// A collector's view of one request: its body, or `.None` when the client went away or sent no whole request.
+/// `raw` as text with every byte that is not printable ASCII written as a dot: JSON stays as it is, and the names inside
+/// a protobuf body stay readable.
+priv fn printable(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for byte in raw { out.push_byte(if byte >= 32 && byte < 127 { byte } else { 46 }) }
+    out.to_str() ?? ""
+}
+
+/// A collector's view of one request: its body as `printable` text, or `.None` when the client went away or sent no whole request.
 priv fn request_body(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let scan: u64 = 0
@@ -14,7 +22,7 @@ priv fn request_body(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails {
             .Refused { .. } => return .None,
             .Whole { head, end } => {
                 if rx.len() < end + head.content_length { continue }
-                return .Some(std.text.from_utf8_slice(rx.view_of()[end..end + head.content_length]) ?? return .None)
+                return .Some(printable(rx.view_of()[end..end + head.content_length]))
             },
         }
     }
@@ -74,6 +82,16 @@ priv fn settings_for(port: u16, delay_ms: u64) -> Settings {
     }
 }
 
+/// Like `settings_for`, with metrics exported to the same collector every `every_ms` (they are protobuf, spans are JSON).
+priv fn metrics_settings(port: u16, every_ms: u64) -> Settings {
+    let settings = settings_for(port, 20)
+    settings.metrics = .Some(otel.http.Config {
+        endpoint: .Base("http://127.0.0.1:$port"), protocol: .Protobuf, timeout: std.time.millis(300), max_retries: 0,
+    })
+    settings.metrics_every_ms = every_ms
+    settings
+}
+
 /// Everything the collector receives until every text in `wanted` has appeared, or five seconds have passed.
 priv fn gather(bodies: std.sync.Channel<str>, wanted: [str]) -> str needs { std.sys.Clock } {
     let all = ""
@@ -118,20 +136,33 @@ priv fn occurrences(text: str, needle: str) -> u64 {
 /// Runs a worker on `events`, closes the queue and returns what the collector received, or "" if nothing arrived.
 priv fn export_all(events: [bloopsub.broker.Event], wanted: [str]) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    export_with(events, wanted, false, 0, false)?
+}
+
+/// Like `export_all`, with metrics every `every_ms` when `metrics` is set. With `close_first` the queue is closed before
+/// the collector is read, so only what the worker exports at close can arrive.
+priv fn export_with(events: [bloopsub.broker.Event], wanted: [str], metrics: bool, every_ms: u64, close_first: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
     let (raw, port) = loopback()?
     defer { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
     let bodies = std.sync.Channel.new<str>(16)
     let queue = std.sync.Channel.new<bloopsub.broker.Event>(64)
     let stop = std.sync.Atomic.new<bool>(false)
-    let settings = settings_for(port, 20)
+    let settings = if metrics { metrics_settings(port, every_ms) } else { settings_for(port, 20) }
     let body = ""
     scope {
         let collector: std.tasks.Task<(), std.sys.IoError> = fork { collect(raw, bodies, false, stop)? }
         let worker = fork { export_events(settings, queue) }
         for e in events { let _ = queue.send(e.clone()) }
-        body = gather(bodies, wanted)
-        queue.close()
-        let _ = std.tasks.Task.join_ok(move worker)
+        if close_first {
+            queue.close()
+            let _ = std.tasks.Task.join_ok(move worker)
+            body = gather(bodies, wanted)
+        } else {
+            body = gather(bodies, wanted)
+            queue.close()
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join(move collector)
     }
@@ -254,5 +285,46 @@ test "telemetry spans carry only the allowed attribute keys" {
         // Every attribute in the payload is one of those: no message data, attribute value, push URL or ack id.
         assert known > 0 && known == occurrences(body, "\"key\":")
         assert !body.contains("SENTINEL")
+    }
+}
+
+priv fn backlog_in(sub: str, n: u64) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Backlog { subscription: sub.clone(), backlog: n }
+}
+
+test "telemetry worker exports counters and backlog as metrics" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let events = [published("1"), delivered("1"), settled_in("1", .Acked, ""), backlog_in(SUB, 4)]
+        let body = export_with(events, ["bloopsub.messages.published", "bloopsub.messages.delivered", "bloopsub.messages.settled", "bloopsub.subscription.backlog"], true, 20, false)?
+        for name in ["bloopsub.messages.published", "bloopsub.messages.delivered", "bloopsub.messages.settled", "bloopsub.subscription.backlog", "test-svc", TOPIC, SUB] {
+            assert body.contains(name)
+        }
+        assert !body.contains("SENTINEL")
+    }
+}
+
+test "telemetry worker exports the counters once more when the channel closes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Five minutes, so only the flush at close can deliver them.
+        let body = export_with([published("1"), published("2")], ["bloopsub.messages.published"], true, 300_000, true)?
+        assert body.contains("bloopsub.messages.published")
+    }
+}
+
+test "telemetry worker sends no metrics when they are off" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body = export_all([published("1"), delivered("1"), backlog_in(SUB, 1)], ["\"deliver\""])?
+        assert body.contains("\"deliver\"")
+        assert !body.contains("bloopsub.")
+    }
+}
+
+test "telemetry worker waits a whole interval before the first metrics export" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let started = std.sys.Clock.now()
+        let body = export_with([published("1")], ["bloopsub.messages.published"], true, 600, false)?
+        assert body.contains("bloopsub.messages.published")
+        // Metrics are not exported as soon as there is something to count; the first goes out one interval after start.
+        assert std.sys.Clock.now() - started >= 550_000_000
     }
 }

@@ -13,6 +13,8 @@ pub enum Event {
     Published { topic: str, id: str, bytes: u64, traceparent: str }
     Delivered { subscription: str, id: str, bytes: u64, attempt: i32, traceparent: str }
     Settled { subscription: str, id: str, outcome: Outcome, traceparent: str }
+    /// A snapshot of how many messages a subscription holds. The server makes these on a timer; the broker never does.
+    Backlog { subscription: str, backlog: u64 }
 }
 
 /// How a delivery ended: acked, nacked (deadline set to 0, or a push that was not accepted), expired, or forwarded to

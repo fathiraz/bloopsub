@@ -123,3 +123,23 @@ test "telemetry collector that never replies does not slow publish or pull" {
         assert on_ns < 2 * off_ns + 200_000_000
     }
 }
+
+/// The backlog interval that `serve` hands the server for the settings the environment `pairs` makes.
+priv fn interval_for(pairs: [(str, str)]) -> u64 fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move env) } {
+        match bloopsub.telemetry.telemetry_config() {
+            .On(settings) => backlog_interval_ns(settings),
+            .Off | .Refused(_) => 1,
+        }
+    }
+}
+
+test "serve snapshots backlogs at the metric interval, and never when metrics are off" {
+    let base = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    assert interval_for([base.clone()])? == 60_000_000_000
+    assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "5000")])? == 5_000_000_000
+    // A bad interval or a protocol metrics cannot use turns metrics off, so there is nothing to snapshot for.
+    assert interval_for([base.clone(), ("OTEL_METRIC_EXPORT_INTERVAL", "0")])? == 0
+    assert interval_for([base.clone(), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")])? == 0
+}

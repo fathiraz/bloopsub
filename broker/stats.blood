@@ -3,7 +3,13 @@ namespace bloopsub.broker
 /// Each subscription of `project` with how many messages it still holds: waiting in its queue, parked behind an
 /// ordering key, leased or waiting to be redelivered. Sorted by name.
 pub fn Broker.backlogs(b: Broker, project: str) -> Vec<(str, u64)> {
-    let prefix = "projects/$project/subscriptions/"
+    backlogs_under(b, "projects/$project/subscriptions/")
+}
+
+/// The same for every subscription of every project. Sorted by name.
+pub fn Broker.all_backlogs(b: Broker) -> Vec<(str, u64)> { backlogs_under(b, "projects/") }
+
+priv fn backlogs_under(b: Broker, prefix: str) -> Vec<(str, u64)> {
     let names: Vec<str> = []
     for name in b.subs.keys_view() {
         if name.starts_with(prefix) { names.push(name.clone()) }

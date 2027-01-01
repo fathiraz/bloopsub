@@ -121,7 +121,7 @@ test "broker records a dead-lettered message as settled once it is forwarded" {
         for e in events {
             match e {
                 .Published { .. } => publishes += 1,
-                .Delivered { .. } | .Settled { .. } => {},
+                .Delivered { .. } | .Settled { .. } | .Backlog { .. } => {},
             }
         }
         assert publishes == 1

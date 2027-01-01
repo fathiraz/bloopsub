@@ -1,0 +1,85 @@
+namespace bloopsub.telemetry
+
+/// What the worker has counted since it started: messages per topic and per subscription, how deliveries ended, and the
+/// latest backlog of each subscription. Counts come from the events the worker reads, so above what the queue holds
+/// (about 40,000 events a second) dropped events are not counted.
+priv struct Tally {
+    published: Map<str, u64>
+    delivered: Map<str, u64>
+    settled: Map<str, u64>
+    backlog: Map<str, u64>
+}
+
+priv fn new_tally() -> Tally { Tally { published: Map.new(), delivered: Map.new(), settled: Map.new(), backlog: Map.new() } }
+
+/// Separates a subscription from an outcome in a `settled` key; neither can contain it.
+priv const KEY_SEP: str = "|"
+
+priv fn bump(mut counts: Map<str, u64>, key: str) {
+    counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
+}
+
+priv fn tally_count(mut t: Tally, e: bloopsub.broker.Event) {
+    match e {
+        .Published { topic, .. } => bump(mut t.published, topic),
+        .Delivered { subscription, .. } => bump(mut t.delivered, subscription),
+        .Settled { subscription, outcome, .. } => bump(mut t.settled, "$subscription$KEY_SEP${outcome_name(outcome)}"),
+        .Backlog { subscription, backlog } => t.backlog.insert(subscription.clone(), backlog),
+    }
+}
+
+priv fn tally_is_empty(t: Tally) -> bool {
+    t.published.len() == 0 && t.delivered.len() == 0 && t.settled.len() == 0 && t.backlog.len() == 0
+}
+
+/// One data point: `value` for the topic or subscription `name`, and for a settle outcome when `outcome` is not empty.
+priv fn point(name: str, outcome: str, value: u64, start_ns: u64, now_ns: u64) -> otel.NumberDataPoint {
+    let attributes: Vec<otel.Attribute> = [otel.Attribute.str("messaging.destination.name", name)]
+    if !outcome.is_empty() { attributes.push(otel.Attribute.str("messaging.gcp_pubsub.settle", outcome)) }
+    otel.NumberDataPoint { start_time_unix_nano: start_ns, time_unix_nano: now_ns, value: .Some(.Int(value.to_i64())), attributes }
+}
+
+priv fn counter(name: str, description: str, move data_points: Vec<otel.NumberDataPoint>) -> otel.Metric {
+    otel.Metric {
+        name: name.clone(), description: description.clone(), unit: "{message}",
+        data: .Sum(otel.Sum { data_points, aggregation_temporality: .Cumulative, is_monotonic: true }),
+    }
+}
+
+/// The OTLP metrics for `t` at `now_ns`, counting from `start_ns`. Only a metric with a value is in it, and a tally
+/// with nothing in it gives an empty request, which the exporter does not send.
+priv fn metrics_request(t: Tally, service: str, start_ns: u64, now_ns: u64) -> otel.ExportMetricsRequest {
+    if tally_is_empty(t) { return otel.ExportMetricsRequest {} }
+    let metrics: Vec<otel.Metric> = []
+    if t.published.len() > 0 {
+        let points: Vec<otel.NumberDataPoint> = []
+        for key in t.published.keys_view() { points.push(point(key, "", t.published.lookup(key) ?? 0, start_ns, now_ns)) }
+        metrics.push(counter("bloopsub.messages.published", "Messages published, per topic", move points))
+    }
+    if t.delivered.len() > 0 {
+        let points: Vec<otel.NumberDataPoint> = []
+        for key in t.delivered.keys_view() { points.push(point(key, "", t.delivered.lookup(key) ?? 0, start_ns, now_ns)) }
+        metrics.push(counter("bloopsub.messages.delivered", "Deliveries, per subscription", move points))
+    }
+    if t.settled.len() > 0 {
+        let points: Vec<otel.NumberDataPoint> = []
+        for key in t.settled.keys_view() {
+            let parts = key.split(KEY_SEP)
+            points.push(point(parts[0], parts[1], t.settled.lookup(key) ?? 0, start_ns, now_ns))
+        }
+        metrics.push(counter("bloopsub.messages.settled", "Deliveries that ended, per subscription and outcome", move points))
+    }
+    if t.backlog.len() > 0 {
+        let points: Vec<otel.NumberDataPoint> = []
+        for key in t.backlog.keys_view() { points.push(point(key, "", t.backlog.lookup(key) ?? 0, start_ns, now_ns)) }
+        metrics.push(otel.Metric {
+            name: "bloopsub.subscription.backlog", description: "Messages a subscription still holds", unit: "{message}",
+            data: .Gauge(otel.Gauge { data_points: points }),
+        })
+    }
+    otel.ExportMetricsRequest {
+        resource_metrics: [otel.ResourceMetrics {
+            resource: otel.Resource.with_service_name(service), scope_metrics: [otel.ScopeMetrics { metrics }],
+        }],
+    }
+}

@@ -8,14 +8,19 @@ pub enum Telemetry {
 }
 
 /// A usable export setup. `traces` is the OTLP/HTTP target for spans; `batch` sizes the queue (2,048 spans, batches of
-/// 512, flushed every 5 s unless a test asks for less).
+/// 512, flushed every 5 s unless a test asks for less). `metrics` is where counters and backlogs go every
+/// `metrics_every_ms`; it is `.None` with the reason in `metrics_note` when they cannot be exported, and spans go on.
 pub struct Settings {
     pub service: str
     pub traces: otel.http.Config
     pub batch: otel.BatchConfig = otel.BatchConfig {}
+    pub metrics: Option<otel.http.Config> = .None
+    pub metrics_note: str = ""
+    pub metrics_every_ms: u64 = 60_000
 }
 
 priv const MAX_EXPORT_NS: i64 = 2_000_000_000
+priv const METRIC_INTERVAL_MS: u64 = 60_000
 priv const LOOPBACK_ONLY: str = "the collector must be plain http on 127.0.0.1 or localhost"
 priv const NO_IPV6: str = "the collector cannot be an IPv6 address; use 127.0.0.1"
 
@@ -46,32 +51,72 @@ priv fn numeric(endpoint: str) -> str {
     "${endpoint[0..at]}127.0.0.1${endpoint[at + 9..endpoint.len()]}"
 }
 
-/// The setup the environment asks for. Every unusable setting is a `Refused` reason, never a failure, so the server
-/// starts either way. A reason names the setting and never repeats a header value or a credential.
-pub fn telemetry_config() -> Telemetry needs { std.sys.Env } {
-    if !asked() { return .Off }
-    let traces = try { otel.http.Config.from_env(.Traces)? } catch {
-        otel.Error.InvalidConfig { detail } => return .Refused(detail),
-        otel.http.Error.InvalidEndpoint { .. } => return .Refused("the collector address is not a usable http URL"),
-        otel.http.Error.UserinfoNotAllowed => return .Refused("the collector address must not carry credentials"),
-        otel.http.Error.InvalidHeader { name } => return .Refused("invalid OTLP header $name"),
-        otel.http.Error.InvalidDuration { field } => return .Refused("invalid OTLP $field"),
+/// The OTLP config for `signal` read from the environment, or the reason it cannot be used. A reason names the setting
+/// and never repeats a header value or a credential.
+priv fn export_config(signal: otel.http.Signal) -> std.Result<otel.http.Config, str> needs { std.sys.Env } {
+    let cfg = try { otel.http.Config.from_env(signal)? } catch {
+        otel.Error.InvalidConfig { detail } => return .Err(detail),
+        otel.http.Error.InvalidEndpoint { .. } => return .Err("the collector address is not a usable http URL"),
+        otel.http.Error.UserinfoNotAllowed => return .Err("the collector address must not carry credentials"),
+        otel.http.Error.InvalidHeader { name } => return .Err("invalid OTLP header $name"),
+        otel.http.Error.InvalidDuration { field } => return .Err("invalid OTLP $field"),
+        otel.http.Error.UnsupportedProtocol => return .Err("OTLP metrics need the http/protobuf protocol"),
         otel.Error.InvalidTraceId { .. } | otel.Error.InvalidSpanId { .. } | otel.Error.InvalidTraceState { .. }
             | otel.Error.InvalidBaggage { .. } | otel.Error.Proto { .. } | otel.Error.Encode { .. } | otel.Error.Shutdown
-            | otel.http.Error.Transport { .. } | otel.http.Error.UnsupportedProtocol | otel.http.Error.InvalidQueueCapacity
-            | otel.http.Error.InvalidBatchSize => return .Refused("invalid OTLP setting"),
+            | otel.http.Error.Transport { .. } | otel.http.Error.InvalidQueueCapacity
+            | otel.http.Error.InvalidBatchSize => return .Err("invalid OTLP setting"),
     }
-    let problem = collector_problem(traces.url(.Traces))
-    if !problem.is_empty() { return .Refused(problem) }
-    let endpoint: otel.http.Config.Endpoint = match traces.endpoint {
+    let problem = collector_problem(cfg.url(signal))
+    if !problem.is_empty() { return .Err(problem) }
+    let endpoint: otel.http.Config.Endpoint = match cfg.endpoint {
         .Base(ep) => .Base(numeric(ep)),
         .Exact(ep) => .Exact(numeric(ep)),
     }
-    traces.endpoint = endpoint
+    cfg.endpoint = endpoint
     // shortcut: one export may take at most 2 s whatever OTEL_EXPORTER_OTLP_TIMEOUT says, so a collector that never
     // answers holds the final flush at shutdown for 2 s and not 10; raise it if a collector on loopback is ever slower.
-    if traces.timeout.ns > MAX_EXPORT_NS { traces.timeout = std.time.millis(2_000) }
+    if cfg.timeout.ns > MAX_EXPORT_NS { cfg.timeout = std.time.millis(2_000) }
+    .Ok(move cfg)
+}
+
+/// `OTEL_METRIC_EXPORT_INTERVAL` in milliseconds, 60,000 when unset, or why it is not usable.
+priv fn metric_interval_ms() -> std.Result<u64, str> needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("OTEL_METRIC_EXPORT_INTERVAL") ?? ""
+    let text = std.text.trim_matches(raw, " \t")
+    if text.is_empty() { return .Ok(METRIC_INTERVAL_MS) }
+    let ms = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL"),
+        std.Overflow => return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL"),
+    }
+    if ms == 0 { return .Err("invalid OTEL_METRIC_EXPORT_INTERVAL") }
+    .Ok(ms)
+}
+
+/// The setup the environment asks for. Every unusable setting is a `Refused` reason, never a failure, so the server
+/// starts either way. An unusable metrics setting only turns metrics off, with the reason in `metrics_note`.
+pub fn telemetry_config() -> Telemetry needs { std.sys.Env } {
+    if !asked() { return .Off }
+    let traces = match export_config(.Traces) {
+        .Ok(cfg) => cfg,
+        .Err(reason) => return .Refused(reason),
+    }
+    let metrics: Option<otel.http.Config> = .None
+    let note = ""
+    let every = METRIC_INTERVAL_MS
+    match metric_interval_ms() {
+        .Err(reason) => note = reason,
+        .Ok(ms) => {
+            every = ms
+            match export_config(.Metrics) {
+                .Ok(cfg) => metrics = .Some(move cfg),
+                .Err(reason) => note = reason,
+            }
+        },
+    }
     let name: str = std.sys.Env.var("OTEL_SERVICE_NAME") ?? ""
     let service = std.text.trim_matches(name, " \t")
-    .On(Settings { service: if service.is_empty() { "bloopsub" } else { service.clone() }, traces: move traces })
+    .On(Settings {
+        service: if service.is_empty() { "bloopsub" } else { service.clone() }, traces: move traces,
+        metrics: move metrics, metrics_note: note, metrics_every_ms: every,
+    })
 }

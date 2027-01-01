@@ -73,3 +73,22 @@ test "broker backlog count agrees with the id list in every state" {
         assert backlog_count(b, P_SUB_A) == 4 && backlog_count(b, P_SUB_B) == 4
     }
 }
+
+test "broker all_backlogs lists every subscription of every project, by name" {
+    provide { std.sys.Clock.Test } {
+        let b = Broker.new()
+        let other_topic = "projects/demo-aaa/topics/events"
+        let other_sub = "projects/demo-aaa/subscriptions/zeta"
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: P_TOPIC })?
+        let _ = b.create_topic(google.pubsub.v1.Topic { name: other_topic.clone() })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_B, topic: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: P_SUB_A, topic: P_TOPIC })?
+        let _ = b.create_subscription(google.pubsub.v1.Subscription { name: other_sub.clone(), topic: other_topic.clone() })?
+        let _ = b.publish(google.pubsub.v1.PublishRequest { topic: P_TOPIC, messages: [ord_msg("a1", ""), ord_msg("a2", "")] })?
+        let shown_all = ""
+        for (name, n) in b.all_backlogs() { shown_all.push("$name=$n;") }
+        assert shown_all == "$other_sub=0;$P_SUB_A=2;$P_SUB_B=2;"
+        // The project list is the same data, cut by project.
+        assert shown(b, "demo-pol") == "$P_SUB_A=2;$P_SUB_B=2;"
+    }
+}

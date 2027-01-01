@@ -46,5 +46,7 @@ priv fn span_of(mut tracer: otel.Tracer, e: bloopsub.broker.Event) -> Option<ote
             span.set_str("messaging.gcp_pubsub.settle", outcome_name(outcome))
             span.finish_now()
         },
+        // A backlog snapshot is a metric, not a span.
+        .Backlog { .. } => .None,
     }
 }
