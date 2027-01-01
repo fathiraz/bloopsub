@@ -129,6 +129,9 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
         if active.len() > 0 || state.broker.has_pending_forward() { timeout = std.num.min(timeout, 2_000_000) }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
+        // Clients with a request in this batch are served before newcomers are admitted, so none of them looks idle
+        // to the eviction in the accept turn.
+        std.sort.sort_by_key(mut events.items.slice_mut(0, events.len()), { e => if e.token.raw == 0 { std.u64.MAX } else { 0 } })
         for event in events {
             let key = event.token.raw
             if key == 0 {
@@ -139,20 +142,22 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
                     let _ = std.os.into_raw(move server)
                     let .Ok(client) = next else { break }
                     let raw = std.os.into_raw(move client)
-                    if clients.len() >= limits.max_clients {
-                        // Silent clients must not lock everyone else out, so the quietest idle one makes room.
-                        // With every client busy the newcomer is the one refused.
-                        let room: Option<Conn> = if longest_idle(clients) is .Some(old) { clients.remove(old) } else { .None }
-                        let .Some(evicted) = room else {
-                            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
-                            continue
-                        }
-                        close_client(mut evicted, mut poll, mut state.broker)
+                    // Silent clients must not lock everyone else out, so the quietest idle one makes room.
+                    // With every client busy the newcomer is the one refused.
+                    let full = clients.len() >= limits.max_clients
+                    let victim: Option<u64> = if full { longest_idle(clients) } else { .None }
+                    if full && victim.is_none() {
+                        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                        continue
                     }
                     token += 1
                     if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, read)).is_err() {
                         std.sys.Net.close(std.os.from_raw(raw)) ?? ()
                         continue
+                    }
+                    // Only a newcomer that is registered takes a place, so a failed one costs nobody theirs.
+                    if victim is .Some(old) {
+                        if clients.remove(old) is .Some(evicted) { close_client(mut evicted, mut poll, mut state.broker) }
                     }
                     let fresh = Conn.new(raw)
                     fresh.last_rx = before
