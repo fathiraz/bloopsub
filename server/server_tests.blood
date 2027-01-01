@@ -1071,6 +1071,34 @@ test "server serves the broker it is given" {
     }
 }
 
+test "server hands the events of an observing broker to the sink it is given" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let l = bind(loopback(0))?
+        let port = l.port()
+        let broker = l.broker()
+        // `?` here would leave the linear listener unconsumed; a failed create shows as no event arriving below.
+        let _ = broker.create_topic(google.pubsub.v1.Topic { name: "projects/demo-srv/topics/events" }) ?? google.pubsub.v1.Topic {}
+        broker.observe()
+        let events = std.sync.Channel.new<bloopsub.broker.Event>(16)
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                let body = "{\"messages\":[{\"data\":\"aGk=\"}]}"
+                let request = "POST /v1/projects/demo-srv/topics/events:publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                let _ = exchange(port, std.bytes.of_str(request)) ?? ""
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move cli) }
+            let ran = try run_with(move l, stop, Limits {}, move broker, .Some(events.sink()))
+            assert ran.is_ok()
+        }
+        let first = events.try_recv().ok()
+        assert first == .Some(bloopsub.broker.Event.Published { topic: "projects/demo-srv/topics/events", id: "1", bytes: 2, traceparent: "" })
+        assert events.try_recv().is_err()
+        std.sync.Channel.release(move events)
+    }
+}
+
 test "server serves stats over h1 and h2c" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
         let l = bind(loopback(0))?

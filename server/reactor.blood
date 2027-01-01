@@ -113,8 +113,17 @@ pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
     run_with(move l, stop, Limits {}, move broker)?
 }
 
-pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, move broker: bloopsub.broker.Broker)
+/// With an `observer`, the broker's events go to it after every turn of the loop. The send never waits, so a full queue
+/// drops events and the server is not slowed. The observer is released when the loop ends.
+pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, move broker: bloopsub.broker.Broker,
+    move observer: Option<std.sync.Sink<bloopsub.broker.Event>> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
+    defer {
+        match move observer {
+            .Some(sink) => std.sync.Sink.release(move sink),
+            .None => {},
+        }
+    }
     let Listener { socket, .. } = move l
     let listener = std.os.into_raw(move socket)
     defer { std.sys.Net.close(std.os.from_raw(listener)) ?? () }
@@ -191,6 +200,9 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, m
                 let _ = std.os.into_raw(move socket_fd)
                 close_client(mut c, mut poll, mut state.broker)
             }
+        }
+        if observer is .Some(sink) {
+            for e in state.broker.take_events() { let _ = sink.try_send(e.clone()) }
         }
         let now = std.sys.Clock.now()
         if now >= next_sweep {
