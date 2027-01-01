@@ -48,6 +48,14 @@ test "wire setup rejects bad JSON and unknown shapes" {
     assert refused("{}") == "ok"
 }
 
+test "wire setup refuses text after the closing brace but accepts trailing whitespace" {
+    // Two files pasted together must not load the first and silently drop the second.
+    assert refused("{\"topics\":[]} x").contains("|")
+    assert refused("{\"topics\":[]}{\"subscriptions\":[]}").contains("|")
+    assert refused("{\"topics\":[]}\n\n") == "ok"
+    assert refused("  {\"topics\":[]}  ") == "ok"
+}
+
 priv fn sample() -> Setup {
     let setup = Setup {}
     setup.topics.push(google.pubsub.v1.Topic { name: "projects/demo-set/topics/zulu" })
