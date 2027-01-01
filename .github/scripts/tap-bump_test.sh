@@ -74,6 +74,14 @@ expect_fail "missing checksum" "$work/formula.rb" 0.1.2 "$work/nolinux" "$work/f
 sed 's/^a*/aaaa/' "$work/SHA256SUMS" > "$work/short"
 expect_fail "short checksum" "$work/formula.rb" 0.1.2 "$work/short" "$work/formula.rb"
 
+# 5b. The same for the Linux checksum, which the macOS case above never reaches.
+sed '/linux/s/^b*/bbbb/' "$work/SHA256SUMS" > "$work/shortlinux"
+expect_fail "short linux checksum" "$work/formula.rb" 0.1.2 "$work/shortlinux" "$work/formula.rb"
+
+# 5c. A url line that is neither asset must not pass its checksum line on to the asset before it.
+formula 0.1.0 "$(hex 1)" "$(hex 2)" | awk '{ print } /macos-arm64/ { print "    url \"https://github.com/example/bloopsub/releases/download/v0.1.0/other-asset\", using: :nounzip" }' > "$work/strayurl.rb"
+expect_fail "stray url line" "$work/strayurl.rb" 0.1.2 "$work/SHA256SUMS" "$work/strayurl.rb"
+
 # 6. A version that is not X.Y.Z is refused, so nothing unexpected reaches the formula.
 expect_fail "bad version" "$work/formula.rb" v0.1.2 "$work/SHA256SUMS" "$work/formula.rb"
 

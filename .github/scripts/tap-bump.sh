@@ -30,6 +30,7 @@ trap 'rm -f "$out"' EXIT
 awk -v ver="$version" -v mac="$mac" -v linux="$linux" '
   /^[ \t]*version "/ { if (sub(/version "[^"]*"/, "version \"" ver "\"")) v++ }
   /^[ \t]*url "/ {
+    which = ""
     if (sub(/download\/v[0-9]+\.[0-9]+\.[0-9]+\/bloopsub-v[0-9]+\.[0-9]+\.[0-9]+-macos-arm64"/,
             "download/v" ver "/bloopsub-v" ver "-macos-arm64\"")) { um++; which = "m" }
     else if (sub(/download\/v[0-9]+\.[0-9]+\.[0-9]+\/bloopsub-v[0-9]+\.[0-9]+\.[0-9]+-linux-x86_64"/,

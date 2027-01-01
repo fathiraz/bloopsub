@@ -169,10 +169,17 @@ jobs:
             echo "The formula already points at $RELEASE_TAG"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git -c core.hooksPath=/dev/null commit -am "bloopsub $version"
-          git push origin "$branch"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            # An earlier run pushed the branch and stopped before opening the pull request: open it from there.
+            git fetch -q --depth 1 origin "$branch"
+            git show FETCH_HEAD:Formula/bloopsub.rb | cmp -s - Formula/bloopsub.rb \
+              || { echo "$branch exists with a different formula; delete it in $TAP_REPO and run again" >&2; exit 1; }
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git -c core.hooksPath=/dev/null commit -am "bloopsub $version"
+            git push origin "$branch"
+          fi
           gh pr create --repo "$TAP_REPO" --head "$branch" --title "bloopsub $version" \
             --body "Points the formula at $RELEASE_TAG. The checksums come from the SHA256SUMS published with the release."
