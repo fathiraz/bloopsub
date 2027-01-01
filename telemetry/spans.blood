@@ -1,24 +1,49 @@
 namespace bloopsub.telemetry
 
+/// The publisher's span when the message carried a usable `traceparent`. With none, or one that is not a traceparent,
+/// the span starts a new trace: a bad header never fails an export or reaches the collector.
+priv fn parent_of(traceparent: str) -> Option<otel.TraceContext> {
+    if traceparent.is_empty() { return .None }
+    otel.extract_trace_context_from_str(traceparent, "")
+}
+
+priv fn outcome_name(o: bloopsub.broker.Outcome) -> str {
+    match o {
+        .Acked => "acked",
+        .Nacked => "nacked",
+        .Expired => "expired",
+        .DeadLettered => "dead_lettered",
+    }
+}
+
 /// The span for one broker event. It carries the messaging system, the topic or subscription name, the message id, the
-/// size in bytes and the delivery attempt, and nothing else: no message data, no attribute value, no push URL.
+/// size in bytes, the delivery attempt and how a delivery ended, and nothing else: no message data, no attribute
+/// value, no push URL.
 priv fn span_of(mut tracer: otel.Tracer, e: bloopsub.broker.Event) -> Option<otel.SpanData> needs { std.sys.Clock } {
     match e {
-        .Published { topic, id, bytes, .. } => {
-            let span = tracer.start_now("publish", .Producer)
+        .Published { topic, id, bytes, traceparent } => {
+            let span = tracer.start_now("publish", .Producer, parent_of(traceparent))
             span.set_str("messaging.system", "gcp_pubsub")
             span.set_str("messaging.destination.name", topic)
             span.set_str("messaging.message.id", id)
             span.set_int("messaging.message.body.size", bytes.to_i64())
             span.finish_now()
         },
-        .Delivered { subscription, id, bytes, attempt } => {
-            let span = tracer.start_now("deliver", .Consumer)
+        .Delivered { subscription, id, bytes, attempt, traceparent } => {
+            let span = tracer.start_now("deliver", .Consumer, parent_of(traceparent))
             span.set_str("messaging.system", "gcp_pubsub")
             span.set_str("messaging.destination.name", subscription)
             span.set_str("messaging.message.id", id)
             span.set_int("messaging.message.body.size", bytes.to_i64())
             span.set_int("messaging.gcp_pubsub.message.delivery_attempt", attempt.to_i64())
+            span.finish_now()
+        },
+        .Settled { subscription, id, outcome, traceparent } => {
+            let span = tracer.start_now("settle", .Consumer, parent_of(traceparent))
+            span.set_str("messaging.system", "gcp_pubsub")
+            span.set_str("messaging.destination.name", subscription)
+            span.set_str("messaging.message.id", id)
+            span.set_str("messaging.gcp_pubsub.settle", outcome_name(outcome))
             span.finish_now()
         },
     }

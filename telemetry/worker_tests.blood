@@ -87,12 +87,57 @@ priv fn gather(bodies: std.sync.Channel<str>, wanted: [str]) -> str needs { std.
     all
 }
 
-priv fn published(id: str) -> bloopsub.broker.Event {
-    bloopsub.broker.Event.Published { topic: TOPIC, id: id.clone(), bytes: 13, traceparent: "" }
+priv fn published(id: str) -> bloopsub.broker.Event { published_in(id, "") }
+
+priv fn published_in(id: str, traceparent: str) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Published { topic: TOPIC, id: id.clone(), bytes: 13, traceparent: traceparent.clone() }
 }
 
-priv fn delivered(id: str) -> bloopsub.broker.Event {
-    bloopsub.broker.Event.Delivered { subscription: SUB, id: id.clone(), bytes: 13, attempt: 0 }
+priv fn delivered(id: str) -> bloopsub.broker.Event { delivered_in(id, "") }
+
+priv fn delivered_in(id: str, traceparent: str) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Delivered { subscription: SUB, id: id.clone(), bytes: 13, attempt: 0, traceparent: traceparent.clone() }
+}
+
+priv fn settled_in(id: str, outcome: bloopsub.broker.Outcome, traceparent: str) -> bloopsub.broker.Event {
+    bloopsub.broker.Event.Settled { subscription: SUB, id: id.clone(), outcome, traceparent: traceparent.clone() }
+}
+
+/// How many times `needle` occurs in `text`.
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let rest = text.clone()
+    loop {
+        let at = rest.find(needle) catch { NotFound => break }
+        n += 1
+        rest = rest[at + needle.len()..rest.len()].clone()
+    }
+    n
+}
+
+/// Runs a worker on `events`, closes the queue and returns what the collector received, or "" if nothing arrived.
+priv fn export_all(events: [bloopsub.broker.Event], wanted: [str]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (raw, port) = loopback()?
+    defer { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+    let bodies = std.sync.Channel.new<str>(16)
+    let queue = std.sync.Channel.new<bloopsub.broker.Event>(64)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let settings = settings_for(port, 20)
+    let body = ""
+    scope {
+        let collector: std.tasks.Task<(), std.sys.IoError> = fork { collect(raw, bodies, false, stop)? }
+        let worker = fork { export_events(settings, queue) }
+        for e in events { let _ = queue.send(e.clone()) }
+        body = gather(bodies, wanted)
+        queue.close()
+        let _ = std.tasks.Task.join_ok(move worker)
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join(move collector)
+    }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move bodies)
+    body
 }
 
 test "telemetry worker exports publish and delivery events as spans" {
@@ -172,5 +217,42 @@ test "telemetry collector that never replies neither blocks the sender nor keeps
         }
         std.sync.Channel.release(move events)
         std.sync.Channel.release(move bodies)
+    }
+}
+
+test "telemetry spans join the publisher's trace" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        let body = export_all([published_in("1", tp), delivered_in("1", tp), settled_in("1", .Acked, tp)], ["\"acked\"", "\"deliver\"", "\"publish\""])?
+        // Publish, deliver and settle are three spans of the publisher's trace, children of the publisher's span.
+        assert occurrences(body, "\"traceId\":\"0af7651916cd43dd8448eb211c80319c\"") == 3
+        assert occurrences(body, "\"parentSpanId\":\"b7ad6b7169203331\"") == 3
+        assert body.contains("\"settle\"") && body.contains("\"messaging.gcp_pubsub.settle\"")
+    }
+}
+
+test "telemetry starts a new trace for a missing or malformed traceparent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let odd = "SENTINEL-0000-SENTINEL-0000-SENTINEL-0000-SENTINEL-00000"
+        let body = export_all([published_in("1", ""), published_in("2", odd), settled_in("2", .Nacked, odd)], ["\"nacked\""])?
+        // All three are exported, none has a parent, and nothing of the odd header is sent.
+        assert occurrences(body, "\"traceId\"") == 3
+        assert occurrences(body, "\"parentSpanId\"") == 0
+        assert !body.contains("SENTINEL")
+    }
+}
+
+test "telemetry spans carry only the allowed attribute keys" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body = export_all([published_in("1", ""), delivered_in("1", ""), settled_in("1", .DeadLettered, "")], ["\"dead_lettered\""])?
+        let allowed = [
+            "service.name", "messaging.system", "messaging.destination.name", "messaging.message.id", "messaging.message.body.size",
+            "messaging.gcp_pubsub.message.delivery_attempt", "messaging.gcp_pubsub.settle",
+        ]
+        let known: u64 = 0
+        for key in allowed { known += occurrences(body, "\"key\":\"$key\"") }
+        // Every attribute in the payload is one of those: no message data, attribute value, push URL or ack id.
+        assert known > 0 && known == occurrences(body, "\"key\":")
+        assert !body.contains("SENTINEL")
     }
 }

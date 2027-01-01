@@ -88,10 +88,13 @@ pub fn Broker.forward_dead_letters(mut b: Broker) needs { std.sys.Clock } {
         }
         let req = google.pubsub.v1.PublishRequest { topic: h.target.clone(), messages: [forwarded_message(item.message, h)] }
         let keep = retains(b, h.sub)
+        // Built before the publish, which may move the stored message into the destination.
+        let settled: Option<Event> = if b.observing { .Some(settled_of(h.sub, item.message, .DeadLettered)) } else { .None }
         if (try publish_batch(mut b, req, .Some(h.msg_id), keep)).is_err() {
             b.held.push_back(move h)
             continue
         }
+        if settled is .Some(e) { event_note(mut b, e.clone()) }
         if keep { settle_share(mut b, h.sub, h.msg_id) }
         retry_settle(mut b, h.generation, h.msg_id)
     }

@@ -107,6 +107,10 @@ priv fn release_lease(mut b: Broker, seq: u64, settle: bool, cancel_timer: bool,
     let .Some(lease) = detach_lease(mut b, seq, cancel_timer) else { return }
     let pushed = b.pushing.lookup(lease.sub) == .Some(seq)
     if pushed { let _ = b.pushing.remove(lease.sub) }
+    if b.observing {
+        let outcome: Outcome = if settle { .Acked } else if cancel_timer { .Nacked } else { .Expired }
+        note_settled(mut b, lease.sub, lease.msg_id, outcome)
+    }
     if settle {
         retry_settle(mut b, lease.generation, lease.msg_id)
         settle_share(mut b, lease.sub, lease.msg_id)
