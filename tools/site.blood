@@ -139,8 +139,8 @@ priv fn landing(text: str, data: Launch, mut pages: Map<str, str>) -> str
     let install = text.find("## Install\n") ?? fail Invalid { reason: "missing installation section" }
     let film = text.find("## Launch film\n") ?? fail Invalid { reason: "missing launch film section" }
     let benchmark = text.find("## Measured on loopback\n") ?? fail Invalid { reason: "missing measurement section" }
-    if !(install < film && film < benchmark) { fail Invalid { reason: "unexpected README section order" } }
-    let body = "${text[install..film]}${text[benchmark..]}".replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
+    if !(film < install && install < benchmark) { fail Invalid { reason: "unexpected README section order" } }
+    let body = text[install..].clone().replace("<!-- launch:start -->", "").replace("<!-- launch:end -->", "")
     let startup = startup_message(data)?
     let hero = """
     <section class="hero">

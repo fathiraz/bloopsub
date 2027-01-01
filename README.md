@@ -6,6 +6,12 @@ Local Pub/Sub for development. Keep your SDK, project ID, and emulator host, and
 
 Run gRPC and REST on one loopback listener with an in-memory broker.
 
+## Launch film
+
+https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
+
+[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
+
 ## Install
 
 Install with Homebrew on Apple Silicon Macs running macOS 15 or later, or on Linux x86-64.
@@ -136,12 +142,6 @@ Color is never the only signal. Pull subscriptions are blue and push ones green,
 ![bloopsub-tui asking for a file name to save the setup to, confirming with a green tick that the setup of demo-shop was saved, and asking whether to replace a file that already exists, saying that replacing it cannot be undone](assets/tui-save.png)
 
 The backlog column comes from bloopsub's [stats route](docs/compatibility.md) and shows `-` against the Java emulator. See [ADR 0002](docs/adr/0002-extras.md) for why this is a separate binary.
-
-## Launch film
-
-https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
-
-[Open the site](https://fathiraz.github.io/bloopsub/) · [How the film was made](assets/README.md)
 
 ## Measured on loopback
 
