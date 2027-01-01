@@ -1,0 +1,86 @@
+namespace bloopsub.tui
+
+/// The answer to one RPC that failed, as one line for the screen.
+pub fn why(s: grpc.Status) -> str {
+    if s.message.is_empty() { "the call failed" } else { s.message.clone() }
+}
+
+pub fn connect(addr: std.sys.SocketAddr) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+    fails { grpc.Status } {
+    let config = grpc.ChannelConfig.cleartext(addr.ip().text(), addr.port())?
+        .with_private_ips()
+        .with_connect_timeout_ms(2000)
+        .with_default_timeout_ms(5000)
+    grpc.Channel.open(move config)?
+}
+
+priv fn decoded(e: proto.Error) -> grpc.Status { grpc.Status.internal("the server sent a message that does not decode") }
+
+/// Every subscription of `project`, across all pages.
+pub fn subscriptions(mut ch: grpc.Channel, project: str) -> Vec<google.pubsub.v1.Subscription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let out: Vec<google.pubsub.v1.Subscription> = []
+    let token = ""
+    loop {
+        let request = google.pubsub.v1.ListSubscriptionsRequest { project: "projects/$project", page_size: 100, page_token: token.clone() }
+        let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_LIST_SUBSCRIPTIONS.path, google.pubsub.v1.ListSubscriptionsRequest.encode(request), grpc.CallOptions.default())?
+        let page = google.pubsub.v1.ListSubscriptionsResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+        for s in page.subscriptions { out.push(s.clone()) }
+        if page.next_page_token.is_empty() { break }
+        token = page.next_page_token.clone()
+    }
+    out
+}
+
+/// Publishes `text` to `topic` and returns the message ID the server gave it.
+pub fn publish(mut ch: grpc.Channel, topic: str, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let request = google.pubsub.v1.PublishRequest {
+        topic: topic.clone(), messages: [google.pubsub.v1.PubsubMessage { data: std.bytes.of_str(text) }],
+    }
+    let reply = ch.unary(google.pubsub.v1.PUBLISHER_PUBLISH.path, google.pubsub.v1.PublishRequest.encode(request), grpc.CallOptions.default())?
+    let done = google.pubsub.v1.PublishResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+    if done.message_ids.is_empty() { fail grpc.Status.internal("the server returned no message ID") }
+    done.message_ids[0].clone()
+}
+
+/// Pulls up to `plan.max_messages` messages and hands every one of them straight back (deadline 0): the
+/// messages are shown, never acknowledged. Returns each message's text.
+pub fn peek(mut ch: grpc.Channel, name: str, plan: PeekPlan) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let request = google.pubsub.v1.PullRequest { subscription: name.clone(), return_immediately: true, max_messages: plan.max_messages }
+    let reply = ch.unary(google.pubsub.v1.SUBSCRIBER_PULL.path, google.pubsub.v1.PullRequest.encode(request), grpc.CallOptions.default())?
+    let got = google.pubsub.v1.PullResponse.decode(reply.payload, bloopsub.api.wire.options()) catch { e => fail decoded(e) }
+    let ids: Vec<str> = []
+    let shown: Vec<str> = []
+    for m in got.received_messages {
+        ids.push(m.ack_id.clone())
+        if m.message is .Some(body) { shown.push(std.text.from_utf8(body.data) ?? "(binary)") }
+    }
+    if !ids.is_empty() {
+        let _ = ch.unary(google.pubsub.v1.SUBSCRIBER_MODIFY_ACK_DEADLINE.path, google.pubsub.v1.ModifyAckDeadlineRequest.encode(peek_handback(name, ids)), grpc.CallOptions.default())?
+    }
+    shown
+}
+
+/// `/bloopsub/stats` of the server, or none when it is not bloopsub, not reachable or answers anything else.
+// shortcut: blocking socket without a timeout, read on the refresh task; add one if a server that accepts
+// and never answers must not stall the refresh.
+pub fn stats(addr: std.sys.SocketAddr, project: str) -> Option<Vec<(str, u64)>> needs { std.sys.Net } {
+    let answer = fetch_stats(addr, project) ?? ""
+    parse_stats(body_of(answer))
+}
+
+priv fn fetch_stats(addr: std.sys.SocketAddr, project: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, std.bytes.of_str("GET /bloopsub/stats?project=$project HTTP/1.1\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n"))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { break }
+        // A server that keeps the connection open after its answer (the Java emulator) never sends EOF.
+        if answer_complete(rx.to_str() ?? "") { break }
+    }
+    rx.to_str()?
+}

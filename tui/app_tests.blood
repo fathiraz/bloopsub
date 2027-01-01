@@ -1,0 +1,127 @@
+namespace bloopsub.tui
+
+priv fn demo_state() -> State {
+    let dead = google.pubsub.v1.Subscription {
+        name: "projects/demo-tui/subscriptions/alpha", topic: "projects/demo-tui/topics/events", ack_deadline_seconds: 10,
+        dead_letter_policy: .Some(google.pubsub.v1.DeadLetterPolicy { dead_letter_topic: "projects/demo-tui/topics/dead", max_delivery_attempts: 5 }),
+    }
+    let plain = google.pubsub.v1.Subscription {
+        name: "projects/demo-tui/subscriptions/bravo", topic: "projects/demo-tui/topics/events", ack_deadline_seconds: 30,
+    }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([dead, plain], .None), failure: "" })
+    s
+}
+
+priv fn key(code: u32) -> terminal.Event { terminal.Event.Key { code: code, mods: 0, kind: terminal.KEY_PRESS } }
+
+priv fn screen(mut s: State) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(100, 16)
+    app.draw { mut v => draw(mut s, mut v) }
+    app
+}
+
+test "tui screen lists the subscriptions and marks the selected one" {
+    let s = demo_state()
+    let app = screen(mut s)
+    assert app.contains("alpha") && app.contains("bravo")
+    assert app.contains("> alpha")
+    assert !app.contains("> bravo")
+    assert app.contains("q quit")
+}
+
+test "tui arrow keys move the selection and stop at the ends" {
+    let s = demo_state()
+    assert on_key(mut s, key(terminal.KEY_UP)) == tui.Action.None && s.selected == 0
+    assert on_key(mut s, key(terminal.KEY_DOWN)) == tui.Action.Redraw && s.selected == 1
+    assert on_key(mut s, key(terminal.KEY_DOWN)) == tui.Action.None && s.selected == 1
+    assert on_key(mut s, key(terminal.KEY_UP)) == tui.Action.Redraw && s.selected == 0
+    assert screen(mut s).contains("> alpha")
+}
+
+test "tui q quits and r asks for a refresh" {
+    let s = demo_state()
+    assert on_key(mut s, key('q')) == tui.Action.Quit
+    assert on_key(mut s, key('r')) == tui.Action.Redraw
+    assert s.job is .Refresh
+}
+
+test "tui p opens a text box, enter publishes what was typed and escape cancels" {
+    let s = demo_state()
+    assert on_key(mut s, key('p')) == tui.Action.Redraw
+    assert s.mode == Mode.Compose
+    assert screen(mut s).contains("Publish to events")
+    for c in "hi".chars() {
+        let code: u32 = c
+        let _ = on_key(mut s, key(code))
+    }
+    assert on_key(mut s, key(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.mode == Mode.Browse
+    assert s.job is .Publish(text) && text == "hi"
+    let t = demo_state()
+    let _ = on_key(mut t, key('p'))
+    let _ = on_key(mut t, key('x'))
+    let _ = on_key(mut t, key(terminal.KEY_ESCAPE))
+    assert t.mode == Mode.Browse && t.job is .Idle
+}
+
+test "tui k on a dead-letter subscription asks first and y confirms" {
+    let s = demo_state()
+    let _ = on_key(mut s, key('k'))
+    assert s.mode == Mode.Confirm && s.job is .Idle
+    assert screen(mut s).contains("delivery attempt")
+    let _ = on_key(mut s, key('n'))
+    assert s.mode == Mode.Browse && s.job is .Idle
+    let _ = on_key(mut s, key('k'))
+    let _ = on_key(mut s, key('y'))
+    assert s.mode == Mode.Browse && s.job is .Peek
+}
+
+test "tui k on a subscription without dead letter peeks at once" {
+    let s = demo_state()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('k'))
+    assert s.mode == Mode.Browse && s.job is .Peek
+}
+
+test "tui a failed poll keeps the table and says it is out of date" {
+    let s = demo_state()
+    let _ = update(mut s, Msg.Polled { rows: [], failure: "cannot reach 127.0.0.1:8085" })
+    let app = screen(mut s)
+    assert app.contains("alpha")
+    assert app.contains("out of date: cannot reach 127.0.0.1:8085")
+}
+
+test "tui never draws control characters that a server put in a name" {
+    let sub = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/evil\u{1b}[2Jname", topic: "projects/demo-tui/topics/events" }
+    let s = State.new("demo-tui", "127.0.0.1:8085")
+    let _ = update(mut s, Msg.Polled { rows: rows([sub], .None), failure: "" })
+    let app = screen(mut s)
+    assert app.contains("evil")
+    // The whole escape sequence is stripped (as text_untrusted does), not left behind as visible "[2J".
+    assert app.contains("evilname")
+    assert !app.ansi_str().contains("\u{1b}[2J") && !app.contains("[2J")
+}
+
+test "tui a shorter poll pulls the selection back into the table" {
+    let s = demo_state()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    assert s.selected == 1
+    let one = google.pubsub.v1.Subscription { name: "projects/demo-tui/subscriptions/alpha", topic: "projects/demo-tui/topics/events" }
+    let _ = update(mut s, Msg.Polled { rows: rows([one], .None), failure: "" })
+    assert s.selected == 0
+    let _ = update(mut s, Msg.Polled { rows: [], failure: "" })
+    assert s.selected == 0 && s.table.rows.is_empty()
+    assert on_key(mut s, key('p')) == tui.Action.None && s.mode == Mode.Browse
+}
+
+test "tui taking an idle job keeps the notes and taking a real job clears them" {
+    let s = demo_state()
+    s.notes.push("published to events: message 1")
+    assert s.take_job() is .Idle
+    assert s.notes.len() == 1
+    let _ = on_key(mut s, key('r'))
+    assert s.take_job() is .Refresh
+    assert s.notes.is_empty()
+    assert s.job is .Idle
+}

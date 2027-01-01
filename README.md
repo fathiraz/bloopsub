@@ -83,6 +83,19 @@ bloopsub start --setup setup.json
 
 Each entry is the REST JSON of the resource, with its full name. Topics are created first, so the order in the file does not matter. If an entry is invalid, bloopsub prints `bloopsub: setup FILE: <entry>: <reason>`, exits 1 and serves nothing. The Java emulator has no such flag.
 
+## Browse from a terminal
+
+`bloopsub-tui` lists the subscriptions of a project with their backlog, publishes a message to a subscription's topic and peeks at its messages. It works against any Pub/Sub emulator.
+
+```sh
+blood --frozen build bloopsub.tui.main --release -o target/bloopsub-tui
+target/bloopsub-tui --host-port 127.0.0.1:8085 --project demo
+```
+
+`--host-port` and `--project` default to `PUBSUB_EMULATOR_HOST` and `PUBSUB_PROJECT_ID`. Keys: up and down select, `r` refreshes, `p` publishes, `k` peeks, `q` quits. The table refreshes every two seconds.
+
+The backlog column comes from bloopsub's [stats route](docs/compatibility.md) and shows `-` against the Java emulator. Peeking pulls up to ten messages and hands them straight back unacknowledged, but each peek counts as a delivery attempt, so on a subscription with a dead-letter policy the tool asks first. See [ADR 0002](docs/adr/0002-extras.md) for why this is a separate binary.
+
 ## Launch film
 
 https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6

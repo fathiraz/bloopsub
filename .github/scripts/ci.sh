@@ -84,6 +84,7 @@ cli_version=$(sed -nE 's/^pub const VERSION: str = "([^"]+)".*/\1/p' app/cli.blo
 stage "release binary and callback receiver"
 blood --frozen build bloopsub.app.main --release -o "$BIN_DIR/bloopsub"
 blood --frozen build bloopsub.tests.callback.main -o "$BIN_DIR/callback"
+blood --frozen build bloopsub.tui.main --release -o "$BIN_DIR/bloopsub-tui"
 
 serve
 printf '\nci: all stages passed\n'

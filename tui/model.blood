@@ -1,0 +1,122 @@
+namespace bloopsub.tui
+
+/// One line of the subscription table.
+@derive(Eq, Show)
+pub struct Row {
+    /// The full resource name, and the topic it reads, for the calls a row leads to.
+    pub full: str = "",
+    pub topic: str = "",
+    pub name: str = "",
+    pub delivery: str = "pull",
+    pub ack_seconds: i32 = 0,
+    pub filter: str = "",
+    pub dead_letter: str = "",
+    /// The number of messages the subscription still holds, or "-" when the server does not say.
+    pub backlog: str = "-",
+}
+
+/// The part of a resource name after its last slash.
+priv fn short(name: str) -> str {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    for c in name.chars() {
+        if c == '/' { at = .Some(i + 1) }
+        i += 1
+    }
+    if at is .Some(start) { name[start..].clone() } else { name.clone() }
+}
+
+/// The table for `subs`. `stats` is what `/bloopsub/stats` answered, or none when the server is not bloopsub.
+pub fn rows(subs: [google.pubsub.v1.Subscription], stats: Option<Vec<(str, u64)>>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for s in subs {
+        let row = Row { full: s.name.clone(), topic: s.topic.clone(), name: short(s.name), ack_seconds: s.ack_deadline_seconds, filter: s.filter.clone() }
+        if s.push_config is .Some(p) { if !p.push_endpoint.is_empty() { row.delivery = "push" } }
+        if s.dead_letter_policy is .Some(d) { row.dead_letter = short(d.dead_letter_topic) }
+        if stats is .Some(list) {
+            for (name, backlog) in list {
+                if name == s.name { row.backlog = "$backlog" }
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// The backlogs in a `/bloopsub/stats` body, or none for anything else (an error body, another server's page).
+pub fn parse_stats(body: str) -> Option<Vec<(str, u64)>> {
+    let out: Vec<(str, u64)> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    let listed = try collect_stats(root, mut out)
+    if listed.is_err() { return .None }
+    .Some(out)
+}
+
+priv fn collect_stats(root: std.json.Cursor, mut out: Vec<(str, u64)>) fails { std.json.Bad } {
+    let items = root.field("subscriptions")?
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        out.push((item.field("name")?.as_str()?, item.field("backlog")?.as_u64()?))
+    }
+}
+
+/// How one peek at a subscription goes.
+@derive(Copy, Eq, Show)
+pub struct PeekPlan {
+    /// Peeking leases the messages, so each one counts as a delivery attempt; on a subscription with a
+    /// dead-letter policy the messages can be forwarded to it.
+    pub warn_dead_letter: bool,
+    pub max_messages: i32,
+}
+
+pub fn peek_plan(row: Row) -> PeekPlan {
+    PeekPlan { warn_dead_letter: !row.dead_letter.is_empty(), max_messages: 10 }
+}
+
+/// Gives peeked messages back at once: deadline 0 is a nack, and nothing is acknowledged.
+pub fn peek_handback(subscription: str, ack_ids: [str]) -> google.pubsub.v1.ModifyAckDeadlineRequest {
+    let request = google.pubsub.v1.ModifyAckDeadlineRequest { subscription: subscription.clone(), ack_deadline_seconds: 0 }
+    for id in ack_ids { request.ack_ids.push(id.clone()) }
+    request
+}
+
+/// What the screen shows: the last good table, and why it is out of date when the last poll failed.
+pub struct Table {
+    pub rows: Vec<Row> = [],
+    pub stale: str = "",
+}
+
+/// The table after a poll: the new rows, or the old rows with the reason when the poll failed.
+pub fn Table.settle(prev: Table, next: Option<Vec<Row>>, why: str) -> Table {
+    if next is .Some(fresh) { return Table { rows: fresh.clone() } }
+    Table { rows: prev.rows.clone(), stale: why.clone() }
+}
+
+/// The body of an HTTP/1.1 answer, or an empty string when there is no blank line after the headers.
+pub fn body_of(answer: str) -> str {
+    let at: Option<u64> = try answer.find("\r\n\r\n")
+    if at is .Some(i) { answer[i + 4..].clone() } else { "" }
+}
+
+/// The emulator address from `--host-port` or PUBSUB_EMULATOR_HOST: a numeric IP or `localhost`, and a port.
+pub fn target(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let fixed = if text.starts_with("localhost:") { "127.0.0.1:${text[10..]}" } else { text.clone() }
+    let addr = std.sys.SocketAddr.parse(fixed)?
+    if addr.port() == 0 { fail std.Malformed { at: 0 } }
+    addr
+}
+
+/// Whether `answer` holds the whole HTTP answer: the headers and a body as long as its Content-Length says.
+/// An answer without that header is complete only when the server closes the connection.
+pub fn answer_complete(answer: str) -> bool {
+    let end: Option<u64> = try answer.find("\r\n\r\n")
+    let .Some(at) = end else { return false }
+    let headers = std.text.ascii_lower_str(answer[0..at].clone())
+    let key: Option<u64> = try headers.find("content-length:")
+    let .Some(k) = key else { return false }
+    let rest = headers[k + 15..].clone()
+    let line = rest.split("\r\n")[0].trim().clone()
+    let want: Option<u64> = try std.num.parse_u64(line)
+    let .Some(n) = want else { return false }
+    answer[at + 4..].len() >= n
+}

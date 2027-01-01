@@ -1,0 +1,23 @@
+namespace bloopsub.tui
+
+test "tui args take host and project from flags over the environment" {
+    let got = parse_args(["--host-port", "127.0.0.1:9000", "--project", "demo-a"], .Some("127.0.0.1:1"), .Some("demo-b"))?
+    assert got.host == "127.0.0.1:9000" && got.project == "demo-a"
+    let joined = parse_args(["--host-port=127.0.0.1:9001", "--project=demo-c"], .None, .None)?
+    assert joined.host == "127.0.0.1:9001" && joined.project == "demo-c"
+}
+
+test "tui args fall back to the environment, then to the default port" {
+    let env = parse_args([], .Some("localhost:8085"), .Some("demo-env"))?
+    assert env.host == "localhost:8085" && env.project == "demo-env"
+    let bare = parse_args([], .None, .Some("demo-env"))?
+    assert bare.host == "127.0.0.1:8085"
+}
+
+test "tui args refuse a missing project, an unknown flag and a flag without a value" {
+    assert (try parse_args([], .None, .None)).is_err()
+    assert (try parse_args(["--bogus"], .None, .Some("demo"))).is_err()
+    assert (try parse_args(["--project"], .None, .None)).is_err()
+    assert (try parse_args(["--project="], .None, .None)).is_err()
+    assert (try parse_args(["--host-port", "not-an-address", "--project", "demo"], .None, .None)).is_err()
+}
