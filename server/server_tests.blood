@@ -572,6 +572,80 @@ test "server conn that never reads is stalled" {
     assert c.stalled(500 + STALL_NS + 1, STALL_NS)
 }
 
+/// A client that reads what the server sent and gives the stream its credit back, so the server may send more.
+priv fn grant(mut client: http.H2Conn, mut c: Conn) fails { http.H2Error } {
+    let at: u64 = 0
+    loop {
+        let next = client.receive_stream(c.tx, mut at, mut c.rx)?
+        let .Some(event) = next else { break }
+        match move event {
+            .Data { stream, bytes, .. } => client.release_stream_capacity(stream, bytes.len(), mut c.rx)?,
+            _ => (),
+        }
+    }
+    c.tx.consume(at)
+}
+
+/// A Pull of one 8 KiB message over a client whose stream window is 1 KiB, so most of the reply waits on flow control.
+/// Returns the client and the stream. The server's first burst, 1 KiB of the reply, is in `c.tx`.
+priv fn stuck_pull(mut c: Conn, mut state: State) -> (http.H2Conn, u32)
+    needs { std.sys.Clock } fails { bloopsub.api.wire.Status, http.H2Error, http.BadUrl, grpc.Status } {
+    let _ = state.broker.create_topic(google.pubsub.v1.Topic { name: TOPIC })?
+    let _ = state.broker.create_subscription(google.pubsub.v1.Subscription { name: SUB, topic: TOPIC })?
+    let msg = google.pubsub.v1.PubsubMessage { data: Vec.filled<u8>(8192, 0x61) }
+    let _ = state.broker.publish(google.pubsub.v1.PublishRequest { topic: TOPIC, messages: [msg] })?
+    let config = http.H2Config.streaming()
+    config.initial_stream_window = 1024
+    let client = http.H2Conn.open(.Client, config, mut c.rx)
+    let stream = unary(mut client, mut c, "/google.pubsub.v1.Subscriber/Pull", google.pubsub.v1.PullRequest { subscription: SUB, max_messages: 1 }.encode())?
+    c.receive(mut state)
+    (client, stream)
+}
+
+/// Unsent reply bytes the server holds for `stream`.
+priv fn held(c: Conn, stream: u32) -> u64 {
+    if c.h2 is .Some(h) { return h.queued_out(stream) }
+    0
+}
+
+test "server conn with an h2 response stuck on flow control is stalled" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let (_, stream) = stuck_pull(mut c, mut state)?
+        // The socket took the first burst. The client never gives the stream more credit.
+        c.tx.clear()
+        assert !c.closing && !c.pending()
+        assert held(c, stream) > 4096
+        let queued = std.sys.Clock.now()
+        assert !c.stalled(queued + STALL_NS, STALL_NS)
+        assert c.stalled(queued + STALL_NS + 1, STALL_NS)
+    }
+}
+
+test "server conn with an h2 response that keeps moving is not stalled" {
+    provide { std.sys.Clock.Test } {
+        let state = State {}
+        let c = Conn.new(-1)
+        let (client, stream) = stuck_pull(mut c, mut state)?
+        // The peer returns 1 KiB of credit every 30 s: 90 s in all, longer than one stall timeout.
+        for _ in 0..3 {
+            std.sys.Clock.Test.advance(std.time.nanos(30_000_000_000))
+            let before = held(c, stream)
+            grant(mut client, mut c)?
+            c.receive(mut state)
+            // The socket is taking the output as it appears, so only the reply's flow control can stall.
+            c.last_tx = std.sys.Clock.now()
+            assert held(c, stream) > 0 && held(c, stream) < before
+            assert !c.stalled(std.sys.Clock.now(), STALL_NS)
+        }
+        c.tx.clear()
+        let moved = std.sys.Clock.now()
+        assert !c.stalled(moved + STALL_NS, STALL_NS)
+        assert c.stalled(moved + STALL_NS + 1, STALL_NS)
+    }
+}
+
 /// True when the server closes `fd` within `ns`. Polls without blocking, so a server that never closes fails the test.
 priv fn closed_within(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
