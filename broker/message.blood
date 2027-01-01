@@ -77,6 +77,7 @@ priv fn publish_batch(mut b: Broker, req: google.pubsub.v1.PublishRequest, sourc
         else if credit > 0 { let _ = b.messages.remove(id) } else { drop_reference(mut b, id) }
     }
     b.last_message += req.messages.len()
+    if b.observing && !forwarded { note_published(mut b, req.topic, messages, response.message_ids) }
     while !batch.is_empty() {
         let .Some((id, stored, targets)) = batch.pop_front() else { break }
         b.messages.insert(id, move stored)

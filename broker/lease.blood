@@ -320,6 +320,7 @@ priv fn lease_batch(mut b: Broker, request: google.pubsub.v1.PullRequest, now_ns
         ordering_acquire(mut b, generation, okey)
         ordering_leased(mut b, generation, chosen_ids[i])
         add_sub_lease(mut b, request.subscription, seq)
+        if b.observing { note_delivered(mut b, request.subscription, chosen_msgs[i]) }
     }
     if stream_id is .Some(sid) {
         if !chosen_ids.is_empty() { add_stream_credit(mut b, sid, chosen_ids.len(), credit_bytes) }

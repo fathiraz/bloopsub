@@ -62,6 +62,8 @@ pub struct Broker {
     priv budget: u64 = 67_108_864
     priv generation: u64 = 0
     priv generations: Map<str, u64> = Map.new()
+    priv observing: bool = false
+    priv events: Vec<Event> = []
 }
 
 pub fn Broker.new() -> Broker { Broker.with_budget(67_108_864) }

@@ -1,0 +1,38 @@
+namespace bloopsub.broker
+
+/// The most events kept between two reads. Later ones are dropped, so a slow reader costs a bounded amount.
+priv const EVENT_LIMIT: u64 = 4096
+
+/// A W3C `traceparent` is always this long; any other value is not one and is never copied.
+priv const TRACEPARENT_LEN: u64 = 55
+
+/// What happened to one message, for telemetry. It holds names, ids, sizes and the trace header and nothing else:
+/// never the message data, another attribute value or a push URL.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Published { topic: str, id: str, bytes: u64, traceparent: str }
+    Delivered { subscription: str, id: str, bytes: u64, attempt: i32 }
+}
+
+/// Starts recording events. Until then nothing is built or kept.
+pub fn Broker.observe(mut b: Broker) { b.observing = true }
+
+/// The events recorded since the last read, oldest first.
+pub fn Broker.take_events(mut b: Broker) -> Vec<Event> { std.mem.take(mut b.events) }
+
+priv fn event_note(mut b: Broker, move e: Event) {
+    if b.events.len() < EVENT_LIMIT { b.events.push(e) }
+}
+
+priv fn note_published(mut b: Broker, topic: str, messages: [google.pubsub.v1.PubsubMessage], ids: [str]) {
+    for i in 0..messages.len() {
+        let header = attr_lookup(messages[i].attributes, "googclient_traceparent") ?? ""
+        let traceparent = if header.len() == TRACEPARENT_LEN { header.clone() } else { "" }
+        event_note(mut b, .Published { topic: topic.clone(), id: ids[i].clone(), bytes: messages[i].data.len(), traceparent })
+    }
+}
+
+priv fn note_delivered(mut b: Broker, sub: str, delivery: google.pubsub.v1.ReceivedMessage) {
+    let .Some(m) = delivery.message else { return }
+    event_note(mut b, .Delivered { subscription: sub.clone(), id: m.message_id.clone(), bytes: m.data.len(), attempt: delivery.delivery_attempt })
+}
