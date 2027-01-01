@@ -1,0 +1,49 @@
+namespace bloopsub.api.wire
+
+priv fn pubsub() -> Registry {
+    Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+}
+
+/// `entry|reason` for a setup that is refused, `ok` for one that is not.
+priv fn refused(text: str) -> str {
+    let _ = parse_setup(pubsub(), text) catch {
+        SetupError { entry, reason } => return "$entry|$reason",
+    }
+    "ok"
+}
+
+test "wire setup parses the REST JSON of topics and subscriptions" {
+    let setup = parse_setup(pubsub(), "{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\",\"labels\":{\"env\":\"test\"}}],\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"topic\":\"projects/demo-set/topics/alpha\",\"ackDeadlineSeconds\":30}]}")?
+    assert setup.topics.len() == 1
+    assert setup.topics[0].name == "projects/demo-set/topics/alpha"
+    assert setup.topics[0].labels.len() == 1 && setup.topics[0].labels[0].key == "env" && setup.topics[0].labels[0].value == "test"
+    assert setup.subscriptions.len() == 1
+    assert setup.subscriptions[0].topic == "projects/demo-set/topics/alpha"
+    assert setup.subscriptions[0].ack_deadline_seconds == 30
+}
+
+test "wire setup accepts either key order and missing keys" {
+    let swapped = parse_setup(pubsub(), "{\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"topic\":\"projects/demo-set/topics/alpha\"}],\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"}]}")?
+    assert swapped.topics.len() == 1 && swapped.subscriptions.len() == 1
+    let empty = parse_setup(pubsub(), "{}")?
+    assert empty.topics.is_empty() && empty.subscriptions.is_empty()
+    let only_topics = parse_setup(pubsub(), "{\"topics\":[]}")?
+    assert only_topics.topics.is_empty()
+}
+
+test "wire setup rejects bad JSON and unknown shapes" {
+    // Problems with the file as a whole name no entry.
+    assert refused("not json").starts_with("|")
+    assert refused("[]").starts_with("|")
+    assert refused("{\"topics\":[],}").starts_with("|")
+    assert refused("{\"topic\":[]}").contains("|unknown key \"topic\"")
+    assert refused("{\"topics\":{}}").contains("|topics must be an array")
+    assert refused("{\"subscriptions\":3}").contains("|subscriptions must be an array")
+    // A bad entry names itself: its resource name when it has one, else its place in the list.
+    assert refused("{\"topics\":[\"x\"]}").starts_with("topics[0]|")
+    assert refused("{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"},{\"name\":\"projects/demo-set/topics/bravo\",\"bogus\":1}]}")
+        .starts_with("projects/demo-set/topics/bravo|")
+    let bad_value = refused("{\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"ackDeadlineSeconds\":\"x\"}]}")
+    assert bad_value.starts_with("projects/demo-set/subscriptions/beta|") && bad_value.contains("ackDeadlineSeconds")
+    assert refused("{}") == "ok"
+}

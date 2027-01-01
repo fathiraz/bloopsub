@@ -62,6 +62,27 @@ curl -fsS -X PUT "http://$PUBSUB_EMULATOR_HOST/v1/projects/demo/topics/orders" \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
+## Start from a saved setup
+
+Keep your topics and subscriptions in one JSON file and bloopsub creates them before it serves anything.
+
+```sh
+bloopsub start --setup setup.json
+```
+
+```json
+{
+  "topics": [{"name": "projects/demo/topics/orders"}],
+  "subscriptions": [{
+    "name": "projects/demo/subscriptions/orders-worker",
+    "topic": "projects/demo/topics/orders",
+    "ackDeadlineSeconds": 30
+  }]
+}
+```
+
+Each entry is the REST JSON of the resource, with its full name. Topics are created first, so the order in the file does not matter. If an entry is invalid, bloopsub prints `bloopsub: setup FILE: <entry>: <reason>`, exits 1 and serves nothing. The Java emulator has no such flag.
+
 ## Launch film
 
 https://github.com/user-attachments/assets/6c5f1e40-ca60-4f2e-8ff6-f1c5f869a9c6
@@ -95,7 +116,7 @@ Medians on loopback. 30 fresh starts per probe from spawn to GET /v1/projects/de
 
 ## Switch an existing app
 
-Stop the previous emulator. Start bloopsub with the same host and port. Keep your SDK, project ID and `PUBSUB_EMULATOR_HOST` setting. Recreate topics and subscriptions before starting publishers. Use `--host-port=127.0.0.1:0` to choose a free port and give the printed address to `env-init`.
+Stop the previous emulator. Start bloopsub with the same host and port. Keep your SDK, project ID and `PUBSUB_EMULATOR_HOST` setting. Recreate topics and subscriptions before starting publishers, or list them in a file and start with `--setup`. Use `--host-port=127.0.0.1:0` to choose a free port and give the printed address to `env-init`.
 
 ## Changelog
 

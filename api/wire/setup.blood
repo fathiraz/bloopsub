@@ -1,0 +1,70 @@
+namespace bloopsub.api.wire
+
+/// The topics and subscriptions a saved setup file holds, as the messages the API creates them from.
+pub struct Setup {
+    pub topics: Vec<google.pubsub.v1.Topic> = []
+    pub subscriptions: Vec<google.pubsub.v1.Subscription> = []
+}
+
+/// Why a setup is refused. `entry` is the resource name of the entry at fault, or its place in the file
+/// (`topics[0]`), and is empty for a problem with the file as a whole.
+@derive(Eq, Show)
+pub struct SetupError {
+    pub entry: str
+    pub reason: str
+}
+
+priv fn whole(reason: str) -> SetupError {
+    SetupError { entry: "", reason: reason.clone() }
+}
+
+/// The protobuf of one entry, from its REST JSON. The entry is named by its resource name when it has one.
+priv fn entry_bytes(r: Registry, type_name: str, place: str, c: std.json.Cursor) -> Vec<u8> fails { SetupError } {
+    let name: Option<str> = c.opt_str("name") ?? .None
+    let entry = if name is .Some(n) { if n.is_empty() { place.clone() } else { n } } else { place.clone() }
+    let raw = c.raw() catch { _ => fail SetupError { entry, reason: "not valid JSON" } }
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail SetupError { entry, reason: "not valid UTF-8" } }
+    r.from_json(type_name, text) catch {
+        JsonError.Malformed { at } => fail SetupError { entry, reason: "malformed JSON at byte $at" },
+        JsonError.UnknownField { name } => fail SetupError { entry, reason: "unknown field $name" },
+        JsonError.BadValue { field } => fail SetupError { entry, reason: "bad value for $field" },
+    }
+}
+
+/// Reads a setup file: one JSON object with optional `topics` and `subscriptions` arrays, each element the REST JSON
+/// of that resource. Nothing is created; `Broker.apply_setup` does that.
+pub fn parse_setup(r: Registry, text: str) -> Setup fails { SetupError } {
+    let setup = Setup {}
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = root.kind() catch { _ => fail whole("not valid JSON") }
+    if kind != std.json.Kind.Object { fail whole("expected an object with topics and subscriptions") }
+    loop {
+        let field = root.next_field() catch { _ => fail whole("not valid JSON") }
+        let .Some(f) = field else { break }
+        let list = if f.key_eq("topics") {
+            "topics"
+        } else if f.key_eq("subscriptions") {
+            "subscriptions"
+        } else {
+            fail whole("unknown key \"${f.key_str() ?? ""}\"")
+        }
+        let value_kind = f.value.kind() catch { _ => fail whole("not valid JSON") }
+        if value_kind != std.json.Kind.Array { fail whole("$list must be an array") }
+        let items = f.value
+        let at: u64 = 0
+        loop {
+            let item = items.next_elem() catch { _ => fail whole("not valid JSON") }
+            let .Some(c) = item else { break }
+            let place = "$list[$at]"
+            if list == "topics" {
+                let bytes = entry_bytes(r, "google.pubsub.v1.Topic", place, c)?
+                setup.topics.push(google.pubsub.v1.Topic.decode(bytes, options()) catch { _ => fail SetupError { entry: place, reason: "not a topic" } })
+            } else {
+                let bytes = entry_bytes(r, "google.pubsub.v1.Subscription", place, c)?
+                setup.subscriptions.push(google.pubsub.v1.Subscription.decode(bytes, options()) catch { _ => fail SetupError { entry: place, reason: "not a subscription" } })
+            }
+            at += 1
+        }
+    }
+    setup
+}

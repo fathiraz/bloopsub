@@ -7,7 +7,7 @@ priv fn outcome(args: [str]) -> str {
     }
     match command {
         .Output { text } => text,
-        .Start { addr } => "start ${addr.text()}",
+        .Start { addr, setup } => if setup is .Some(path) { "start ${addr.text()} setup $path" } else { "start ${addr.text()}" },
     }
 }
 
@@ -97,4 +97,15 @@ test "cli start binds loopback by default" {
     assert outcome(["start", "--host-port=localhost:0"]) == "start 127.0.0.1:0"
     assert outcome(["start", "--host-port=0.0.0.0:0"]) == "start 0.0.0.0:0"
     assert outcome(["start", "--host-port=[::1]:0", "--project=demo"]) == "start [::1]:0"
+}
+
+test "cli start accepts --setup FILE" {
+    assert outcome(["start", "--setup", "a.json"]) == "start 127.0.0.1:8085 setup a.json"
+    assert outcome(["start", "--setup=a.json", "--host-port", "127.0.0.1:0"]) == "start 127.0.0.1:0 setup a.json"
+    assert outcome(["start"]) == "start 127.0.0.1:8085"
+}
+
+test "cli start --setup needs a file" {
+    assert outcome(["start", "--setup"]) == "usage: --setup: flag needs an argument"
+    assert outcome(["start", "--setup="]) == "usage: --setup: the file name is empty"
 }

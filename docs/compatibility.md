@@ -13,11 +13,20 @@ blood --frozen build bloopsub.app.main --release -o target/bloopsub
 
 The server defaults to 127.0.0.1:8085. Port 0 selects a free port and prints
 the bound address on stderr. The CLI supports `start`
-with `--host-port` and `--project`, `env-init` with `--host-port` and `--shell`,
+with `--host-port`, `--project` and `--setup`, `env-init` with `--host-port` and `--shell`,
 `--help` and `--version`. Usage errors exit 2, and runtime failures such as an
 occupied port exit 1, both with a `bloopsub: ` message on stderr. SIGINT and
 SIGTERM exit 0. See the [process checks](research/evidence/cli.md).
 State lasts until shutdown.
+
+`bloopsub start --setup FILE` is a bloopsub extension; the Java emulator has no such flag.
+FILE is one JSON object, `{"topics":[...],"subscriptions":[...]}`, where each element is the REST JSON of that
+resource with its full resource name. Before anything is announced, bloopsub creates every topic and then every
+subscription through the same checks as the API, so the order of the entries does not matter. An entry the API would
+refuse (a duplicate, a missing topic or dead-letter topic, an unknown field) or a file that is unreadable or not valid
+JSON stops the start: stderr gets `bloopsub: setup FILE: <entry>: <reason>`, the exit code is 1 and nothing is served.
+Every entry needs a `name`; an entry without one is refused instead of being given a generated name.
+Without the flag nothing changes.
 
 A single event loop serves HTTP/1.1 and cleartext HTTP/2. The server accepts
 gRPC POSTs on HTTP/2 with the gRPC media type. It routes unary REST under

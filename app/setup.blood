@@ -1,0 +1,15 @@
+namespace bloopsub.app
+
+/// Reads the setup file at `path` and creates its topics and subscriptions in `b`.
+pub fn load_setup(path: str, mut b: bloopsub.broker.Broker) needs { std.sys.Fs } fails { bloopsub.api.wire.SetupError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail bloopsub.api.wire.SetupError { entry: "", reason: "cannot read the file" },
+    }
+    let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    b.apply_setup(bloopsub.api.wire.parse_setup(registry, text)?)?
+}
+
+/// The line `bloopsub` prints when it refuses to start from the setup file at `path`.
+pub fn setup_failure(path: str, e: bloopsub.api.wire.SetupError) -> str {
+    if e.entry.is_empty() { "bloopsub: setup $path: ${e.reason}" } else { "bloopsub: setup $path: ${e.entry}: ${e.reason}" }
+}

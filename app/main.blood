@@ -10,7 +10,7 @@ pub fn main() -> u8 {
                 return 2
             },
         }
-        let addr = match command {
+        let (addr, setup) = match command {
             .Output { text } => {
                 std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
                     _ => {
@@ -20,7 +20,7 @@ pub fn main() -> u8 {
                 }
                 return 0
             },
-            .Start { addr } => addr,
+            .Start { addr, setup } => (addr, setup),
         }
         let listener = bloopsub.server.bind(addr) catch {
             _ => {
@@ -28,10 +28,21 @@ pub fn main() -> u8 {
                 return 1
             },
         }
+        // The setup is applied to the broker before anything is announced, so a refused entry serves nothing.
+        let broker = listener.broker()
+        if setup is .Some(path) {
+            bloopsub.app.load_setup(path, mut broker) catch {
+                e => {
+                    std.sys.Stdio.eprintln(bloopsub.app.setup_failure(path, e))
+                    listener.close()
+                    return 1
+                },
+            }
+        }
         let port = listener.port()
         std.sys.Stdio.eprintln("listening on ${addr.with_port(port).text()}")
         std.sys.Stdio.eprintln("INFO: Server started, listening on $port")
-        bloopsub.server.run(move listener, std.sync.Atomic.new<bool>(false)) catch {
+        bloopsub.server.run_with(move listener, std.sync.Atomic.new<bool>(false), bloopsub.server.Limits {}, move broker) catch {
             _ => {
                 std.sys.Stdio.eprintln("bloopsub: server failed")
                 return 1

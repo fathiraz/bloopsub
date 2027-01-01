@@ -7,7 +7,7 @@ priv const DEFAULT_HOST_PORT: str = "127.0.0.1:8085"
 
 priv const ROOT_HELP: str = "Usage: bloopsub <command> [options]\n  start     Start the local server (GET /healthz for readiness)\n  env-init  Print a shell assignment for PUBSUB_EMULATOR_HOST\n  --help     Show usage\n  --version  Show version\n"
 
-priv const START_HELP: str = "Usage: bloopsub start [options]\n  --host-port string  Listen on an IP address or localhost; use :0 for a free loopback port. Use 0.0.0.0 or [::] only to bind all interfaces. (default \"127.0.0.1:8085\")\n  --project string    Informational project ID; does not restrict API resource names.\n  --help              Show usage\n"
+priv const START_HELP: str = "Usage: bloopsub start [options]\n  --host-port string  Listen on an IP address or localhost; use :0 for a free loopback port. Use 0.0.0.0 or [::] only to bind all interfaces. (default \"127.0.0.1:8085\")\n  --project string    Informational project ID; does not restrict API resource names.\n  --setup string      Create the topics and subscriptions in this JSON file before serving; an invalid entry stops the start.\n  --help              Show usage\n"
 
 priv const ENV_INIT_HELP: str = "Usage: bloopsub env-init [options]\n  --host-port string  Advertise a hostname or IP address and a nonzero port; no wildcards. Pass the explicit address for non-default or ephemeral listeners. (default \"127.0.0.1:8085\")\n  --shell string      Output format: posix or powershell. (default \"posix\")\n  --help              Show usage\n"
 
@@ -20,13 +20,14 @@ pub struct Usage {
 /// What a valid command line asks for: text for stdout, or a server to start.
 pub enum Command {
     Output { text: str }
-    Start { addr: std.sys.SocketAddr }
+    Start { addr: std.sys.SocketAddr, setup: Option<str> }
 }
 
 /// The flags one subcommand saw. `names` lists the value flags it accepts.
 priv struct Flags {
     host_port: str = DEFAULT_HOST_PORT
     shell: str = "posix"
+    setup: str = ""
     help: bool = false
 }
 
@@ -64,7 +65,14 @@ priv fn scan(args: [str], names: Vec<str>, data_dir: bool) -> Flags fails { Usag
             fail Usage { message: "--$name: flag needs an argument" }
         }
         let value = if eq < body.len() { body[eq + 1..].clone() } else { args[i + 1].clone() }
-        if name == "host-port" { flags.host_port = value } else if name == "shell" { flags.shell = value }
+        if name == "setup" && value.is_empty() { fail Usage { message: "--setup: the file name is empty" } }
+        if name == "host-port" {
+            flags.host_port = value
+        } else if name == "shell" {
+            flags.shell = value
+        } else if name == "setup" {
+            flags.setup = value
+        }
         continue(next)
     }
     flags
@@ -82,13 +90,14 @@ pub fn parse(args: [str]) -> Command fails { Usage } {
         return .Output { text: ROOT_HELP }
     }
     if first == "start" {
-        let flags = scan(args, ["host-port", "project"], true)?
+        let flags = scan(args, ["host-port", "project", "setup"], true)?
         if flags.help { return .Output { text: START_HELP } }
         let text = prefixed(flags.host_port, false)?
         let addr = std.sys.SocketAddr.parse(text) catch {
             _ => fail Usage { message: "--host-port: expected an IP address or localhost" },
         }
-        return .Start { addr }
+        let setup: Option<str> = if flags.setup.is_empty() { .None } else { .Some(flags.setup.clone()) }
+        return .Start { addr, setup }
     }
     if first == "env-init" {
         let flags = scan(args, ["host-port", "shell"], false)?

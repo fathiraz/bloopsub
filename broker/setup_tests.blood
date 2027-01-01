@@ -1,0 +1,48 @@
+namespace bloopsub.broker
+
+/// `entry|reason` for a setup the broker refuses, `ok` for one it applies.
+priv fn applied(mut b: Broker, text: str) -> str {
+    let registry = bloopsub.api.wire.Registry.new(bloopsub.api.gen.FIELDS, bloopsub.api.gen.ENUM_VALUES)
+    let setup = bloopsub.api.wire.parse_setup(registry, text) catch {
+        bloopsub.api.wire.SetupError { entry, reason } => return "$entry|$reason",
+    }
+    b.apply_setup(setup) catch {
+        bloopsub.api.wire.SetupError { entry, reason } => return "$entry|$reason",
+    }
+    "ok"
+}
+
+test "setup a subscription listed before its topic still applies" {
+    let b = Broker.new()
+    assert applied(mut b, "{\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"topic\":\"projects/demo-set/topics/alpha\",\"ackDeadlineSeconds\":30}],\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"}]}") == "ok"
+    assert b.get_topic("projects/demo-set/topics/alpha")?.name == "projects/demo-set/topics/alpha"
+    assert b.get_subscription("projects/demo-set/subscriptions/beta")?.ack_deadline_seconds == 30
+}
+
+test "setup refuses a missing dead-letter topic" {
+    let b = Broker.new()
+    let got = applied(mut b, "{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"}],\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"topic\":\"projects/demo-set/topics/alpha\",\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-set/topics/dead\",\"maxDeliveryAttempts\":5}}]}")
+    assert got.starts_with("projects/demo-set/subscriptions/beta|") && got.contains("Dead letter topic not found")
+}
+
+test "setup refuses a duplicate topic" {
+    let b = Broker.new()
+    let got = applied(mut b, "{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"},{\"name\":\"projects/demo-set/topics/alpha\"}]}")
+    assert got.starts_with("projects/demo-set/topics/alpha|") && got.contains("already exists")
+}
+
+test "setup refuses a subscription whose topic is absent" {
+    let b = Broker.new()
+    let got = applied(mut b, "{\"subscriptions\":[{\"name\":\"projects/demo-set/subscriptions/beta\",\"topic\":\"projects/demo-set/topics/none\"}]}")
+    assert got.starts_with("projects/demo-set/subscriptions/beta|") && got.contains("topic does not exist")
+}
+
+test "setup refuses a subscription without a name" {
+    let b = Broker.new()
+    assert applied(mut b, "{\"topics\":[{\"name\":\"projects/demo-set/topics/alpha\"}],\"subscriptions\":[{\"topic\":\"projects/demo-set/topics/alpha\"}]}") == "subscriptions[0]|name is required"
+}
+
+test "setup refuses a topic without a name" {
+    let b = Broker.new()
+    assert applied(mut b, "{\"topics\":[{}]}") == "topics[0]|name is required"
+}

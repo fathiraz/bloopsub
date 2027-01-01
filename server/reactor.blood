@@ -9,6 +9,21 @@ pub linear struct Listener {
 
 pub fn Listener.port(l: Listener) -> u16 { l.bound }
 
+/// Gives the port back without serving anything, for a start that is refused after it bound.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { socket, .. } = move l
+    std.sys.Net.close(move socket) ?? ()
+}
+
+/// A broker for this listener: it takes push endpoints only when the listener is on loopback, and never one that
+/// points back at the listener itself. Everything that creates resources before `run_with` goes through it.
+pub fn Listener.broker(l: Listener) -> bloopsub.broker.Broker {
+    let b = bloopsub.broker.Broker.new()
+    b.push_allowed = l.local
+    b.push_self = l.self_addr.clone()
+    b
+}
+
 pub fn bind(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
     let socket = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     errdefer { std.sys.Net.close(move socket) ?? () }
@@ -68,12 +83,13 @@ priv fn close_clients(mut clients: Map<u64, Conn>) needs { std.sys.Net } {
 /// Tokens are unique across descriptor reuse, including stale events in the same poll batch.
 pub fn run(move l: Listener, stop: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
-    run_with(move l, stop, Limits {})?
+    let broker = l.broker()
+    run_with(move l, stop, Limits {}, move broker)?
 }
 
-pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
+pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits, move broker: bloopsub.broker.Broker)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
-    let Listener { socket, local, self_addr, .. } = move l
+    let Listener { socket, .. } = move l
     let listener = std.os.into_raw(move socket)
     defer { std.sys.Net.close(std.os.from_raw(listener)) ?? () }
     let poll = std.sys.Poll.open()?
@@ -85,9 +101,7 @@ pub fn run_with(move l: Listener, stop: std.sync.Atomic<bool>, limits: Limits)
     let client = http.ClientReactorCore.open(push_config())?
     defer { http.ClientReactorCore.shutdown(move client) }
     let active: Map<u64,http.ReactorTicket> = Map.new()
-    let state = State {}
-    state.broker.push_allowed = local
-    state.broker.push_self = self_addr
+    let state = State { broker: move broker }
     let read = std.sys.Interest.of(.Readable)
     std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 0 }, read)?
     let token: u64 = 0
